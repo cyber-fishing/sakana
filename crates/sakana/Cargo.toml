@@ -16,5 +16,9 @@ dirs.workspace = true
 futures.workspace = true
 rune.workspace = true
 
+[dev-dependencies]
+image.workspace = true
+sakana-util-common.workspace = true
+
 [lints]
 workspace = true

@@ -1280,6 +1280,7 @@ version = "0.8.0"
 dependencies = [
  "dirs",
  "futures",
+ "image",
  "rune",
  "sakana-core",
  "sakana-macos",
@@ -1289,6 +1290,7 @@ dependencies = [
  "sakana-module-favorites",
  "sakana-protocol",
  "sakana-ui",
+ "sakana-util-common",
 ]
 
 [[package]]
