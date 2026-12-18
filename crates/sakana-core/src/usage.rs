@@ -1,9 +1,13 @@
 use sakana_protocol::logln;
 use sakana_protocol::{ActionId, ModuleId, UsageRead, UsageReader, UsageRecordRequest, UsageStat};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, SystemTime};
+
+static USAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 type UsageKey = (ModuleId, String, ActionId);
 
@@ -56,33 +60,40 @@ const HEADER: &str = "cue-usage-v1";
 
 impl UsageStore {
     pub fn new(file: Option<PathBuf>) -> Self {
-        let map = file.as_deref().and_then(parse_file).unwrap_or_default();
+        let (map, corrupt_blocked) = match file.as_deref() {
+            Some(path) => load_file_checked(path),
+            None => (HashMap::new(), false),
+        };
         let inner = Arc::new(RwLock::new(map));
-        let writer = file.and_then(|path| {
-            let data = Arc::clone(&inner);
-            let (tx, rx) = mpsc::sync_channel(1);
-            match std::thread::Builder::new()
-                .name("usage-writer".into())
-                .spawn(move || {
-                    while let Ok(request) = rx.recv() {
-                        // 不持锁做序列化和 IO,查询/激活不等待磁盘。
-                        let snapshot = data.read().expect("usage store poisoned").clone();
-                        persist(&path, &snapshot);
-                        if let WriteRequest::Flush(done) = request {
-                            let _ = done.send(());
+        let writer = if corrupt_blocked {
+            None
+        } else {
+            file.and_then(|path| {
+                let data = Arc::clone(&inner);
+                let (tx, rx) = mpsc::sync_channel(1);
+                match std::thread::Builder::new()
+                    .name("usage-writer".into())
+                    .spawn(move || {
+                        while let Ok(request) = rx.recv() {
+                            // 不持锁做序列化和 IO,查询/激活不等待磁盘。
+                            let snapshot = data.read().expect("usage store poisoned").clone();
+                            persist(&path, &snapshot);
+                            if let WriteRequest::Flush(done) = request {
+                                let _ = done.send(());
+                            }
                         }
+                    }) {
+                    Ok(thread) => Some(Arc::new(Writer {
+                        tx: Some(tx),
+                        thread: Mutex::new(Some(thread)),
+                    })),
+                    Err(e) => {
+                        logln!("[warn] usage writer unavailable: {e}");
+                        None
                     }
-                }) {
-                Ok(thread) => Some(Arc::new(Writer {
-                    tx: Some(tx),
-                    thread: Mutex::new(Some(thread)),
-                })),
-                Err(e) => {
-                    logln!("[warn] usage writer unavailable: {e}");
-                    None
                 }
-            }
-        });
+            })
+        };
         Self { inner, writer }
     }
 
@@ -142,8 +153,16 @@ fn persist(path: &Path, snapshot: &HashMap<UsageKey, UsageStat>) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
+    let seq = USAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tsv.{}.{seq}.tmp", std::process::id()));
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if write_ok.is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         logln!("[warn] usage persist failed: {}", path.display());
     }
 }
@@ -201,6 +220,34 @@ fn render(map: &HashMap<UsageKey, UsageStat>) -> String {
     out
 }
 
+fn load_file_checked(path: &Path) -> (HashMap<UsageKey, UsageStat>, bool) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (HashMap::new(), false),
+        Err(e) => {
+            logln!(
+                "[warn] usage file unreadable ({}), write-blocked to preserve bytes: {e}",
+                path.display()
+            );
+            return (HashMap::new(), true);
+        }
+    };
+    if text.trim().is_empty() {
+        return (HashMap::new(), false);
+    }
+    match parse(&text) {
+        Some(map) => (map, false),
+        None => {
+            logln!(
+                "[warn] usage header mismatch ({}), write-blocked to preserve original file",
+                path.display()
+            );
+            (HashMap::new(), true)
+        }
+    }
+}
+
+#[cfg(test)]
 fn parse_file(path: &Path) -> Option<HashMap<UsageKey, UsageStat>> {
     let text = std::fs::read_to_string(path).ok()?;
     parse(&text)
@@ -393,5 +440,33 @@ mod tests {
             1000
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_usage_file_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("sakana-usage-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("usage.tsv");
+        let original = "corrupt-header\napp\t0\t99\t1\tk1\n";
+        std::fs::write(&file, original).unwrap();
+
+        let store = UsageStore::new(Some(file.clone()));
+        store.record(
+            &ModuleId::from_static("app"),
+            &UsageRecordRequest {
+                item_key: "k2".into(),
+                action_id: ActionId::PRIMARY,
+            },
+        );
+        store.flush();
+        drop(store);
+
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            original,
+            "corrupt usage.tsv bytes must NEVER be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

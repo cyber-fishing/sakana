@@ -326,12 +326,14 @@ fn main() -> ExitCode {
     prepare_desktop_startup();
 
     let spawner = Arc::new(MiniPoolSpawner::new(2));
+    let app_module = AppModule::new();
+    let app_trim_handle = app_module.trim_handle();
     let clipboard_module = ClipboardModule::new();
     let clipboard_handle = clipboard_module.handle();
 
     let mut registry = ModuleRegistry::new();
     registry
-        .register(Box::new(AppModule::new()))
+        .register(Box::new(app_module))
         .expect("register app module");
     registry
         .register(Box::new(clipboard_module))
@@ -394,6 +396,7 @@ fn main() -> ExitCode {
     }
 
     let core_slot = Mutex::new(Some(core));
+    let app_trim_slot = app_trim_handle;
     let clip_slot = clipboard_handle.clone();
     let clip_tx_slot = clip_tx.clone();
     let hotkey_for_run = Arc::clone(&live_hotkey);
@@ -443,6 +446,7 @@ fn main() -> ExitCode {
 
         let tray_guard = Arc::new(Mutex::new(install_tray(me_tray)));
         let saved_ime: Rc<RefCell<Option<SavedInputSource>>> = Rc::new(RefCell::new(None));
+        let app_for_trim = app_trim_slot.clone();
         let clip_for_trim = clip_slot.clone();
         let clip_trigger = clip_tx_slot.clone();
 
@@ -453,6 +457,7 @@ fn main() -> ExitCode {
                     let _ = clip_trigger.try_send(());
                 }));
                 ui.set_trim_hook(Box::new(move || {
+                    app_for_trim.trim_memory();
                     clip_for_trim.trim_memory();
                 }));
 

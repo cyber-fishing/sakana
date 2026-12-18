@@ -12,8 +12,12 @@
 use sakana_protocol::logln;
 use sakana_protocol::*;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 同步例外:core.hotkey 的 try-apply 由 Core 直接调用
 /// Host 注入的这个函数(先注册新的,成功再注销旧的)。是函数,不是
@@ -93,6 +97,8 @@ pub struct SettingsHost {
     apply_start_on_boot: Option<ApplyStartOnBoot>,
     open_path: Option<OpenPath>,
     restart_required: bool,
+    /// 读取到损坏的 `settings.tsv` 时置为 true：拒绝覆写原文件以保护用户原字节。
+    corrupt_blocked: bool,
 }
 
 impl SettingsHost {
@@ -102,7 +108,7 @@ impl SettingsHost {
         apply_start_on_boot: Option<ApplyStartOnBoot>,
         open_path: Option<OpenPath>,
     ) -> Self {
-        let persisted = Self::read_persisted(file.as_deref());
+        let (persisted, corrupt_blocked) = Self::read_persisted(file.as_deref());
         // core.* 日志 Path 行(§132,只读):路径 = settings 文件同目录,
         // 与编排层 init 的公式一致(file 随即移入结构体,先算好)。
         let log_path = file
@@ -120,6 +126,7 @@ impl SettingsHost {
             apply_start_on_boot,
             open_path,
             restart_required: false,
+            corrupt_blocked,
         };
         // core.*:V1 四项 Immediate + 日志 Path 行。
         host.register_specs(core_specs(log_path));
@@ -301,6 +308,11 @@ impl SettingsHost {
         self.restart_required
     }
 
+    /// 若磁盘上的 `settings.tsv` 损坏，则进入写保护态（绝不覆写原字节）。
+    pub fn is_corrupt_blocked(&self) -> bool {
+        self.corrupt_blocked
+    }
+
     pub fn model(&self, view: &SettingsViewState) -> SettingsModel {
         SettingsModel {
             rows: self
@@ -332,15 +344,32 @@ impl SettingsHost {
     // 持久化(版本头 + 整体重写 + tmp rename,与 usage 同一规则)
     // ------------------------------------------------------------------
 
-    fn read_persisted(path: Option<&std::path::Path>) -> HashMap<String, String> {
+    fn read_persisted(path: Option<&std::path::Path>) -> (HashMap<String, String>, bool) {
         let mut out = HashMap::new();
-        let Some(path) = path else { return out };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return out;
+        let Some(path) = path else {
+            return (out, false);
         };
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, false),
+            Err(e) => {
+                logln!(
+                    "[warn] settings file unreadable ({}), write-blocked to preserve bytes: {e}",
+                    path.display()
+                );
+                return (out, true);
+            }
+        };
+        if text.trim().is_empty() {
+            return (out, false);
+        }
         let mut lines = text.lines();
         if lines.next() != Some(HEADER) {
-            return out; // 版本不符:整个忽略
+            logln!(
+                "[warn] settings header mismatch ({}), write-blocked to preserve original file",
+                path.display()
+            );
+            return (out, true);
         }
         for line in lines {
             let Some((k, v)) = line.split_once('\t') else {
@@ -356,11 +385,18 @@ impl SettingsHost {
                 out.insert(k.to_string(), v.to_string());
             }
         }
-        out
+        (out, false)
     }
 
     fn persist(&self) {
         let Some(path) = &self.file else { return };
+        if self.corrupt_blocked {
+            logln!(
+                "[warn] settings persist skipped because original file is corrupt: {}",
+                path.display()
+            );
+            return;
+        }
         let mut text = String::from(HEADER);
         text.push('\n');
         for (k, v) in &self.values {
@@ -370,8 +406,16 @@ impl SettingsHost {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tsv.{}.{seq}.tmp", std::process::id()));
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if write_ok.is_err() || std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
             logln!("[warn] settings persist failed: {}", path.display());
         }
     }
@@ -535,16 +579,22 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_falls_back_to_defaults() {
+    fn corrupt_file_falls_back_to_defaults_and_preserves_original_bytes() {
         let dir =
             std::env::temp_dir().join(format!("sakana-settings-test2-{}", std::process::id()));
         let file = dir.join("settings.tsv");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&file, "garbage\ncore.hotkey\tnot-a-hotkey\nbadline\n").unwrap();
+        let original = "garbage\ncore.hotkey\tnot-a-hotkey\nbadline\n";
+        std::fs::write(&file, original).unwrap();
 
-        let host = SettingsHost::new(Some(file.clone()), None, None, None);
+        let mut host = SettingsHost::new(Some(file.clone()), None, None, None);
+        assert!(host.is_corrupt_blocked());
         assert_eq!(host.hotkey(), Hotkey::default());
         assert!(host.hide_on_focus_loss());
+
+        // 即使发生写入，也绝不覆写磁盘上损坏的原文件字节
+        host.commit(KEY_HIDE_ON_FOCUS_LOSS, SettingValue::Bool(false));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -11,11 +11,14 @@ use sakana_macos::pasteboard::CapturedImagePayload;
 use sakana_protocol::IconImage;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static IMG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const HELPER_FLAG: &str = "--helper-image-thumb";
 const LARGE_IMAGE_PIXELS: u64 = 1_000_000;
@@ -24,7 +27,10 @@ const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 pub const ICON_THUMB_SIZE: u32 = 64;
 pub const PREVIEW_MAX_WIDTH: u32 = 360;
+#[cfg(not(test))]
 const MEMORY_THUMB_CAP: usize = 32;
+#[cfg(test)]
+const MEMORY_THUMB_CAP: usize = 4;
 
 fn decode_bounded_image(encoded: &[u8]) -> Result<DynamicImage, String> {
     let mut reader = ImageReader::new(Cursor::new(encoded))
@@ -166,6 +172,37 @@ fn run_subprocess_helper(
     }
 }
 
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("png.{}.{seq}.tmp", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn atomic_save_png(path: &Path, img: &DynamicImage) -> Result<(), String> {
+    let mut buf = Vec::new();
+    let mut cursor = Cursor::new(&mut buf);
+    img.write_to(&mut cursor, ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    atomic_write_bytes(path, &buf)
+}
+
 pub fn write_image_variants(
     encoded: &[u8],
     dst_img: &Path,
@@ -175,12 +212,11 @@ pub fn write_image_variants(
     let img = decode_bounded_image(encoded)?;
     let (w, h) = (img.width(), img.height());
 
-    // 若本身就是标准 PNG 直接落盘，省一次重编码 CPU 与峰值内存。
+    // 若本身就是标准 PNG 直接原子落盘，省一次重编码 CPU 与峰值内存。
     if encoded.starts_with(b"\x89PNG\r\n\x1a\n") {
-        std::fs::write(dst_img, encoded).map_err(|e| e.to_string())?;
+        atomic_write_bytes(dst_img, encoded)?;
     } else {
-        img.save_with_format(dst_img, ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
+        atomic_save_png(dst_img, &img)?;
     }
     let file_size = std::fs::metadata(dst_img).map(|m| m.len()).unwrap_or(0);
 
@@ -190,10 +226,10 @@ pub fn write_image_variants(
     } else {
         img.clone()
     };
-    let _ = preview.save_with_format(dst_preview, ImageFormat::Png);
+    let _ = atomic_save_png(dst_preview, &preview);
 
     let icon = preview.resize(ICON_THUMB_SIZE, ICON_THUMB_SIZE, FilterType::Triangle);
-    let _ = icon.save_with_format(dst_icon, ImageFormat::Png);
+    let _ = atomic_save_png(dst_icon, &icon);
 
     Ok((w, h, file_size))
 }
@@ -236,8 +272,12 @@ pub struct ThumbLru {
 
 impl ThumbLru {
     pub fn load_or_get(&mut self, path: &Path, max_side: u32) -> Option<IconImage> {
-        if let Some(hit) = self.map.get(path) {
-            return Some(hit.clone());
+        if let Some(hit) = self.map.get(path).cloned() {
+            if let Some(pos) = self.order.iter().position(|p| p == path) {
+                self.order.remove(pos);
+                self.order.push_back(path.to_path_buf());
+            }
+            return Some(hit);
         }
         let bytes = std::fs::read(path).ok()?;
         let img = decode_bounded_image(&bytes).ok()?;

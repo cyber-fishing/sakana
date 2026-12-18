@@ -64,6 +64,7 @@ struct CacheSnapshot {
     fav_dir: PathBuf,
     home_dir: Option<PathBuf>,
     custom_file_path: PathBuf,
+    loaded: bool,
     pinned_rev: u64,
     pinned_mtime: Option<SystemTime>,
     custom_mtime: Option<SystemTime>,
@@ -77,8 +78,7 @@ impl CacheSnapshot {
         let p_mtime = file_mtime(&pinned_path(&self.fav_dir));
         let c_mtime = file_mtime(&custom_path(&self.fav_dir));
         let b_paths: Vec<PathBuf> = self.browser_fp.iter().map(|(p, _)| p.clone()).collect();
-        let b_changed =
-            self.entries.is_empty() || browsers::fingerprint(&b_paths) != self.browser_fp;
+        let b_changed = !self.loaded || browsers::fingerprint(&b_paths) != self.browser_fp;
 
         if !b_changed
             && p_rev == self.pinned_rev
@@ -162,6 +162,7 @@ impl CacheSnapshot {
             }
         }
 
+        self.loaded = true;
         self.pinned_rev = p_rev;
         self.pinned_mtime = p_mtime;
         self.custom_mtime = c_mtime;
@@ -352,6 +353,7 @@ impl Module for FavoritesModule {
 
     fn unload(&mut self) {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.loaded = false;
         guard.entries = Arc::new(Vec::new());
     }
 
