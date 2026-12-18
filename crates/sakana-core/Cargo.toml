@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 sakana-protocol.workspace = true
 futures.workspace = true
+
+[lints]
+workspace = true

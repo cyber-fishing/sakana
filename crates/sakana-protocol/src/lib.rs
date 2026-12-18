@@ -1,8 +1,7 @@
 //! sakana-protocol —— Core ↔ Module 协议。
 //!
-//! 本 crate 只包含数据类型、trait 定义与平台中立的诊断日志 sink
-//! (std-only),不含任何平台代码。Core 与所有 Module 都依赖它;
-//! 它不依赖任何 crate。
+//! 本 crate 只包含平台中立的数据类型、trait 定义与诊断日志 sink
+//! (std-only)，不含任何平台或 UI 框架代码。
 
 mod action;
 mod context;
@@ -15,6 +14,7 @@ mod module;
 mod outcome;
 mod presentation;
 mod settings;
+mod wake_widget;
 
 pub use action::{ActionDescriptor, ActionId, Shortcut};
 pub use context::{
@@ -29,9 +29,14 @@ pub use launcher_module::{
     QueryResult,
 };
 pub use module::{Module, ModuleDescriptor, ModuleId};
-pub use outcome::{ModuleOutcome, OutcomeStatus, SessionDisposition, UsageRecordRequest};
-pub use presentation::{IconImage, ResultAccessory, ResultBadge, ResultIcon, ResultPresentation};
+pub use outcome::{
+    ModuleOutcome, OutcomeStatus, PostCloseAction, SessionDisposition, UsageRecordRequest,
+};
+pub use presentation::{
+    IconImage, ResultAccessory, ResultBadge, ResultIcon, ResultPresentation, ResultPreview,
+};
 pub use settings::{
     ApplyPolicy, SettingKey, SettingKind, SettingOption, SettingSpec, SettingValue,
     SettingsChangeSet, SettingsSchema,
 };
+pub use wake_widget::{WakeWidget, WakeWidgetItem, WakeWidgetProvider};

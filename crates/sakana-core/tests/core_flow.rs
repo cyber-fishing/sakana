@@ -210,6 +210,7 @@ impl LauncherModule for FakeModule {
     fn launcher_descriptor(&self) -> LauncherDescriptor {
         LauncherDescriptor {
             trigger: self.trigger.clone(),
+            aliases: Vec::new(),
             is_default: self.is_default,
         }
     }
@@ -458,9 +459,9 @@ fn trigger_spec_is_synthesized_for_non_default_modules() {
 
     core.open_settings();
     let model = core.settings_model().unwrap();
-    // 6 行 = 5 行 core.*(锁键行已随 §148 裁撤)+ bm 的触发词行;
+    // 7 行 = 6 行 core.*(含 core.force_english)+ bm 的触发词行;
     // 默认模块(无触发词)没有该行。
-    assert_eq!(model.rows.len(), 6);
+    assert_eq!(model.rows.len(), 7);
     let keys: Vec<&str> = model.rows.iter().map(|r| r.key.as_ref()).collect();
     assert!(keys.contains(&"module.bm.trigger"));
     assert!(!keys.contains(&"module.default.trigger"));
@@ -1588,9 +1589,8 @@ fn settings_view_lifecycle_and_effects() {
     assert!(core.in_settings());
     assert!(core.session().is_none());
     let model = core.settings_model().unwrap();
-    // log_file + hotkey + hide_on_focus_loss + start_on_boot + dnd_mode
-    // (锁键行已随 §148 裁撤)
-    assert_eq!(model.rows.len(), 5);
+    // log_file + hotkey + force_english + hide_on_focus_loss + start_on_boot + dnd_mode
+    assert_eq!(model.rows.len(), 6);
     assert!(model.rows.iter().any(|r| r.key.as_ref() == "core.log_file"));
     assert_eq!(model.selected, 0);
 

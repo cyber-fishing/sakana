@@ -1,0 +1,36 @@
+//! 关窗后向原前台应用发送 `Cmd+V`（受 `AXIsProcessTrusted` 守卫，无权限时静默退化为仅复制）。
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn sakana_is_accessibility_trusted() -> i32;
+    fn sakana_send_cmd_v() -> i32;
+}
+
+/// 检查进程是否已获 macOS 辅助功能权限（不弹系统授权框）。
+pub fn is_accessibility_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: 纯查询型 Carbon/ApplicationServices API。
+        unsafe { sakana_is_accessibility_trusted() != 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// 在后台线程等待窗口焦点交还前一个前台应用后发送 `Cmd+V`。
+/// 45 ms 退避足以覆盖非抢焦 `NSPanel` 隐藏后的焦点回归。
+pub fn trigger_paste_after_hide() {
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::Builder::new()
+            .name("sakana-paste".into())
+            .spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                // SAFETY: `sakana_send_cmd_v` 内部检查 `AXIsProcessTrusted()` 并释放事件句柄。
+                let _ = unsafe { sakana_send_cmd_v() };
+            })
+            .ok();
+    }
+}

@@ -19,8 +19,8 @@ pub use event::{ActivationTicket, CoreEvent, HostEvent, QueryTicket};
 pub use registry::{ModuleRegistry, RegistryError};
 pub use session::{ActionMenuState, SessionId, SessionState};
 pub use settings::{
-    ApplyHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_HOTKEY, KEY_START_ON_BOOT, NotifyDndMode,
-    OpenPath, SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
+    ApplyHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HOTKEY, KEY_START_ON_BOOT,
+    NotifyDndMode, OpenPath, SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
 };
 pub use spawner::TaskSpawner;
 pub use usage::UsageStore;
@@ -100,6 +100,8 @@ pub struct Core {
     /// Core 拥有的 `module.<id>.trigger` 设置 key(§128):触发词归
     /// Core 路由管——校验/生效都在 Core,不走模块 try_apply。
     trigger_keys: std::collections::HashSet<String>,
+    /// 空输入态唤醒信息槽位（为未来 To Do / 日程预留，默认空、零开销）。
+    wake_widgets: Vec<Box<dyn WakeWidgetProvider>>,
 }
 
 impl Core {
@@ -133,6 +135,7 @@ impl Core {
             focused: false,
             effects: Vec::new(),
             trigger_keys: std::collections::HashSet::new(),
+            wake_widgets: Vec::new(),
         };
         core.load_modules()?;
         // 免打扰开关的初始值同步给 host(托盘状态图标,§127):
@@ -290,6 +293,67 @@ impl Core {
         } else {
             self.focused = true;
             self.effects.push(CoreEffect::FocusInput);
+        }
+    }
+
+    /// 注册空态唤醒信息 Provider（默认无注册、零开销）。
+    pub fn register_wake_widget(&mut self, provider: Box<dyn WakeWidgetProvider>) {
+        self.wake_widgets.push(provider);
+    }
+
+    /// 采样空输入态唤醒信息卡片；有输入时返回空。
+    pub fn wake_widgets(&self) -> Vec<WakeWidget> {
+        let Some(s) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        if !s.raw_input.is_empty() || self.wake_widgets.is_empty() {
+            return Vec::new();
+        }
+        self.wake_widgets
+            .iter()
+            .filter_map(|p| p.snapshot())
+            .collect()
+    }
+
+    /// 唤起时是否需要强制切换英文输入源。
+    pub fn force_english(&self) -> bool {
+        self.settings.force_english()
+    }
+
+    /// 当前活跃模块名称（供 UI 展示克制的模态徽章；默认模块返回 None）。
+    pub fn active_modal_badge(&self) -> Option<Arc<str>> {
+        let s = self.session.as_ref()?;
+        if self.registry.default_module() == Some(&s.active_module) {
+            return None;
+        }
+        self.registry
+            .module(&s.active_module)
+            .map(|m| Arc::from(m.descriptor().name))
+    }
+
+    /// 打开并预填指定前缀（如托盘直达剪贴板 `"c "` 或收藏夹 `"f "`）。
+    pub fn open_with_input(&mut self, prefix: String) {
+        self.settings_view = None;
+        if self.session.is_none() {
+            let id = SessionId(self.next_session_id);
+            self.next_session_id += 1;
+            let Some(default_module) = self.registry.default_module().cloned() else {
+                return;
+            };
+            self.session = Some(SessionState::new(id, default_module));
+            self.visible = true;
+            self.focused = true;
+            self.effects.push(CoreEffect::ShowLauncher);
+            self.effects.push(CoreEffect::FocusInput);
+        } else {
+            self.visible = true;
+            self.focused = true;
+            self.effects.push(CoreEffect::FocusInput);
+        }
+        if prefix.is_empty() {
+            self.run_query();
+        } else {
+            self.input_changed(prefix);
         }
     }
 
@@ -691,18 +755,27 @@ impl Core {
     /// trigger 之后的剩余输入原样交给 Module(如 `ext:pdf` 语义不属于 Core)。
     /// 触发词取生效值(设置覆盖 ?? 模块声明,§128)。
     fn route(&self, input: &str) -> (ModuleId, String) {
-        // 最长的有效匹配优先:自定义 // 不会被先注册的 / 遮蔽。
+        // 最长的有效匹配优先:主触发词与别名均参与路由。
         if let Some((_, id, query)) = self
             .registry
             .launcher_descriptors()
-            .filter_map(|(id, descriptor)| {
-                let trigger = self.effective_trigger_of(id, descriptor.trigger.as_deref())?;
-                let query = match_trigger(input, &trigger)?;
-                Some((trigger.len(), id.clone(), query))
+            .flat_map(|(id, descriptor)| {
+                let mut triggers = Vec::new();
+                if let Some(primary) = self.effective_trigger_of(id, descriptor.trigger.as_deref())
+                {
+                    triggers.push(primary);
+                }
+                for alias in descriptor.aliases {
+                    if !triggers.contains(&alias) {
+                        triggers.push(alias);
+                    }
+                }
+                triggers.into_iter().map(move |t| (id.clone(), t))
             })
-            // 最长优先;同长(只有手工/历史持久化冲突能造出,提交时
-            // 全等会被拒)按注册序先到先赢——与 §128 容错条款一致(§142)。
-            // max_by_key 在并列时取最后一个,方向相反,故用 reduce。
+            .filter_map(|(id, trigger)| {
+                let query = match_trigger(input, &trigger)?;
+                Some((trigger.len(), id, query))
+            })
             .reduce(|best, cur| if cur.0 > best.0 { cur } else { best })
         {
             return (id, query);
@@ -750,6 +823,12 @@ impl Core {
             {
                 return Err(format!(
                     "触发词 \"{candidate}\" 已被模块 {} 使用",
+                    id.as_str()
+                ));
+            }
+            if descriptor.aliases.iter().any(|a| a == candidate) {
+                return Err(format!(
+                    "触发词 \"{candidate}\" 与模块 {} 的别名冲突",
                     id.as_str()
                 ));
             }
@@ -936,6 +1015,11 @@ impl Core {
             OutcomeStatus::Success => {
                 if outcome.session == SessionDisposition::Close {
                     self.close_session();
+                    if outcome.post_close == PostCloseAction::Paste {
+                        self.effects.push(CoreEffect::PasteToPreviousApp);
+                    }
+                } else if outcome.refresh_query {
+                    self.run_query();
                 }
             }
             OutcomeStatus::Failed(e) => {
@@ -973,6 +1057,7 @@ impl Core {
         match host {
             HostEvent::HotkeyPressed => self.hotkey_pressed(),
             HostEvent::ShowRequested => self.show_requested(),
+            HostEvent::OpenWithInput(prefix) => self.open_with_input(prefix),
             HostEvent::FocusLost => self.focus_lost(),
             HostEvent::FocusGained => self.focus_gained(),
             HostEvent::OpenSettings => self.open_settings(),
