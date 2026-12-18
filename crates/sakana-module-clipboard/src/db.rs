@@ -287,6 +287,48 @@ impl ClipboardDb {
         Ok(())
     }
 
+    /// 设置或清除单条记录的别名（空白串自动归一为 `None`）。
+    pub fn update_alias(&self, id: &str, alias: Option<&str>) -> Result<(), String> {
+        let normalized = alias.map(str::trim).filter(|s| !s.is_empty());
+        self.conn
+            .execute(
+                "UPDATE clipboard_history SET alias = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 从共享 `favorites/pinned.toml` 反向对齐置顶状态与别名（保证 Favorites → Clipboard 双向一致）。
+    pub fn sync_from_pinned(&self, pinned: &[(String, Option<String>)]) -> Result<(), String> {
+        let pinned_ids: std::collections::HashSet<&str> =
+            pinned.iter().map(|(id, _)| id.as_str()).collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM clipboard_history WHERE is_favorite = 1")
+            .map_err(|e| e.to_string())?;
+        let current_favs: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for fav_id in current_favs {
+            if !pinned_ids.contains(fav_id.as_str()) {
+                let _ = self.set_favorite(&fav_id, false);
+            }
+        }
+        for (id, alias) in pinned {
+            let normalized = alias.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let _ = self.conn.execute(
+                "UPDATE clipboard_history SET is_favorite = 1, alias = ?1 WHERE id = ?2",
+                params![normalized, id],
+            );
+        }
+        Ok(())
+    }
+
     pub fn delete(&self, id: &str) -> Result<RemovedMediaPaths, String> {
         let removed = self.collect_media_for_ids(&[id.to_string()]);
         self.conn
@@ -559,6 +601,20 @@ mod tests {
             .unwrap();
         assert_eq!(pct_only.len(), 1);
         assert_eq!(pct_only[0].id, "ancient-1");
+
+        // 3) update_alias 修改与清空别名即时可检索
+        db.update_alias("ancient-1", Some("  prod-key  ")).unwrap();
+        let renamed = db
+            .search_full_db(None, false, &["prod-key".into()], 20)
+            .unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].alias.as_deref(), Some("prod-key"));
+
+        db.update_alias("ancient-1", Some("   ")).unwrap();
+        let cleared = db
+            .search_full_db(None, false, &["prod-key".into()], 20)
+            .unwrap();
+        assert!(cleared.is_empty());
     }
 
     #[test]

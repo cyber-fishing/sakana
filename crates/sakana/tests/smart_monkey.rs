@@ -285,7 +285,7 @@ enum MonkeyOp {
     // 对抗浮层/指针/粘贴探针
     PasteIntoRuntime(u8),
     ClickVisibleRow,
-    ClickActionMenuRow,
+    ClickActionMenuRow(u8),
     ClickBackgroundRowProbe,
     PointerDragAndCancel,
     WheelBurst,
@@ -332,7 +332,7 @@ const ALL_MONKEY_OPS: [MonkeyOp; 40] = [
     MonkeyOp::KeyLeftRight(true),
     MonkeyOp::PasteIntoRuntime(0),
     MonkeyOp::ClickVisibleRow,
-    MonkeyOp::ClickActionMenuRow,
+    MonkeyOp::ClickActionMenuRow(0),
     MonkeyOp::ClickBackgroundRowProbe,
     MonkeyOp::PointerDragAndCancel,
     MonkeyOp::WheelBurst,
@@ -359,6 +359,7 @@ fn materialize_op(base: MonkeyOp, rng: &mut DeterministicRng) -> MonkeyOp {
         MonkeyOp::TypeChar(_) => MonkeyOp::TypeChar(rng.next_usize(10) as u8),
         MonkeyOp::KeyLeftRight(_) => MonkeyOp::KeyLeftRight(rng.next_bool()),
         MonkeyOp::PasteIntoRuntime(_) => MonkeyOp::PasteIntoRuntime(rng.next_usize(6) as u8),
+        MonkeyOp::ClickActionMenuRow(_) => MonkeyOp::ClickActionMenuRow(rng.next_usize(6) as u8),
         MonkeyOp::SettingsHotkeyPress(_) => MonkeyOp::SettingsHotkeyPress(rng.next_usize(5) as u8),
         MonkeyOp::ImePreedit(_) => MonkeyOp::ImePreedit(rng.next_usize(4) as u8),
         MonkeyOp::ImeCommit(_) => MonkeyOp::ImeCommit(rng.next_usize(4) as u8),
@@ -465,8 +466,9 @@ impl LiveMonkeyEnv {
     fn state_fingerprint(&self) -> String {
         let s = &self.rt.state;
         let srow = s.settings_model().map(|m| m.selected).unwrap_or(0);
+        let arow = s.action_menu_model().map(|m| m.selected).unwrap_or(0);
         format!(
-            "{}|{}|{}|rows={}|sel={}|prev={}|pend={}|srow={}",
+            "{}|{}|{}|rows={}|sel={}|prev={}|pend={}|srow={}|arow={}",
             s.g1_node().node_id(),
             s.g2_node().node_id(),
             s.g3_node().node_id(),
@@ -480,6 +482,7 @@ impl LiveMonkeyEnv {
             ),
             u8::from(self.spawner.pending_len() > 0),
             srow,
+            arow,
         )
     }
 
@@ -492,7 +495,10 @@ impl LiveMonkeyEnv {
             + u8::from(
                 matches!(
                     s.g2_node(),
-                    G2Node::ActionMenuOverlay | G2Node::SettingsTextEdit | G2Node::HotkeyCapture
+                    G2Node::ActionMenuOverlay
+                        | G2Node::InlinePromptOverlay
+                        | G2Node::SettingsTextEdit
+                        | G2Node::HotkeyCapture
                 ) || matches!(
                     s.g3_node(),
                     G3Node::ImeComposing | G3Node::ImeCancelledDrain
@@ -637,13 +643,16 @@ impl LiveMonkeyEnv {
                 let before_raw = self.rt.state.core.session().map(|s| s.raw_input.clone());
                 self.rt.paste(payload);
                 self.rt.frame(1.0 / 60.0);
-                // 访问范围门控校验：ActionMenuOverlay / Settings / Hidden 下，粘贴不得修改搜索会话 raw_input！
-                if before_g2 == G2Node::ActionMenuOverlay {
+                // 访问范围门控校验：ActionMenuOverlay / InlinePromptOverlay / Settings / Hidden 下，粘贴不得修改搜索会话 raw_input！
+                if matches!(
+                    before_g2,
+                    G2Node::ActionMenuOverlay | G2Node::InlinePromptOverlay
+                ) {
                     self.shadow.overlay_paste_probes += 1;
                     let after_raw = self.rt.state.core.session().map(|s| s.raw_input.clone());
                     assert_eq!(
                         before_raw, after_raw,
-                        "{step_ctx}: SECURITY/SCOPE LEAK: rt.paste mutated search raw_input behind ActionMenuOverlay! before={before_raw:?} after={after_raw:?}"
+                        "{step_ctx}: SECURITY/SCOPE LEAK: rt.paste mutated search raw_input behind {before_g2:?}! before={before_raw:?} after={after_raw:?}"
                     );
                 }
             }
@@ -654,18 +663,32 @@ impl LiveMonkeyEnv {
                     self.rt.pointer_up(x, y);
                 }
             }
-            MonkeyOp::ClickActionMenuRow => {
-                if let Some((x, y)) = self.rt.find("action-row-0") {
-                    self.rt.pointer_move(x, y);
-                    self.rt.pointer_down(x, y);
-                    self.rt.pointer_up(x, y);
+            MonkeyOp::ClickActionMenuRow(idx) => {
+                let count = self
+                    .rt
+                    .state
+                    .action_menu_model()
+                    .map(|m| m.rows.len())
+                    .unwrap_or(0);
+                if count > 0 {
+                    let key = format!("action-row-{}", (idx as usize) % count);
+                    if let Some((x, y)) = self.rt.find(&key) {
+                        self.rt.pointer_move(x, y);
+                        self.rt.pointer_down(x, y);
+                        self.rt.pointer_up(x, y);
+                    }
                 }
             }
             MonkeyOp::ClickBackgroundRowProbe => {
-                if self.rt.state.g2_node() == G2Node::ActionMenuOverlay {
+                let cur_g2 = self.rt.state.g2_node();
+                if matches!(
+                    cur_g2,
+                    G2Node::ActionMenuOverlay | G2Node::InlinePromptOverlay
+                ) {
                     self.shadow.overlay_row_click_probes += 1;
                     let before_sel = self.rt.state.core.session().and_then(|s| s.selected);
                     let before_menu = self.rt.state.core.in_action_menu();
+                    let before_prompt = self.rt.state.core.in_inline_prompt();
                     // 故意尝试直接点击被浮层遮挡的背景结果行 + 直接调用 select_and_activate_row
                     if let Some((x, y)) = self.rt.find("result-row-0") {
                         self.rt.pointer_move(x, y);
@@ -681,12 +704,17 @@ impl LiveMonkeyEnv {
                     assert_eq!(
                         self.rt.state.core.session().and_then(|s| s.selected),
                         before_sel,
-                        "{step_ctx}: background selection mutated behind ActionMenuOverlay"
+                        "{step_ctx}: background selection mutated behind {cur_g2:?}"
                     );
                     assert_eq!(
                         self.rt.state.core.in_action_menu(),
                         before_menu,
-                        "{step_ctx}: background row press leaked through ActionMenuOverlay"
+                        "{step_ctx}: background row press leaked through {cur_g2:?}"
+                    );
+                    assert_eq!(
+                        self.rt.state.core.in_inline_prompt(),
+                        before_prompt,
+                        "{step_ctx}: background row press leaked through {cur_g2:?}"
                     );
                 }
             }
@@ -914,7 +942,10 @@ impl LiveMonkeyEnv {
                 diag()
             ),
             _ => assert!(
-                matches!(g2, G2Node::SearchInput | G2Node::ActionMenuOverlay),
+                matches!(
+                    g2,
+                    G2Node::SearchInput | G2Node::ActionMenuOverlay | G2Node::InlinePromptOverlay
+                ),
                 "{ctx}: Search {g1:?} paired with {g2:?}\n{}",
                 diag()
             ),
@@ -1018,15 +1049,36 @@ impl LiveMonkeyEnv {
             }
         }
         let a11y = self.rt.accessibility_tree();
-        let has_dialog = a11y
+        let has_action_dialog = a11y
             .nodes
             .iter()
             .any(|(_, n)| n.role() == Role::Dialog && n.label() == Some("动作菜单"));
         assert_eq!(
-            has_dialog,
+            has_action_dialog,
             g2 == G2Node::ActionMenuOverlay,
-            "{ctx}: a11y Dialog={has_dialog} vs g2={g2:?}"
+            "{ctx}: a11y action Dialog={has_action_dialog} vs g2={g2:?}"
         );
+        let has_prompt_dialog = a11y
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::Dialog && n.label() == Some("行内输入"));
+        assert_eq!(
+            has_prompt_dialog,
+            g2 == G2Node::InlinePromptOverlay,
+            "{ctx}: a11y prompt Dialog={has_prompt_dialog} vs g2={g2:?}"
+        );
+        if g2 == G2Node::InlinePromptOverlay {
+            assert!(
+                self.rt.find("inline-prompt-input").is_some(),
+                "{ctx}: InlinePromptOverlay missing inline-prompt-input"
+            );
+            assert!(
+                !s.query.focused && s.prompt_edit.focused,
+                "{ctx}: InlinePromptOverlay focus mismatch: query={} prompt={}",
+                s.query.focused,
+                s.prompt_edit.focused
+            );
+        }
         if g1 == G1Node::Settings {
             assert!(
                 self.rt.find("settings-view").is_some(),
@@ -1192,9 +1244,18 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
                     })
                 }) =>
             {
-                40
+                48
             }
-            (G1Node::Settings, G2Node::SettingsNav, MonkeyOp::KeyDown) => 24,
+            (G1Node::Settings, G2Node::SettingsNav, MonkeyOp::SettingsActivateRow)
+                if s.settings_model().is_some_and(|m| {
+                    m.rows
+                        .get(m.selected)
+                        .is_some_and(|r| matches!(r.kind, sakana_protocol::SettingKind::Hotkey))
+                }) =>
+            {
+                16
+            }
+            (G1Node::Settings, G2Node::SettingsNav, MonkeyOp::KeyDown) => 28,
             (
                 G1Node::Settings,
                 G2Node::SettingsNav,
@@ -1208,26 +1269,73 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
             ) => 3,
             (G1Node::Settings, _, _) => 1,
 
-            // ActionMenuOverlay 态：集中火力攻击浮层隔离红线（粘贴、点背景行、菜单导航、执行、Esc）
+            // ActionMenuOverlay 态：集中火力攻击浮层隔离红线，并主动引导进入 InlinePromptOverlay
+            (_, G2Node::ActionMenuOverlay, MonkeyOp::KeyEnter)
+                if s.action_menu_model().is_some_and(|m| {
+                    m.rows
+                        .get(m.selected)
+                        .is_some_and(|r| r.label.contains("别名"))
+                }) =>
+            {
+                64
+            }
+            (_, G2Node::ActionMenuOverlay, MonkeyOp::KeyDown)
+                if s.action_menu_model()
+                    .is_some_and(|m| m.rows.iter().any(|r| r.label.contains("别名"))) =>
+            {
+                48
+            }
             (
                 _,
                 G2Node::ActionMenuOverlay,
+                MonkeyOp::ClickBackgroundRowProbe | MonkeyOp::PasteIntoRuntime(_),
+            ) => 22,
+            (_, G2Node::ActionMenuOverlay, MonkeyOp::KeyDown) => 20,
+            (
+                _,
+                G2Node::ActionMenuOverlay,
+                MonkeyOp::ClickActionMenuRow(_) | MonkeyOp::KeyEnter,
+            ) => 5,
+            (
+                _,
+                G2Node::ActionMenuOverlay,
+                MonkeyOp::TypeChar(_) | MonkeyOp::KeyUp | MonkeyOp::KeyEscape | MonkeyOp::KeyTab,
+            ) => 4,
+            (_, G2Node::ActionMenuOverlay, _) => 1,
+
+            // InlinePromptOverlay 态：集中压测单行输入浮层聚焦隔离、编辑、提交与取消
+            (
+                _,
+                G2Node::InlinePromptOverlay,
                 MonkeyOp::ClickBackgroundRowProbe
                 | MonkeyOp::PasteIntoRuntime(_)
                 | MonkeyOp::TypeChar(_)
+                | MonkeyOp::Backspace
+                | MonkeyOp::KeyEnter
+                | MonkeyOp::KeyEscape,
+            ) => 18,
+            (
+                _,
+                G2Node::InlinePromptOverlay,
+                MonkeyOp::KeyTab
                 | MonkeyOp::KeyDown
                 | MonkeyOp::KeyUp
-                | MonkeyOp::ClickActionMenuRow
-                | MonkeyOp::KeyEnter
-                | MonkeyOp::KeyEscape
-                | MonkeyOp::KeyTab,
-            ) => 10,
-            (_, G2Node::ActionMenuOverlay, _) => 1,
+                | MonkeyOp::FocusLost
+                | MonkeyOp::KeyCmdComma,
+            ) => 8,
+            (_, G2Node::InlinePromptOverlay, _) => 1,
 
-            // SearchInput 态：有在途异步时推动完成与乱序竞态；有结果时深入 Tab/预览/IME/点击
-            (_, G2Node::SearchInput, MonkeyOp::PumpAsyncInOrder) if has_pending => 14,
-            (_, G2Node::SearchInput, MonkeyOp::PumpAsyncOutOfOrder) if has_pending => 8,
-            (_, G2Node::SearchInput, MonkeyOp::KeyTab) if has_rows => 18,
+            // SearchInput 态：有在途激活/查询时推动完成与乱序竞态；有结果时深入 Tab/预览/IME/点击
+            (_, G2Node::SearchInput, MonkeyOp::PumpAsyncInOrder)
+                if s.core
+                    .session()
+                    .is_some_and(|sess| sess.activation_in_flight) =>
+            {
+                80
+            }
+            (_, G2Node::SearchInput, MonkeyOp::PumpAsyncInOrder) if has_pending => 36,
+            (_, G2Node::SearchInput, MonkeyOp::PumpAsyncOutOfOrder) if has_pending => 12,
+            (_, G2Node::SearchInput, MonkeyOp::KeyTab) if has_rows => 22,
             (
                 _,
                 G2Node::SearchInput,
@@ -1508,5 +1616,99 @@ fn l3_clipboard_favorites_sync_and_cold_restart_persistence() {
             .iter()
             .any(|r| r.title.contains("survives-cold-restart-token")),
         "SQLite clipboard history must survive cold restart"
+    );
+}
+
+#[test]
+fn l3_inline_prompt_alias_edit_clear_and_bidirectional_sync() {
+    let mut env = LiveMonkeyEnv::new("inline-prompt-alias");
+    // 1. 打开剪贴板，置顶首条记录并打开“设置别名”行内输入浮层
+    env.execute(MonkeyOp::OpenWithClipboard, "open clipboard");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump clipboard");
+    assert!(!env.rt.state.rows.is_empty());
+
+    // Tab -> 选到“收藏到统一收藏夹”（index 2）-> Enter
+    env.execute(MonkeyOp::KeyTab, "open clip menu for pin");
+    env.execute(MonkeyOp::KeyDown, "menu down 1");
+    env.execute(MonkeyOp::KeyDown, "menu down 2");
+    env.execute(MonkeyOp::KeyEnter, "activate pin");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump pin completion");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump pin refresh query");
+    assert_eq!(env.rt.state.g2_node(), G2Node::SearchInput);
+
+    // Tab -> 选到“设置别名”（index 3）-> Enter -> 进入 G2::InlinePromptOverlay
+    env.execute(MonkeyOp::KeyTab, "open clip menu for alias");
+    env.execute(MonkeyOp::KeyDown, "menu down 1");
+    env.execute(MonkeyOp::KeyDown, "menu down 2");
+    env.execute(MonkeyOp::KeyDown, "menu down 3");
+    env.execute(MonkeyOp::KeyEnter, "activate edit alias");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump prompt open");
+    assert_eq!(env.rt.state.g2_node(), G2Node::InlinePromptOverlay);
+
+    // 浮层期间的粘贴与背景点击不得污染搜索输入或选区
+    env.execute(MonkeyOp::ClickBackgroundRowProbe, "probe background click");
+    env.rt.update(|s, _tx| {
+        s.prompt_edit.clear();
+        s.prompt_edit.text = "alpha-tag".into();
+    });
+    env.execute(MonkeyOp::KeyEnter, "submit clip alias");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump alias submit completion");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump alias refresh query");
+    assert_eq!(env.rt.state.g2_node(), G2Node::SearchInput);
+
+    // 在剪贴板与收藏夹均可凭 #alpha-tag 检索到该条目
+    env.rt.update(|s, tx| {
+        s.query.text = "c alpha-tag".into();
+        s.on_query_text_changed(tx);
+    });
+    env.execute(MonkeyOp::PumpAsyncInOrder, "query clip by alpha-tag");
+    assert_eq!(env.rt.state.rows.len(), 1);
+
+    env.rt.update(|s, tx| {
+        s.query.text = "f alpha-tag".into();
+        s.on_query_text_changed(tx);
+    });
+    env.execute(MonkeyOp::PumpAsyncInOrder, "query fav by alpha-tag");
+    assert_eq!(env.rt.state.rows.len(), 1);
+
+    // 2. 在统一收藏夹侧行内改名为 beta-tag，验证反向同步回剪贴板并跨冷重启存活
+    env.execute(MonkeyOp::KeyTab, "open fav menu for alias");
+    // 置顶项的“修改 / 清除别名”在倒数第 2 项
+    let alias_idx = env
+        .rt
+        .state
+        .action_menu_model()
+        .expect("fav menu")
+        .rows
+        .iter()
+        .position(|r| r.label.contains("别名"))
+        .expect("fav alias action");
+    for _ in 0..alias_idx {
+        env.execute(MonkeyOp::KeyDown, "fav menu down");
+    }
+    env.execute(MonkeyOp::KeyEnter, "activate fav alias prompt");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump fav prompt open");
+    assert_eq!(env.rt.state.g2_node(), G2Node::InlinePromptOverlay);
+    assert_eq!(env.rt.state.prompt_edit.text, "alpha-tag");
+
+    env.rt.update(|s, _tx| {
+        s.prompt_edit.text = "beta-tag".into();
+    });
+    env.execute(MonkeyOp::KeyEnter, "submit fav alias");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump fav alias submit");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump fav alias refresh");
+
+    env.execute(MonkeyOp::ColdRestart, "cold restart after alias sync");
+    env.rt.update(|s, tx| {
+        s.dispatch_core_event(
+            CoreEvent::Host(HostEvent::OpenWithInput("c beta-tag".into())),
+            tx,
+        );
+    });
+    env.execute(MonkeyOp::PumpAsyncInOrder, "query clip after cold restart");
+    assert_eq!(
+        env.rt.state.rows.len(),
+        1,
+        "Favorites alias edit must bidirectionally sync to Clipboard and survive cold restart"
     );
 }

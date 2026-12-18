@@ -15,13 +15,14 @@ use sakana_macos::launch;
 use sakana_macos::pasteboard::{self, ClipboardCapture};
 use sakana_protocol::*;
 use sakana_util_common::favorites_store::{
-    self, FavoriteKind, PinnedFavorite, favorites_dir_from_module_data, now_unix_secs,
+    self, FavoriteKind, PinnedFavorite, favorites_dir_from_module_data, now_unix_secs, pinned_path,
     retain_favorite_image, stable_content_id,
 };
 use sakana_util_common::{matcher, pinyin_index, url};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 const SETTING_TEXT_DAYS: &str = "text_retention_days";
 const SETTING_IMAGE_DAYS: &str = "image_retention_days";
@@ -32,6 +33,7 @@ const ACTION_ALT_TRANSFER: ActionId = ActionId(1);
 const ACTION_TOGGLE_FAVORITE: ActionId = ActionId(2);
 const ACTION_OPEN_EXTERNAL: ActionId = ActionId(3);
 const ACTION_DELETE: ActionId = ActionId(4);
+const ACTION_EDIT_ALIAS: ActionId = ActionId(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrimaryAction {
@@ -65,6 +67,8 @@ struct SharedState {
     fav_dir: PathBuf,
     config: ClipboardConfig,
     thumbs: ThumbLru,
+    last_pinned_rev: u64,
+    last_pinned_mtime: Option<SystemTime>,
 }
 
 /// 供编排层（Rune `App::on_clipboard_change` / 休眠钩子）安全调用的轻量句柄。
@@ -242,6 +246,8 @@ impl ClipboardModule {
             fav_dir: PathBuf::new(),
             config: ClipboardConfig::default(),
             thumbs: ThumbLru::default(),
+            last_pinned_rev: 0,
+            last_pinned_mtime: None,
         }));
         Self {
             descriptor: ModuleDescriptor {
@@ -320,6 +326,30 @@ fn record_matches_query(rec: &ClipRecord, q_lower: &str) -> bool {
         keys.push(p);
     }
     matcher::multi_token_score(q_lower, &keys).is_some()
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn sync_pinned_changes_into_db(guard: &mut SharedState) {
+    let cur_rev = favorites_store::pinned_revision();
+    let p_path = pinned_path(&guard.fav_dir);
+    let cur_mtime = file_mtime(&p_path);
+    if cur_rev == guard.last_pinned_rev && cur_mtime == guard.last_pinned_mtime {
+        return;
+    }
+    if cur_mtime.is_some() || guard.last_pinned_mtime.is_some() {
+        let pinned: Vec<(String, Option<String>)> = favorites_store::load_pinned(&guard.fav_dir)
+            .into_iter()
+            .map(|p| (p.id, p.alias))
+            .collect();
+        if let Some(db) = guard.db.as_ref() {
+            let _ = db.sync_from_pinned(&pinned);
+        }
+    }
+    guard.last_pinned_rev = cur_rev;
+    guard.last_pinned_mtime = cur_mtime;
 }
 
 fn remove_files(paths: &[String]) {
@@ -410,6 +440,9 @@ impl Module for ClipboardModule {
         guard.media_dir = media_dir;
         guard.stage_dir = stage_dir;
         guard.fav_dir = fav_dir;
+        guard.last_pinned_rev = 0;
+        guard.last_pinned_mtime = None;
+        sync_pinned_changes_into_db(&mut guard);
         Ok(())
     }
 
@@ -523,7 +556,8 @@ impl LauncherModule for ClipboardModule {
             };
             let tokens: Vec<String> = q_lower.split_whitespace().map(str::to_owned).collect();
             let (recent_rows, full_db_rows) = {
-                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                sync_pinned_changes_into_db(&mut guard);
                 let Some(db) = guard.db.as_ref() else {
                     return Ok(QueryResponse { items: Vec::new() });
                 };
@@ -580,18 +614,30 @@ impl LauncherModule for ClipboardModule {
         };
         let rel_time = format_relative_time(rec.updated_at);
         let mut badges = Vec::new();
+        if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
+            badges.push(ResultBadge {
+                text: Arc::from(format!("#{alias}")),
+            });
+        }
         if rec.is_favorite {
             badges.push(ResultBadge {
                 text: Arc::from("★ 收藏"),
             });
         }
+        let with_alias_prefix = |base: String| -> Arc<str> {
+            if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
+                Arc::from(format!("#{alias} · {base}"))
+            } else {
+                Arc::from(base)
+            }
+        };
 
         match rec.kind {
             ClipKind::Text => {
                 let is_link = url::is_http_url(&rec.content);
                 let mut pres = ResultPresentation::new(single_line_excerpt(&rec.content, 68));
                 pres.glyph = Some(Arc::from(if is_link { "↗" } else { "⎘" }));
-                pres.subtitle = Some(Arc::from(if is_link {
+                pres.subtitle = Some(with_alias_prefix(if is_link {
                     url::extract_domain(&rec.content)
                 } else {
                     format!("{} 字符", rec.content.chars().count())
@@ -601,23 +647,27 @@ impl LauncherModule for ClipboardModule {
 
                 let lines = rec.content.lines().count().max(1);
                 let excerpt: String = rec.content.chars().take(4000).collect();
+                let mut metadata = vec![
+                    (
+                        Arc::from("类型"),
+                        Arc::from(if is_link { "链接" } else { "文本" }),
+                    ),
+                    (
+                        Arc::from("长度"),
+                        Arc::from(format!(
+                            "{} 字符 · {} 行",
+                            rec.content.chars().count(),
+                            lines
+                        )),
+                    ),
+                    (Arc::from("时间"), Arc::from(rel_time)),
+                ];
+                if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
+                    metadata.push((Arc::from("别名"), Arc::from(alias)));
+                }
                 pres.preview = Some(ResultPreview::Text {
                     content: Arc::from(excerpt),
-                    metadata: vec![
-                        (
-                            Arc::from("类型"),
-                            Arc::from(if is_link { "链接" } else { "文本" }),
-                        ),
-                        (
-                            Arc::from("长度"),
-                            Arc::from(format!(
-                                "{} 字符 · {} 行",
-                                rec.content.chars().count(),
-                                lines
-                            )),
-                        ),
-                        (Arc::from("时间"), Arc::from(rel_time)),
-                    ],
+                    metadata,
                 });
                 pres
             }
@@ -626,7 +676,7 @@ impl LauncherModule for ClipboardModule {
                 pres.glyph = Some(Arc::from("▣"));
                 let dims = format!("{}×{}", rec.width.unwrap_or(0), rec.height.unwrap_or(0));
                 let size_str = format_bytes(rec.file_size.unwrap_or(0));
-                pres.subtitle = Some(Arc::from(format!("{dims} · {size_str}")));
+                pres.subtitle = Some(with_alias_prefix(format!("{dims} · {size_str}")));
                 pres.badges = badges;
                 pres.accessory = Some(ResultAccessory::Text(Arc::from(rel_time.as_str())));
 
@@ -647,41 +697,49 @@ impl LauncherModule for ClipboardModule {
                     .or(rec.image_path.as_deref())
                     .map(PathBuf::from)
                     .unwrap_or_default();
+                let mut metadata = vec![
+                    (Arc::from("类型"), Arc::from("图片")),
+                    (Arc::from("尺寸"), Arc::from(dims)),
+                    (Arc::from("大小"), Arc::from(size_str)),
+                    (Arc::from("时间"), Arc::from(rel_time)),
+                ];
+                if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
+                    metadata.push((Arc::from("别名"), Arc::from(alias)));
+                }
                 pres.preview = Some(ResultPreview::Image {
                     path: preview_path,
                     thumbnail: preview_thumb,
                     width: rec.width.unwrap_or(0),
                     height: rec.height.unwrap_or(0),
                     file_size: rec.file_size.unwrap_or(0),
-                    metadata: vec![
-                        (Arc::from("类型"), Arc::from("图片")),
-                        (Arc::from("尺寸"), Arc::from(dims)),
-                        (Arc::from("大小"), Arc::from(size_str)),
-                        (Arc::from("时间"), Arc::from(rel_time)),
-                    ],
+                    metadata,
                 });
                 pres
             }
             ClipKind::File => {
                 let mut pres = ResultPresentation::new(rec.content.as_str());
                 pres.glyph = Some(Arc::from("▤"));
-                pres.subtitle = rec.file_paths.first().map(|p| Arc::from(p.as_str()));
+                pres.subtitle = rec.file_paths.first().map(|p| with_alias_prefix(p.clone()));
                 pres.badges = badges;
                 pres.accessory = Some(ResultAccessory::Text(Arc::from(rel_time.as_str())));
+                let mut metadata = vec![
+                    (Arc::from("类型"), Arc::from("文件")),
+                    (
+                        Arc::from("数量"),
+                        Arc::from(format!("{} 项", rec.file_paths.len())),
+                    ),
+                    (Arc::from("时间"), Arc::from(rel_time)),
+                ];
+                if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
+                    metadata.push((Arc::from("别名"), Arc::from(alias)));
+                }
                 pres.preview = Some(ResultPreview::FileList {
                     paths: rec
                         .file_paths
                         .iter()
                         .map(|s| Arc::from(s.as_str()))
                         .collect(),
-                    metadata: vec![
-                        (Arc::from("类型"), Arc::from("文件")),
-                        (
-                            Arc::from("数量"),
-                            Arc::from(format!("{} 项", rec.file_paths.len())),
-                        ),
-                        (Arc::from("时间"), Arc::from(rel_time)),
-                    ],
+                    metadata,
                 });
                 pres
             }
@@ -722,6 +780,15 @@ impl LauncherModule for ClipboardModule {
                     "取消收藏".into()
                 } else {
                     "收藏到统一收藏夹".into()
+                },
+                shortcut: None,
+            },
+            ActionDescriptor {
+                id: ACTION_EDIT_ALIAS,
+                label: if rec.alias.is_some() {
+                    "修改 / 清除别名".into()
+                } else {
+                    "设置别名".into()
                 },
                 shortcut: None,
             },
@@ -843,10 +910,21 @@ impl LauncherModule for ClipboardModule {
                             .map_err(|e| e.to_string())
                     };
                     match sync_res {
-                        Ok(()) => ModuleOutcome::keep_open_and_refresh(),
+                        Ok(()) => {
+                            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                            g.last_pinned_rev = favorites_store::pinned_revision();
+                            g.last_pinned_mtime = file_mtime(&pinned_path(&fav_dir));
+                            ModuleOutcome::keep_open_and_refresh()
+                        }
                         Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
                     }
                 }
+                ACTION_EDIT_ALIAS => ModuleOutcome::open_prompt(PromptRequest {
+                    title: Arc::from("设置剪贴板别名"),
+                    placeholder: Arc::from("输入检索别名（留空并回车可清除）"),
+                    initial_value: rec.alias.clone().unwrap_or_default(),
+                    submit_action: ACTION_EDIT_ALIAS,
+                }),
                 ACTION_OPEN_EXTERNAL => {
                     let res = match rec.kind {
                         ClipKind::File => rec
@@ -872,6 +950,9 @@ impl LauncherModule for ClipboardModule {
                         Ok(removed) => {
                             remove_files(&removed.paths);
                             let _ = favorites_store::remove_pinned(&fav_dir, &rec.id);
+                            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                            g.last_pinned_rev = favorites_store::pinned_revision();
+                            g.last_pinned_mtime = file_mtime(&pinned_path(&fav_dir));
                             ModuleOutcome::keep_open_and_refresh()
                         }
                         Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
@@ -879,6 +960,51 @@ impl LauncherModule for ClipboardModule {
                 }
                 _ => ModuleOutcome::failed(ModuleError::InvalidState("不支持的动作".into())),
             }
+        })
+    }
+
+    fn submit_prompt(
+        &mut self,
+        item: &ModuleItem,
+        action: ActionId,
+        text: String,
+    ) -> ActivationFuture {
+        let rec = item.downcast_ref::<Arc<ClipRecord>>().cloned();
+        let state = Arc::clone(&self.handle.state);
+        Box::pin(async move {
+            let Some(rec) = rec else {
+                return ModuleOutcome::failed(ModuleError::InvalidState("无效剪贴板条目".into()));
+            };
+            if action != ACTION_EDIT_ALIAS {
+                return ModuleOutcome::failed(ModuleError::InvalidState(
+                    "不支持的行内输入动作".into(),
+                ));
+            }
+            let normalized = {
+                let t = text.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            };
+            let fav_dir = {
+                let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                let res =
+                    g.db.as_ref()
+                        .ok_or_else(|| "数据库未就绪".to_string())
+                        .and_then(|db| db.update_alias(&rec.id, normalized.as_deref()));
+                if let Err(e) = res {
+                    return ModuleOutcome::failed(ModuleError::Io(e));
+                }
+                g.fav_dir.clone()
+            };
+            match favorites_store::update_pinned_alias(&fav_dir, &rec.id, normalized) {
+                Ok(true) => {
+                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.last_pinned_rev = favorites_store::pinned_revision();
+                    g.last_pinned_mtime = file_mtime(&pinned_path(&fav_dir));
+                }
+                Ok(false) => {}
+                Err(e) => return ModuleOutcome::failed(ModuleError::Io(e.to_string())),
+            }
+            ModuleOutcome::keep_open_and_refresh()
         })
     }
 }
@@ -973,6 +1099,55 @@ mod tests {
         assert!(outcome.refresh_query);
         let pinned = favorites_store::load_pinned(&root.join("favorites"));
         assert_eq!(pinned.len(), 1);
+
+        // 行内设置别名并同步到统一收藏夹
+        let reloaded = futures::executor::block_on(module.query(QueryContext {
+            query: "hyjy".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        let prompt_outcome =
+            futures::executor::block_on(module.activate(&reloaded.items[0], ACTION_EDIT_ALIAS));
+        let prompt = prompt_outcome.prompt.expect("应返回行内输入 PromptRequest");
+        assert_eq!(prompt.submit_action, ACTION_EDIT_ALIAS);
+
+        let submit_outcome = futures::executor::block_on(module.submit_prompt(
+            &reloaded.items[0],
+            ACTION_EDIT_ALIAS,
+            "release-note".into(),
+        ));
+        assert!(submit_outcome.refresh_query);
+        let by_alias = futures::executor::block_on(module.query(QueryContext {
+            query: "release-note".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(by_alias.items.len(), 1);
+        assert!(
+            module
+                .present(&by_alias.items[0])
+                .badges
+                .iter()
+                .any(|b| b.text.as_ref() == "#release-note")
+        );
+        assert_eq!(
+            favorites_store::load_pinned(&root.join("favorites"))[0]
+                .alias
+                .as_deref(),
+            Some("release-note")
+        );
+
+        // 留空回车清除别名，双向清空
+        let clear_outcome = futures::executor::block_on(module.submit_prompt(
+            &by_alias.items[0],
+            ACTION_EDIT_ALIAS,
+            "   ".into(),
+        ));
+        assert!(clear_outcome.refresh_query);
+        assert_eq!(
+            favorites_store::load_pinned(&root.join("favorites"))[0].alias,
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

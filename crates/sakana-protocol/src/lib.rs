@@ -30,7 +30,8 @@ pub use launcher_module::{
 };
 pub use module::{Module, ModuleDescriptor, ModuleId};
 pub use outcome::{
-    ModuleOutcome, OutcomeStatus, PostCloseAction, SessionDisposition, UsageRecordRequest,
+    ModuleOutcome, OutcomeStatus, PostCloseAction, PromptRequest, SessionDisposition,
+    UsageRecordRequest,
 };
 pub use presentation::{
     IconImage, ResultAccessory, ResultBadge, ResultIcon, ResultPresentation, ResultPreview,

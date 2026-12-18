@@ -1,4 +1,5 @@
-use sakana_protocol::{ActionDescriptor, ItemId, ModuleError, ModuleId, ModuleItem};
+use sakana_protocol::{ActionDescriptor, ActionId, ItemId, ModuleError, ModuleId, ModuleItem};
+use std::sync::Arc;
 
 /// Session 标识。跨 session 的旧结果由它保证必死——
 /// generation 在每个 session 内从 0 递增即可。
@@ -11,7 +12,17 @@ pub struct ActionMenuState {
     pub actions: Vec<ActionDescriptor>,
     pub selected: usize,
     /// 菜单归属的选中项标题(打开时 present 快照,UI 头部展示)。
-    pub item_title: std::sync::Arc<str>,
+    pub item_title: Arc<str>,
+}
+
+/// 协议级单行行内输入浮层态（如设置剪贴板/收藏夹别名，对应 `G2::InlinePromptOverlay`）。
+pub struct InlinePromptState {
+    pub item: ModuleItem,
+    pub item_title: Arc<str>,
+    pub title: Arc<str>,
+    pub placeholder: Arc<str>,
+    pub initial_value: String,
+    pub submit_action: ActionId,
 }
 
 /// SessionState。
@@ -32,8 +43,12 @@ pub struct SessionState {
     pub results_pending: bool,
     /// Enter 后 activation 在途,期间忽略重复 Enter。
     pub activation_in_flight: bool,
+    /// 正在激活中的条目与标题快照，用于在 `ModuleOutcome::open_prompt` 回到 Core 时打开行内输入浮层。
+    pub pending_activation_item: Option<(ModuleItem, Arc<str>)>,
     /// Some 时 UI 渲染动作菜单,↑↓/Enter/Esc 路由给菜单。
     pub action_menu: Option<ActionMenuState>,
+    /// Some 时 UI 渲染单行行内输入浮层，阻断搜索输入与背景列表点击。
+    pub inline_prompt: Option<InlinePromptState>,
 }
 
 impl SessionState {
@@ -48,7 +63,9 @@ impl SessionState {
             error: None,
             results_pending: false,
             activation_in_flight: false,
+            pending_activation_item: None,
             action_menu: None,
+            inline_prompt: None,
         }
     }
 

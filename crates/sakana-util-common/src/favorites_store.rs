@@ -16,6 +16,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 进程内 Single-Writer 互斥锁，杜绝 Clipboard 与 Favorites 并发改写 `pinned.toml` 导致丢更新。
 static PINNED_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static PINNED_REV: AtomicU64 = AtomicU64::new(1);
+
+/// 进程内 `pinned.toml` 写入版本号（用于子毫秒级跨模块双向同步与刷新）。
+pub fn pinned_revision() -> u64 {
+    PINNED_REV.load(Ordering::Acquire)
+}
 
 pub const PINNED_FILE: &str = "pinned.toml";
 pub const CUSTOM_FILE: &str = "custom.toml";
@@ -139,7 +145,9 @@ pub fn save_pinned(fav_dir: &Path, items: &[PinnedFavorite]) -> std::io::Result<
         items: items.to_vec(),
     };
     let text = toml::to_string_pretty(&doc).map_err(std::io::Error::other)?;
-    atomic_write(&pinned_path(fav_dir), text.as_bytes())
+    atomic_write(&pinned_path(fav_dir), text.as_bytes())?;
+    PINNED_REV.fetch_add(1, Ordering::Release);
+    Ok(())
 }
 
 /// 置顶或更新一条收藏项；若已存在同 `id` 则更新并移到顶部（Single-Writer 串行化）。
@@ -158,6 +166,32 @@ pub fn remove_pinned(fav_dir: &Path, id: &str) -> std::io::Result<bool> {
     let before = items.len();
     items.retain(|existing| existing.id != id);
     if items.len() == before {
+        return Ok(false);
+    }
+    save_pinned(fav_dir, &items)?;
+    Ok(true)
+}
+
+/// 更新一条置顶收藏项的别名（`None` 或空串表示清除别名，Single-Writer 串行化）。
+pub fn update_pinned_alias(
+    fav_dir: &Path,
+    id: &str,
+    alias: Option<String>,
+) -> std::io::Result<bool> {
+    let _guard = PINNED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut items = load_pinned(fav_dir);
+    let normalized = alias
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut updated = false;
+    for item in &mut items {
+        if item.id == id {
+            item.alias = normalized.clone();
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
         return Ok(false);
     }
     save_pinned(fav_dir, &items)?;
@@ -263,6 +297,15 @@ mod tests {
         upsert_pinned(&dir, item.clone()).unwrap();
         let loaded = load_pinned(&dir);
         assert_eq!(loaded, vec![item.clone()]);
+
+        // 更新并清空别名
+        let rev_before = pinned_revision();
+        assert!(update_pinned_alias(&dir, &item.id, Some("  greet  ".into())).unwrap());
+        assert!(pinned_revision() > rev_before);
+        assert_eq!(load_pinned(&dir)[0].alias.as_deref(), Some("greet"));
+
+        assert!(update_pinned_alias(&dir, &item.id, Some("   ".into())).unwrap());
+        assert_eq!(load_pinned(&dir)[0].alias, None);
 
         assert!(remove_pinned(&dir, &item.id).unwrap());
         assert!(load_pinned(&dir).is_empty());

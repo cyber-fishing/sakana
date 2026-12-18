@@ -7,7 +7,8 @@ use crate::icon_cache::PixelCache;
 use futures::StreamExt;
 use rune::{Ime, Key, KeyEvent, Mods, Pixels, TextEdit, Tx, Waker};
 use sakana_core::{
-    ActionMenuModel, Core, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, KEY_HOTKEY, SettingsModel,
+    ActionMenuModel, Core, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, InlinePromptModel,
+    KEY_HOTKEY, SettingsModel,
 };
 use sakana_protocol::{
     Hotkey, IconImage, Key as ProtoKey, Modifiers as ProtoModifiers, ModuleId, ResultPresentation,
@@ -40,6 +41,8 @@ pub struct LauncherState {
     pub capturing_hotkey: bool,
     pub editing_setting: Option<(String, TextEdit)>,
     inline_edit_fallback: TextEdit,
+    pub prompt_edit: TextEdit,
+    prompt_signature: Option<(Arc<str>, Arc<str>, String)>,
     pub g3_ime: G3Node,
     pub preedit: String,
     pub icon_cache: PixelCache,
@@ -54,7 +57,10 @@ pub struct LauncherState {
 impl LauncherState {
     pub fn new(core: Core) -> Self {
         let mut query = TextEdit::new("");
-        query.focused = core.is_visible() && !core.in_settings() && !core.in_action_menu();
+        query.focused = core.is_visible()
+            && !core.in_settings()
+            && !core.in_action_menu()
+            && !core.in_inline_prompt();
         let g3_ime = if !core.is_visible() {
             G3Node::Restored
         } else if core.force_english() {
@@ -75,6 +81,8 @@ impl LauncherState {
             capturing_hotkey: false,
             editing_setting: None,
             inline_edit_fallback: TextEdit::new(""),
+            prompt_edit: TextEdit::new(""),
+            prompt_signature: None,
             g3_ime,
             preedit: String::new(),
             icon_cache: PixelCache::default(),
@@ -137,6 +145,8 @@ impl LauncherState {
             } else {
                 G2Node::SettingsNav
             }
+        } else if self.core.in_inline_prompt() {
+            G2Node::InlinePromptOverlay
         } else if self.core.in_action_menu() {
             G2Node::ActionMenuOverlay
         } else if self.core.session().is_some() {
@@ -179,7 +189,8 @@ impl LauncherState {
 
     /// 按当前 `G1` / `G2` 节点同步 `TextEdit` 焦点与 IME OnExit 清理不变量。
     fn sync_focus_and_ime(&mut self) {
-        let search_focused = self.g1_node().is_search() && self.g2_node() == G2Node::SearchInput;
+        let g2 = self.g2_node();
+        let search_focused = self.g1_node().is_search() && g2 == G2Node::SearchInput;
         if !search_focused {
             if self.query.is_composing() || !self.preedit.is_empty() {
                 self.query.cancel_composition();
@@ -192,9 +203,19 @@ impl LauncherState {
         } else {
             self.query.focused = true;
         }
+        if g2 == G2Node::InlinePromptOverlay {
+            self.prompt_edit.focused = true;
+        } else {
+            self.prompt_edit.cancel_composition();
+            self.prompt_edit.focused = false;
+        }
         if !self.core.is_visible() {
             self.query.cancel_composition();
             self.query.focused = false;
+            self.prompt_edit.cancel_composition();
+            self.prompt_edit.clear();
+            self.prompt_edit.focused = false;
+            self.prompt_signature = None;
             self.preedit.clear();
             self.g3_ime = G3Node::Restored;
             self.capturing_hotkey = false;
@@ -364,12 +385,22 @@ impl LauncherState {
             self.editing_setting = None;
         }
         self.sync_focus_and_ime();
+        match self.g2_node() {
+            G2Node::InlinePromptOverlay => tx.focus_when_shown("inline-prompt-input", false),
+            G2Node::SearchInput => tx.focus_when_shown("search-input", false),
+            G2Node::SettingsTextEdit => tx.focus_when_shown("settings-inline-input", false),
+            G2Node::ActionMenuOverlay | G2Node::Inactive | G2Node::HotkeyCapture => tx.blur(),
+            G2Node::SettingsNav => tx.blur(),
+        }
     }
 
     /// 同步 Core 状态到 UI 渲染快照（含防频闪保护与滚动视窗计算）。
     pub fn refresh_snapshot(&mut self) {
         let Some(session) = self.core.session() else {
             self.query.clear();
+            self.prompt_edit.clear();
+            self.prompt_edit.focused = false;
+            self.prompt_signature = None;
             self.rows.clear();
             self.rows_module = None;
             self.selected = None;
@@ -383,6 +414,22 @@ impl LauncherState {
 
         if self.query.text != session.raw_input {
             self.query = TextEdit::new(&session.raw_input);
+        }
+        if let Some(prompt) = self.core.inline_prompt_model() {
+            let sig = (
+                prompt.item_title.clone(),
+                prompt.title.clone(),
+                prompt.initial_value.clone(),
+            );
+            if self.prompt_signature.as_ref() != Some(&sig) {
+                self.prompt_edit = TextEdit::new(&prompt.initial_value);
+                self.prompt_edit.focused = true;
+                self.prompt_signature = Some(sig);
+            }
+        } else {
+            self.prompt_edit.clear();
+            self.prompt_edit.focused = false;
+            self.prompt_signature = None;
         }
         self.modal_badge = self.core.active_modal_badge();
         self.wake_widgets = self.core.wake_widgets();
@@ -502,6 +549,40 @@ impl LauncherState {
             return self.handle_settings_key(ev, tx);
         }
 
+        if self.core.in_inline_prompt() {
+            return match &ev.key {
+                Key::Escape => {
+                    tx.motion(rune::tok::motion::SNAPPY);
+                    self.core.cancel_inline_prompt();
+                    self.after_core_change(true, tx);
+                    true
+                }
+                Key::Enter => {
+                    let text = self.prompt_edit.text.clone();
+                    self.core.submit_inline_prompt(text);
+                    self.after_core_change(true, tx);
+                    true
+                }
+                Key::Tab | Key::Up | Key::Down => true,
+                Key::Text(t)
+                    if !self.prompt_edit.focused
+                        && !ev.mods.cmd
+                        && !ev.mods.ctrl
+                        && !ev.mods.alt =>
+                {
+                    self.prompt_edit.focused = true;
+                    self.prompt_edit.text.push_str(t);
+                    true
+                }
+                Key::Backspace if !self.prompt_edit.focused => {
+                    self.prompt_edit.focused = true;
+                    self.prompt_edit.text.pop();
+                    true
+                }
+                _ => false,
+            };
+        }
+
         if self.core.in_action_menu() {
             return match ev.key {
                 Key::Down => {
@@ -601,6 +682,10 @@ impl LauncherState {
     pub fn on_submit(&mut self, tx: &mut Tx) {
         if self.core.in_settings() {
             self.activate_selected_setting(tx);
+        } else if self.core.in_inline_prompt() {
+            let text = self.prompt_edit.text.clone();
+            self.core.submit_inline_prompt(text);
+            self.after_core_change(true, tx);
         } else if self.core.in_action_menu() {
             self.core.activate_action_menu_selection();
             self.after_core_change(true, tx);
@@ -743,6 +828,7 @@ impl LauncherState {
                 let mut te = TextEdit::new(initial);
                 te.focused = true;
                 self.editing_setting = Some((row.key.to_string(), te));
+                tx.focus_when_shown("settings-inline-input", false);
             }
             SettingKind::Integer { .. } => {
                 let initial = match row.value {
@@ -752,6 +838,7 @@ impl LauncherState {
                 let mut te = TextEdit::new(&initial);
                 te.focused = true;
                 self.editing_setting = Some((row.key.to_string(), te));
+                tx.focus_when_shown("settings-inline-input", false);
             }
             SettingKind::Enum(_) => {
                 self.cycle_enum_setting(true, tx);
@@ -794,6 +881,10 @@ impl LauncherState {
 
     pub fn action_menu_model(&self) -> Option<ActionMenuModel> {
         self.core.action_menu_model()
+    }
+
+    pub fn inline_prompt_model(&self) -> Option<InlinePromptModel> {
+        self.core.inline_prompt_model()
     }
 
     pub fn trim_memory(&mut self) {

@@ -104,6 +104,9 @@ pub enum ProductEvent {
     EditQuery,
     OpenActionMenu,
     CloseActionMenu,
+    OpenInlinePrompt,
+    SubmitInlinePrompt,
+    CancelInlinePrompt,
     ActivateActionMenuClose,
     ActivateActionMenuKeepOpen,
     ActivateSearchPrimary,
@@ -144,7 +147,7 @@ pub enum ProductEvent {
 }
 
 impl ProductEvent {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 47] = [
         Self::OpenApp,
         Self::OpenClipboard,
         Self::OpenFavorites,
@@ -157,6 +160,9 @@ impl ProductEvent {
         Self::EditQuery,
         Self::OpenActionMenu,
         Self::CloseActionMenu,
+        Self::OpenInlinePrompt,
+        Self::SubmitInlinePrompt,
+        Self::CancelInlinePrompt,
         Self::ActivateActionMenuClose,
         Self::ActivateActionMenuKeepOpen,
         Self::ActivateSearchPrimary,
@@ -338,6 +344,37 @@ pub fn step_product(s: &mut ProductState, ev: ProductEvent) -> ProductStepOutcom
         }
         ProductEvent::CloseActionMenu => {
             if s.g2 != G2Node::ActionMenuOverlay {
+                return ProductStepOutcome::NoOp;
+            }
+            s.g2 = G2Node::SearchInput;
+            ProductStepOutcome::Applied
+        }
+        ProductEvent::OpenInlinePrompt => {
+            if !s.g1.is_search() || !matches!(s.g2, G2Node::SearchInput | G2Node::ActionMenuOverlay)
+            {
+                s.denied_attempts += 1;
+                return ProductStepOutcome::Denied;
+            }
+            if s.g3 == G3Node::ImeComposing {
+                s.preedit_active = false;
+                s.g3 = G3Node::ImeCancelledDrain;
+            }
+            s.g2 = G2Node::InlinePromptOverlay;
+            ProductStepOutcome::Applied
+        }
+        ProductEvent::SubmitInlinePrompt => {
+            if s.g2 != G2Node::InlinePromptOverlay {
+                s.denied_attempts += 1;
+                return ProductStepOutcome::Denied;
+            }
+            s.g2 = G2Node::SearchInput;
+            s.generation += 1;
+            s.pending_ticket_gen = Some((s.session_id, s.generation));
+            s.g5 = G5Node::QueryPending;
+            ProductStepOutcome::Applied
+        }
+        ProductEvent::CancelInlinePrompt => {
+            if s.g2 != G2Node::InlinePromptOverlay {
                 return ProductStepOutcome::NoOp;
             }
             s.g2 = G2Node::SearchInput;
