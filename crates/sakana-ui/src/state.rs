@@ -10,7 +10,7 @@ use sakana_core::{
     ActionMenuModel, Core, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, KEY_HOTKEY, SettingsModel,
 };
 use sakana_protocol::{
-    Hotkey, IconImage, Key as ProtoKey, Modifiers as ProtoModifiers, ResultPresentation,
+    Hotkey, IconImage, Key as ProtoKey, Modifiers as ProtoModifiers, ModuleId, ResultPresentation,
     SettingKind, SettingValue, WakeWidget,
 };
 use std::collections::VecDeque;
@@ -31,6 +31,7 @@ pub struct LauncherState {
     pub core: Core,
     pub query: TextEdit,
     pub rows: Vec<ResultPresentation>,
+    rows_module: Option<ModuleId>,
     pub selected: Option<usize>,
     pub scroll_offset: usize,
     pub modal_badge: Option<Arc<str>>,
@@ -38,6 +39,7 @@ pub struct LauncherState {
     pub error: Option<String>,
     pub capturing_hotkey: bool,
     pub editing_setting: Option<(String, TextEdit)>,
+    inline_edit_fallback: TextEdit,
     pub g3_ime: G3Node,
     pub preedit: String,
     pub icon_cache: PixelCache,
@@ -52,7 +54,7 @@ pub struct LauncherState {
 impl LauncherState {
     pub fn new(core: Core) -> Self {
         let mut query = TextEdit::new("");
-        query.focused = true;
+        query.focused = core.is_visible() && !core.in_settings() && !core.in_action_menu();
         let g3_ime = if !core.is_visible() {
             G3Node::Restored
         } else if core.force_english() {
@@ -64,6 +66,7 @@ impl LauncherState {
             core,
             query,
             rows: Vec::new(),
+            rows_module: None,
             selected: None,
             scroll_offset: 0,
             modal_badge: None,
@@ -71,6 +74,7 @@ impl LauncherState {
             error: None,
             capturing_hotkey: false,
             editing_setting: None,
+            inline_edit_fallback: TextEdit::new(""),
             g3_ime,
             preedit: String::new(),
             icon_cache: PixelCache::default(),
@@ -105,6 +109,17 @@ impl LauncherState {
         self.core.force_english()
     }
 
+    /// 供设置页行内输入框 `on_edit` 使用的无 panic 访问器：
+    /// 若在同帧失焦/提交已清掉 `editing_setting`，安全回退到空缓冲，永不 panic。
+    pub fn inline_edit_mut(&mut self) -> &mut TextEdit {
+        if let Some((_, edit)) = self.editing_setting.as_mut() {
+            edit
+        } else {
+            self.inline_edit_fallback.clear();
+            &mut self.inline_edit_fallback
+        }
+    }
+
     /// 当前 `G1` 表面与模态节点（委托给 Core 单一真相）。
     pub fn g1_node(&self) -> G1Node {
         self.core.g1_node()
@@ -131,9 +146,66 @@ impl LauncherState {
         }
     }
 
-    /// 当前 `G3` IME 强切英文与僵尸提交状态节点。
+    /// 当前 `G3` IME 强切英文与僵尸提交状态节点（与 Rune `TextEdit::is_composing()` 统一）。
     pub fn g3_node(&self) -> G3Node {
-        self.g3_ime
+        if !self.core.is_visible() {
+            G3Node::Restored
+        } else if self.query.is_composing() || !self.preedit.is_empty() {
+            G3Node::ImeComposing
+        } else {
+            self.g3_ime
+        }
+    }
+
+    /// 实时预编辑文本（优先读取 Rune 聚焦 `TextEdit` 的组合串）。
+    pub fn active_preedit(&self) -> &str {
+        if let Some((text, _)) = self.query.preedit() {
+            text
+        } else {
+            &self.preedit
+        }
+    }
+
+    /// 内部主动取消进行中的 IME 组合并进入 `ImeCancelledDrain` 吞噬滞后僵尸提交。
+    pub fn cancel_ime_for_transition(&mut self) {
+        if self.query.is_composing() || !self.preedit.is_empty() {
+            self.query.cancel_composition();
+            self.preedit.clear();
+            if self.core.is_visible() {
+                self.g3_ime = G3Node::ImeCancelledDrain;
+            }
+        }
+    }
+
+    /// 按当前 `G1` / `G2` 节点同步 `TextEdit` 焦点与 IME OnExit 清理不变量。
+    fn sync_focus_and_ime(&mut self) {
+        let search_focused = self.g1_node().is_search() && self.g2_node() == G2Node::SearchInput;
+        if !search_focused {
+            if self.query.is_composing() || !self.preedit.is_empty() {
+                self.query.cancel_composition();
+                self.preedit.clear();
+                if self.core.is_visible() {
+                    self.g3_ime = G3Node::ImeCancelledDrain;
+                }
+            }
+            self.query.focused = false;
+        } else {
+            self.query.focused = true;
+        }
+        if !self.core.is_visible() {
+            self.query.cancel_composition();
+            self.query.focused = false;
+            self.preedit.clear();
+            self.g3_ime = G3Node::Restored;
+            self.capturing_hotkey = false;
+            self.editing_setting = None;
+        } else if self.g3_ime == G3Node::Restored {
+            self.g3_ime = if self.core.force_english() {
+                G3Node::ForcedEnglish
+            } else {
+                G3Node::UserSwitchedIme
+            };
+        }
     }
 
     /// 处理系统 IME 事件（受 `G2` 焦点范围与 `G3` 僵尸提交防线门控）。
@@ -286,27 +358,12 @@ impl LauncherState {
                 handler(effect, eff_ctx, tx);
             }
         }
-        // OnExit 清理不变量：任何时候脱离对应状态节点，瞬态状态必须归零。
+        // OnExit 清理不变量：任何时候脱离对应状态节点，瞬态状态与焦点必须严格对齐。
         if !self.core.in_settings() {
             self.capturing_hotkey = false;
             self.editing_setting = None;
         }
-        if !self.core.is_visible() {
-            self.g3_ime = G3Node::Restored;
-            self.preedit.clear();
-        } else if self.g3_ime == G3Node::Restored {
-            self.g3_ime = if self.core.force_english() {
-                G3Node::ForcedEnglish
-            } else {
-                G3Node::UserSwitchedIme
-            };
-        }
-        if self.g3_ime == G3Node::ImeComposing
-            && (!self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput)
-        {
-            self.preedit.clear();
-            self.g3_ime = G3Node::ImeCancelledDrain;
-        }
+        self.sync_focus_and_ime();
     }
 
     /// 同步 Core 状态到 UI 渲染快照（含防频闪保护与滚动视窗计算）。
@@ -314,33 +371,47 @@ impl LauncherState {
         let Some(session) = self.core.session() else {
             self.query.clear();
             self.rows.clear();
+            self.rows_module = None;
             self.selected = None;
             self.scroll_offset = 0;
             self.modal_badge = None;
             self.wake_widgets.clear();
             self.error = None;
+            self.sync_focus_and_ime();
             return;
         };
 
         if self.query.text != session.raw_input {
             self.query = TextEdit::new(&session.raw_input);
-            self.query.focused = true;
         }
         self.modal_badge = self.core.active_modal_badge();
         self.wake_widgets = self.core.wake_widgets();
         self.error = session.error.as_ref().map(ToString::to_string);
 
-        // 在途防频闪：保留上一批渲染行，直至本次 query 真正提交。
+        // 跨模态切换立即清空上一模态的旧行，避免剪贴板徽章下短闪应用列表；
+        // 仅在同一模态内部键入时保留上一批渲染行做防频闪保护。
+        let same_module = self.rows_module.as_ref() == Some(&session.active_module);
         if session.results.is_empty() && session.results_pending && !self.rows.is_empty() {
+            if same_module {
+                self.sync_focus_and_ime();
+                return;
+            }
+            self.rows.clear();
+            self.rows_module = Some(session.active_module.clone());
+            self.selected = None;
+            self.scroll_offset = 0;
+            self.sync_focus_and_ime();
             return;
         }
 
         let selected = session.selected;
+        let active_module = session.active_module.clone();
         let items = session.results.clone();
         self.rows = items
             .iter()
             .filter_map(|item| self.core.present(item))
             .collect();
+        self.rows_module = Some(active_module);
         self.selected = selected.filter(|&i| i < self.rows.len());
 
         // 预上传可见行图标和选中项预览缩略图，避免 view() 需要可变借用。
@@ -383,6 +454,25 @@ impl LauncherState {
 
     pub fn on_query_text_changed(&mut self, tx: &mut Tx) {
         if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
+            if let Some(sess) = self.core.session() {
+                self.query = TextEdit::new(&sess.raw_input);
+            } else {
+                self.query.clear();
+            }
+            self.sync_focus_and_ime();
+            return;
+        }
+        // G3::ImeCancelledDrain：平台滞后 Ime::Commit 绕过 KeyEvent 直接改动 TextEdit，
+        // 在此立即回滚并吞噬僵尸文本，绝不写入 S1Session。
+        if self.g3_ime == G3Node::ImeCancelledDrain {
+            let clean = self
+                .core
+                .session()
+                .map(|s| s.raw_input.clone())
+                .unwrap_or_default();
+            self.query = TextEdit::new(&clean);
+            self.query.focused = true;
+            self.g3_ime = G3Node::UserSwitchedIme;
             return;
         }
         let text = self.query.text.clone();
@@ -446,7 +536,10 @@ impl LauncherState {
         }
 
         // IME 组合输入态：Esc 优先取消预编辑并进入僵尸提交吞噬态，不误关窗口
-        if self.g3_ime == G3Node::ImeComposing && ev.key == Key::Escape {
+        if (self.query.is_composing() || self.g3_ime == G3Node::ImeComposing)
+            && ev.key == Key::Escape
+        {
+            self.query.cancel_composition();
             self.preedit.clear();
             self.g3_ime = G3Node::ImeCancelledDrain;
             return true;
@@ -455,7 +548,7 @@ impl LauncherState {
             self.g3_ime = G3Node::UserSwitchedIme;
         }
 
-        match ev.key {
+        match &ev.key {
             Key::Down => {
                 tx.motion(rune::tok::motion::SNAPPY);
                 self.core.select_next();
@@ -483,6 +576,22 @@ impl LauncherState {
                     self.core.close_session();
                     self.after_core_change(true, tx);
                 }
+                true
+            }
+            // 若用户拖动标题栏或点击空白处导致 Rune text_input 临时失焦，
+            // 任何文本输入立即自动恢复搜索框聚焦并录入，保证键盘流绝不断档。
+            Key::Text(t)
+                if !self.query.focused && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt =>
+            {
+                self.query.focused = true;
+                self.query.text.push_str(t);
+                self.on_query_text_changed(tx);
+                true
+            }
+            Key::Backspace if !self.query.focused => {
+                self.query.focused = true;
+                self.query.text.pop();
+                self.on_query_text_changed(tx);
                 true
             }
             _ => false,

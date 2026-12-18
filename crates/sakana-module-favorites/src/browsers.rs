@@ -6,6 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+const MAX_BOOKMARK_DEPTH: usize = 32;
+const MAX_BOOKMARKS_PER_SOURCE: usize = 20_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrowserBookmark {
     pub title: String,
@@ -117,7 +120,7 @@ pub fn parse_chromium_json(
         return;
     };
     for node in roots.values() {
-        walk_chromium_node(node, browser_name, browser_app, out);
+        walk_chromium_node(node, browser_name, browser_app, out, 0);
     }
 }
 
@@ -126,16 +129,24 @@ fn walk_chromium_node(
     browser_name: &'static str,
     browser_app: &'static str,
     out: &mut Vec<BrowserBookmark>,
+    depth: usize,
 ) {
+    if depth >= MAX_BOOKMARK_DEPTH || out.len() >= MAX_BOOKMARKS_PER_SOURCE {
+        return;
+    }
     let kind = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if kind == "url" {
-        if let (Some(name), Some(url)) = (
-            node.get("name").and_then(|v| v.as_str()),
-            node.get("url").and_then(|v| v.as_str()),
-        ) && (url.starts_with("http://") || url.starts_with("https://"))
+        if let Some(url) = node.get("url").and_then(|v| v.as_str())
+            && (url.starts_with("http://") || url.starts_with("https://"))
         {
+            let name = node
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url.trim());
             out.push(BrowserBookmark {
-                title: name.trim().to_string(),
+                title: name.to_string(),
                 url: url.trim().to_string(),
                 browser_name,
                 browser_app,
@@ -145,7 +156,10 @@ fn walk_chromium_node(
     }
     if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
         for child in children {
-            walk_chromium_node(child, browser_name, browser_app, out);
+            if out.len() >= MAX_BOOKMARKS_PER_SOURCE {
+                break;
+            }
+            walk_chromium_node(child, browser_name, browser_app, out, depth + 1);
         }
     }
 }
@@ -159,7 +173,7 @@ pub fn parse_safari_plist(
     let Ok(val) = plist::Value::from_file(path) else {
         return;
     };
-    walk_safari_node(&val, browser_name, browser_app, out);
+    walk_safari_node(&val, browser_name, browser_app, out, 0);
 }
 
 fn walk_safari_node(
@@ -167,7 +181,11 @@ fn walk_safari_node(
     browser_name: &'static str,
     browser_app: &'static str,
     out: &mut Vec<BrowserBookmark>,
+    depth: usize,
 ) {
+    if depth >= MAX_BOOKMARK_DEPTH || out.len() >= MAX_BOOKMARKS_PER_SOURCE {
+        return;
+    }
     let Some(dict) = node.as_dictionary() else {
         return;
     };
@@ -186,8 +204,9 @@ fn walk_safari_node(
             .and_then(plist::Value::as_dictionary)
             .and_then(|u| u.get("title"))
             .and_then(plist::Value::as_string)
-            .unwrap_or(url)
-            .trim();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(url);
         if url.starts_with("http://") || url.starts_with("https://") {
             out.push(BrowserBookmark {
                 title: title.to_string(),
@@ -200,7 +219,10 @@ fn walk_safari_node(
     }
     if let Some(children) = dict.get("Children").and_then(plist::Value::as_array) {
         for child in children {
-            walk_safari_node(child, browser_name, browser_app, out);
+            if out.len() >= MAX_BOOKMARKS_PER_SOURCE {
+                break;
+            }
+            walk_safari_node(child, browser_name, browser_app, out, depth + 1);
         }
     }
 }
@@ -243,6 +265,51 @@ mod tests {
         parse_safari_plist(&plist_p, "Safari", "Safari", &mut safari);
         assert_eq!(safari.len(), 1);
         assert_eq!(safari[0].title, "Sakana Repo");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deeply_nested_and_corrupt_bookmarks_never_overflow_or_panic() {
+        let dir = std::env::temp_dir().join(format!("sakana-bm-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 45 层嵌套（远超 MAX_BOOKMARK_DEPTH=32）+ 空标题书签
+        let mut node = serde_json::json!({
+            "type": "url",
+            "name": "   ",
+            "url": "https://deep.example.com"
+        });
+        for _ in 0..45 {
+            node = serde_json::json!({ "type": "folder", "children": [node] });
+        }
+        let shallow = serde_json::json!({
+            "type": "url",
+            "name": "",
+            "url": "https://shallow.example.com"
+        });
+        let root = serde_json::json!({
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "children": [shallow, node]
+                }
+            }
+        });
+        let p = dir.join("Bookmarks");
+        std::fs::write(&p, root.to_string()).unwrap();
+        let mut out = Vec::new();
+        parse_chromium_json(&p, "Chrome", "Google Chrome", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].title, "https://shallow.example.com");
+
+        // 损坏文件静默忽略
+        std::fs::write(&p, b"{not json\x00\xff").unwrap();
+        parse_chromium_json(&p, "Chrome", "Google Chrome", &mut out);
+        let bad_plist = dir.join("bad.plist");
+        std::fs::write(&bad_plist, b"bplist00corrupt").unwrap();
+        parse_safari_plist(&bad_plist, "Safari", "Safari", &mut out);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

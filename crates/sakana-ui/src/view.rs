@@ -426,6 +426,7 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::BLACK.alpha(if p.dark { 0.38 } else { 0.16 }))
         .center()
+        .on_press(|_st: &mut LauncherState, _tx: &mut Tx| {})
         .child(card)
 }
 
@@ -502,16 +503,11 @@ fn settings_row_view(
     {
         text_input(edit_buf, FONT_LABEL)
             .key("settings-inline-input")
+            .label(r.label.as_ref())
             .single_line()
             .w(200.0)
             .color(p.text)
-            .on_edit(|st: &mut LauncherState| {
-                &mut st
-                    .editing_setting
-                    .as_mut()
-                    .expect("editing setting active")
-                    .1
-            })
+            .on_edit(|st: &mut LauncherState| st.inline_edit_mut())
             .on_input_key(|st: &mut LauncherState, ev: &KeyEvent, tx: &mut Tx| {
                 st.handle_input_key(ev, tx)
             })

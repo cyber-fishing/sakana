@@ -9,7 +9,13 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 进程内 Single-Writer 互斥锁，杜绝 Clipboard 与 Favorites 并发改写 `pinned.toml` 导致丢更新。
+static PINNED_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const PINNED_FILE: &str = "pinned.toml";
 pub const CUSTOM_FILE: &str = "custom.toml";
@@ -136,16 +142,18 @@ pub fn save_pinned(fav_dir: &Path, items: &[PinnedFavorite]) -> std::io::Result<
     atomic_write(&pinned_path(fav_dir), text.as_bytes())
 }
 
-/// 置顶或更新一条收藏项；若已存在同 `id` 则更新并移到顶部。
+/// 置顶或更新一条收藏项；若已存在同 `id` 则更新并移到顶部（Single-Writer 串行化）。
 pub fn upsert_pinned(fav_dir: &Path, item: PinnedFavorite) -> std::io::Result<()> {
+    let _guard = PINNED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut items = load_pinned(fav_dir);
     items.retain(|existing| existing.id != item.id);
     items.insert(0, item);
     save_pinned(fav_dir, &items)
 }
 
-/// 移除一条置顶收藏项；返回是否命中移除。
+/// 移除一条置顶收藏项；返回是否命中移除（Single-Writer 串行化）。
 pub fn remove_pinned(fav_dir: &Path, id: &str) -> std::io::Result<bool> {
+    let _guard = PINNED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut items = load_pinned(fav_dir);
     let before = items.len();
     items.retain(|existing| existing.id != id);
@@ -160,10 +168,13 @@ pub fn remove_pinned(fav_dir: &Path, id: &str) -> std::io::Result<bool> {
 pub fn retain_favorite_image(fav_dir: &Path, id: &str, src: &Path) -> std::io::Result<PathBuf> {
     let dir = media_dir(fav_dir);
     std::fs::create_dir_all(&dir)?;
-    let safe_id: String = id
+    let mut safe_id: String = id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
+    if safe_id.is_empty() {
+        safe_id = stable_content_id("img", id.as_bytes());
+    }
     let dst = dir.join(format!("{safe_id}.png"));
     if src != dst {
         std::fs::copy(src, &dst)?;
@@ -217,9 +228,14 @@ pub fn load_custom(fav_dir: &Path) -> Vec<CustomFavorite> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("toml.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

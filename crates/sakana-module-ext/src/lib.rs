@@ -8,12 +8,15 @@ use sakana_macos::{launch, pasteboard};
 use sakana_protocol::*;
 use sakana_util_common::{matcher, pinyin_index, usage_bonus};
 use serde::Deserialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_SCRIPT_TIMEOUT_MS: u64 = 5_000;
+const MAX_SCRIPT_STDOUT_BYTES: u64 = 256 * 1024;
+const MAX_SCRIPT_STDERR_BYTES: u64 = 16 * 1024;
 const ACTION_COPY_ONLY: ActionId = ActionId(1);
 
 #[derive(Clone, Debug, Deserialize)]
@@ -66,7 +69,7 @@ struct ExtEntry {
 struct ExtCache {
     dir: PathBuf,
     dir_mtime: Option<SystemTime>,
-    file_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    file_mtimes: Vec<(PathBuf, Option<SystemTime>, u64)>,
     specs: Vec<(ExtCommandSpec, String, String)>,
 }
 
@@ -78,7 +81,7 @@ impl ExtCache {
             return self.specs.clone();
         }
         let mut loaded = Vec::new();
-        for (path, _) in &current_files {
+        for (path, _, _) in &current_files {
             if let Ok(raw) = std::fs::read_to_string(path)
                 && let Ok(pack) = toml::from_str::<ExtPackFile>(&raw)
             {
@@ -102,11 +105,11 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
 
-fn scan_toml_files(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+fn scan_toml_files(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out: Vec<(PathBuf, Option<SystemTime>)> = rd
+    let mut out: Vec<(PathBuf, Option<SystemTime>, u64)> = rd
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
@@ -116,8 +119,10 @@ fn scan_toml_files(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
                     .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
         })
         .map(|p| {
-            let m = file_mtime(&p);
-            (p, m)
+            let meta = std::fs::metadata(&p).ok();
+            let m = meta.as_ref().and_then(|md| md.modified().ok());
+            let sz = meta.map(|md| md.len()).unwrap_or(0);
+            (p, m, sz)
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -184,6 +189,7 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
+/// 并发有界排空 stdout/stderr（防 >64 KiB 管道死锁与超大输出 OOM）+ 硬超时回收子进程。
 fn run_bounded_script(program: &str, args: &[String], timeout_ms: u64) -> Result<String, String> {
     let mut child = Command::new(program)
         .args(args)
@@ -193,33 +199,72 @@ fn run_bounded_script(program: &str, args: &[String], timeout_ms: u64) -> Result
         .spawn()
         .map_err(|e| format!("启动脚本命令失败 ({program}): {e}"))?;
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = (&mut r).take(MAX_SCRIPT_STDOUT_BYTES).read_to_end(&mut buf);
+            // 排空剩余字节防子进程写阻塞（但不保留在内存）
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = r.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = (&mut r).take(MAX_SCRIPT_STDERR_BYTES).read_to_end(&mut buf);
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = r.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        buf
+    });
+
     let deadline =
         Instant::now() + Duration::from_millis(timeout_ms.clamp(200, MAX_SCRIPT_TIMEOUT_MS));
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child.wait_with_output().map_err(|e| e.to_string())?;
-                if !output.status.success() {
-                    let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    return Err(if err.is_empty() {
-                        format!("脚本退出码: {:?}", output.status.code())
-                    } else {
-                        err
-                    });
-                }
-                return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
-            }
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
                     return Err("脚本执行超时，已强制中止".into());
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(e.to_string());
+            }
         }
+    };
+
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("脚本退出码: {:?}", status.code())
+        } else {
+            err
+        });
     }
+    Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string())
 }
 
 impl Module for ExtModule {
@@ -520,5 +565,34 @@ timeout_ms = 1000
         assert!(matches!(outcome.status, OutcomeStatus::Success));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn script_large_output_avoids_pipe_deadlock_and_bounds_memory_and_shell_chars() {
+        // 1. 超过 64 KiB 管道缓冲的输出不死锁且被封顶在 256 KiB 内
+        let big_file =
+            std::env::temp_dir().join(format!("sakana-ext-big-{}.txt", std::process::id()));
+        std::fs::write(&big_file, "x".repeat(300 * 1024)).unwrap();
+        let out = run_bounded_script(
+            "/bin/cat",
+            &[big_file.to_string_lossy().into_owned()],
+            2_000,
+        )
+        .expect("large output ok");
+        let _ = std::fs::remove_file(&big_file);
+        assert!(out.len() <= MAX_SCRIPT_STDOUT_BYTES as usize);
+        assert!(out.len() >= 200 * 1024);
+
+        // 2. Shell 元字符原样按 argv 传递，绝不触发 shell 展开
+        let metachar = "$(echo PWNED); `id` | cat && rm -rf /";
+        let echoed =
+            run_bounded_script("/bin/echo", &[metachar.to_string()], 1_000).expect("argv safe");
+        assert_eq!(echoed, metachar);
+
+        // 3. 超时脚本在时限内被强杀回收
+        let start = Instant::now();
+        let err = run_bounded_script("/bin/sleep", &["5".into()], 200).unwrap_err();
+        assert!(err.contains("超时"));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

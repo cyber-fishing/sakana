@@ -252,8 +252,8 @@ impl ClipboardDb {
         image_days: i64,
     ) -> Result<RemovedMediaPaths, String> {
         let day_ms: i64 = 24 * 60 * 60 * 1000;
-        let text_cutoff = now_ms - text_days.max(1) * day_ms;
-        let image_cutoff = now_ms - image_days.max(1) * day_ms;
+        let text_cutoff = now_ms.saturating_sub(text_days.max(1).saturating_mul(day_ms));
+        let image_cutoff = now_ms.saturating_sub(image_days.max(1).saturating_mul(day_ms));
 
         let mut stmt = self
             .conn
@@ -288,7 +288,7 @@ impl ClipboardDb {
             .conn
             .query_row("SELECT COUNT(*) FROM clipboard_history", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
-        let excess = total - (max_items as i64);
+        let excess = total.saturating_sub(max_items as i64);
         if excess <= 0 {
             return Ok(RemovedMediaPaths::default());
         }
@@ -443,5 +443,58 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().any(|r| r.id == "fav"));
         assert!(rows.iter().any(|r| r.id == "r4"));
+    }
+
+    #[test]
+    fn monkey_500_ops_clipboard_db_preserves_favorites_and_bounds() {
+        let db = ClipboardDb::open_in_memory().unwrap();
+        let mut rng: u64 = 0xC11B_0A5D_1234_5678;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut pinned_ids = std::collections::BTreeSet::new();
+        let mut ts = 10_000_000i64;
+        for step in 0..500u64 {
+            ts += 1_000;
+            match next() % 6 {
+                0..=2 => {
+                    let bucket = next() % 25;
+                    let text = format!("payload-{bucket}-'; DROP TABLE clipboard_history; --");
+                    let id = format!("id-{step}-{bucket}");
+                    let hash = format!("h-{bucket}");
+                    let (actual_id, _) = db
+                        .upsert_dedup(&text_rec(&id, &text, &hash, ts, false))
+                        .unwrap();
+                    if next() % 5 == 0 {
+                        db.set_favorite(&actual_id, true).unwrap();
+                        pinned_ids.insert(actual_id);
+                    }
+                }
+                3 => {
+                    // 极端保留天数也不溢出，收藏项永不丢失
+                    let days = if next() % 2 == 0 { i64::MAX / 2 } else { 1 };
+                    db.prune_expired(ts + 100 * 86_400_000, days, 1).unwrap();
+                }
+                4 => {
+                    db.enforce_max_count(10).unwrap();
+                }
+                _ => {
+                    db.shrink_memory();
+                }
+            }
+            let rows = db.list_recent(None, 200).unwrap();
+            let live_ids: std::collections::BTreeSet<String> =
+                rows.iter().map(|r| r.id.clone()).collect();
+            for pid in &pinned_ids {
+                assert!(
+                    live_ids.contains(pid),
+                    "step={step}: pinned favorite {pid} was evicted!"
+                );
+            }
+        }
     }
 }
