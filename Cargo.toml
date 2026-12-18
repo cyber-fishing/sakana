@@ -3,6 +3,10 @@ resolver = "3"
 members = [
     "crates/sakana-core",
     "crates/sakana-macos",
+    "crates/sakana-module-app",
+    "crates/sakana-module-clipboard",
+    "crates/sakana-module-ext",
+    "crates/sakana-module-favorites",
     "crates/sakana-protocol",
     "crates/sakana-util-common",
 ]
@@ -16,6 +20,10 @@ sakana-protocol = { path = "crates/sakana-protocol" }
 sakana-core = { path = "crates/sakana-core" }
 sakana-macos = { path = "crates/sakana-macos" }
 sakana-util-common = { path = "crates/sakana-util-common" }
+sakana-module-app = { path = "crates/sakana-module-app" }
+sakana-module-clipboard = { path = "crates/sakana-module-clipboard" }
+sakana-module-favorites = { path = "crates/sakana-module-favorites" }
+sakana-module-ext = { path = "crates/sakana-module-ext" }
 
 # Rune UI host (lean feature set: zero media/audio/hunspell/studio/webview bloat).
 rune = { git = "https://github.com/anomalyco/rune", rev = "959f2f0f07448ce17909e0764108e4d03262babb", default-features = false, features = [

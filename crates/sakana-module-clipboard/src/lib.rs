@@ -1,0 +1,943 @@
+//! sakana-module-clipboard —— 长时间多模态剪贴板历史（触发词 `c` / `cb`）。
+//!
+//! 特性：
+//! - 文本 / 链接（派生筛选）/ 图片（大图落盘 + 缩略图预览）/ 文件列表四类多模态内容；
+//! - SQLite 单文件持久化 + 独立文本/图片保留天数 + 最大条数清理（收藏项永不过期）；
+//! - 双向联动统一收藏夹（`sakana_util_common::favorites_store`）；
+//! - 行内类型过滤：`@text` / `@link` / `@img` / `@file` + 英文/拼音模糊搜索。
+
+pub mod db;
+pub mod image_pipeline;
+
+use db::{ClipKind, ClipRecord, ClipboardDb, now_millis};
+use image_pipeline::{ICON_THUMB_SIZE, PREVIEW_MAX_WIDTH, ThumbLru, prepare_captured_image};
+use sakana_macos::launch;
+use sakana_macos::pasteboard::{self, ClipboardCapture};
+use sakana_protocol::*;
+use sakana_util_common::favorites_store::{
+    self, FavoriteKind, PinnedFavorite, favorites_dir_from_module_data, now_unix_secs,
+    retain_favorite_image, stable_content_id,
+};
+use sakana_util_common::{matcher, pinyin_index, url};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const SETTING_TEXT_DAYS: &str = "text_retention_days";
+const SETTING_IMAGE_DAYS: &str = "image_retention_days";
+const SETTING_MAX_ITEMS: &str = "max_items";
+const SETTING_PRIMARY_ACTION: &str = "primary_action";
+
+const ACTION_ALT_TRANSFER: ActionId = ActionId(1);
+const ACTION_TOGGLE_FAVORITE: ActionId = ActionId(2);
+const ACTION_OPEN_EXTERNAL: ActionId = ActionId(3);
+const ACTION_DELETE: ActionId = ActionId(4);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimaryAction {
+    Paste,
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClipboardConfig {
+    text_days: i64,
+    image_days: i64,
+    max_items: usize,
+    primary_action: PrimaryAction,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            text_days: 90,
+            image_days: 7,
+            max_items: 3000,
+            primary_action: PrimaryAction::Paste,
+        }
+    }
+}
+
+struct SharedState {
+    db: Option<ClipboardDb>,
+    media_dir: PathBuf,
+    stage_dir: PathBuf,
+    fav_dir: PathBuf,
+    config: ClipboardConfig,
+    thumbs: ThumbLru,
+}
+
+/// 供编排层（Rune `App::on_clipboard_change` / 休眠钩子）安全调用的轻量句柄。
+#[derive(Clone)]
+pub struct ClipboardHandle {
+    state: Arc<Mutex<SharedState>>,
+    last_change_count: Arc<AtomicI64>,
+}
+
+impl ClipboardHandle {
+    /// 当 OS 剪贴板变更计数前进且不在自身写回静默窗内时，捕获并落盘一条记录。
+    pub fn capture_if_changed(&self) {
+        if pasteboard::within_self_write_window() {
+            return;
+        }
+        let cc = pasteboard::change_count();
+        if cc != 0 {
+            let prev = self.last_change_count.swap(cc, Ordering::Relaxed);
+            if prev == cc {
+                return;
+            }
+        }
+        let stage_dir = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stage_dir.clone()
+        };
+        let Some(capture) = pasteboard::capture_snapshot(&stage_dir) else {
+            return;
+        };
+        let _ = self.record_capture(capture);
+    }
+
+    /// 将一条已捕获的快照写入 SQLite 并按策略清理过期条目（单测可直接驱动）。
+    pub fn record_capture(&self, capture: ClipboardCapture) -> Result<String, String> {
+        let now = now_millis();
+        let (media_dir, cfg) = {
+            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (g.media_dir.clone(), g.config)
+        };
+
+        let rec = match capture {
+            ClipboardCapture::Text(text) => {
+                if text.trim().is_empty() {
+                    return Err("忽略纯空白文本".into());
+                }
+                let hash = image_pipeline::sha256_bytes(text.as_bytes());
+                ClipRecord {
+                    id: stable_content_id("clip-txt", text.as_bytes()),
+                    kind: ClipKind::Text,
+                    content: text,
+                    content_hash: hash,
+                    image_path: None,
+                    preview_path: None,
+                    icon_path: None,
+                    file_paths: Vec::new(),
+                    width: None,
+                    height: None,
+                    file_size: None,
+                    alias: None,
+                    is_favorite: false,
+                    updated_at: now,
+                    created_at: now,
+                }
+            }
+            ClipboardCapture::Files(paths) => {
+                if paths.is_empty() {
+                    return Err("空文件列表".into());
+                }
+                let joined = paths.join("\n");
+                let hash = image_pipeline::sha256_bytes(joined.as_bytes());
+                let summary = if paths.len() == 1 {
+                    Path::new(&paths[0])
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| paths[0].clone())
+                } else {
+                    format!("{} 个文件", paths.len())
+                };
+                ClipRecord {
+                    id: stable_content_id("clip-file", joined.as_bytes()),
+                    kind: ClipKind::File,
+                    content: summary,
+                    content_hash: hash,
+                    image_path: None,
+                    preview_path: None,
+                    icon_path: None,
+                    file_paths: paths,
+                    width: None,
+                    height: None,
+                    file_size: None,
+                    alias: None,
+                    is_favorite: false,
+                    updated_at: now,
+                    created_at: now,
+                }
+            }
+            ClipboardCapture::Image {
+                payload,
+                width,
+                height,
+                ..
+            } => {
+                let tmp_id = format!("img-{now}");
+                let prepared = prepare_captured_image(&media_dir, &tmp_id, payload, width, height)?;
+                let id = format!("clip-img-{}", &prepared.content_hash[..16]);
+                ClipRecord {
+                    id,
+                    kind: ClipKind::Image,
+                    content: format!(
+                        "图片 {}×{} ({})",
+                        prepared.width,
+                        prepared.height,
+                        format_bytes(prepared.file_size)
+                    ),
+                    content_hash: prepared.content_hash,
+                    image_path: Some(prepared.image_path.to_string_lossy().into_owned()),
+                    preview_path: Some(prepared.preview_path.to_string_lossy().into_owned()),
+                    icon_path: Some(prepared.icon_path.to_string_lossy().into_owned()),
+                    file_paths: Vec::new(),
+                    width: Some(prepared.width),
+                    height: Some(prepared.height),
+                    file_size: Some(prepared.file_size),
+                    alias: None,
+                    is_favorite: false,
+                    updated_at: now,
+                    created_at: now,
+                }
+            }
+        };
+
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(db) = guard.db.as_ref() else {
+            return Err("剪贴板数据库未初始化".into());
+        };
+        let (id, inserted) = db.upsert_dedup(&rec)?;
+        if !inserted && rec.kind == ClipKind::Image {
+            // 重复图片直接清掉刚生成的新临时产物。
+            for p in [&rec.image_path, &rec.preview_path, &rec.icon_path]
+                .into_iter()
+                .flatten()
+            {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        if let Ok(expired) = db.prune_expired(now, cfg.text_days, cfg.image_days) {
+            remove_files(&expired.paths);
+        }
+        if let Ok(excess) = db.enforce_max_count(cfg.max_items) {
+            remove_files(&excess.paths);
+        }
+        Ok(id)
+    }
+
+    /// 窗口隐藏或系统内存告警时收缩缩略图缓存与 SQLite 页缓存。
+    pub fn trim_memory(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.thumbs.clear();
+        if let Some(db) = guard.db.as_ref() {
+            db.shrink_memory();
+        }
+    }
+}
+
+pub struct ClipboardModule {
+    descriptor: ModuleDescriptor,
+    handle: ClipboardHandle,
+}
+
+impl ClipboardModule {
+    pub fn new() -> Self {
+        let state = Arc::new(Mutex::new(SharedState {
+            db: None,
+            media_dir: PathBuf::new(),
+            stage_dir: PathBuf::new(),
+            fav_dir: PathBuf::new(),
+            config: ClipboardConfig::default(),
+            thumbs: ThumbLru::default(),
+        }));
+        Self {
+            descriptor: ModuleDescriptor {
+                id: ModuleId::from_static("clipboard"),
+                name: "剪贴板",
+                version: "0.8.0",
+            },
+            handle: ClipboardHandle {
+                state,
+                last_change_count: Arc::new(AtomicI64::new(pasteboard::change_count())),
+            },
+        }
+    }
+
+    pub fn handle(&self) -> ClipboardHandle {
+        self.handle.clone()
+    }
+}
+
+impl Default for ClipboardModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypeFilter {
+    All,
+    Text,
+    Link,
+    Image,
+    File,
+}
+
+fn parse_query_filter(raw: &str) -> (TypeFilter, String) {
+    let mut filter = TypeFilter::All;
+    let mut terms = Vec::new();
+    for tok in raw.split_whitespace() {
+        match tok.to_ascii_lowercase().as_str() {
+            "@text" | "@t" => filter = TypeFilter::Text,
+            "@link" | "@url" | "@l" => filter = TypeFilter::Link,
+            "@img" | "@image" | "@i" => filter = TypeFilter::Image,
+            "@file" | "@f" => filter = TypeFilter::File,
+            _ => terms.push(tok),
+        }
+    }
+    (filter, terms.join(" "))
+}
+
+fn record_matches_filter(rec: &ClipRecord, filter: TypeFilter) -> bool {
+    match filter {
+        TypeFilter::All => true,
+        TypeFilter::Text => rec.kind == ClipKind::Text,
+        TypeFilter::Link => rec.kind == ClipKind::Text && url::is_http_url(&rec.content),
+        TypeFilter::Image => rec.kind == ClipKind::Image,
+        TypeFilter::File => rec.kind == ClipKind::File,
+    }
+}
+
+fn record_matches_query(rec: &ClipRecord, q_lower: &str) -> bool {
+    if q_lower.is_empty() {
+        return true;
+    }
+    let (py_full, py_init) = pinyin_index::keys(&rec.content);
+    let mut keys: Vec<&str> = vec![&rec.content];
+    if !py_full.is_empty() {
+        keys.push(&py_full);
+    }
+    if !py_init.is_empty() {
+        keys.push(&py_init);
+    }
+    if let Some(alias) = &rec.alias {
+        keys.push(alias);
+    }
+    for p in &rec.file_paths {
+        keys.push(p);
+    }
+    matcher::multi_token_score(q_lower, &keys).is_some()
+}
+
+fn remove_files(paths: &[String]) {
+    for p in paths {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn format_relative_time(ts_ms: i64) -> String {
+    let diff_secs = ((now_millis() - ts_ms) / 1000).max(0);
+    if diff_secs < 60 {
+        "刚刚".into()
+    } else if diff_secs < 3600 {
+        format!("{} 分钟前", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{} 小时前", diff_secs / 3600)
+    } else {
+        format!("{} 天前", diff_secs / 86_400)
+    }
+}
+
+fn single_line_excerpt(s: &str, max_chars: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(max_chars).collect();
+    if flat.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn hash_str_id(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn apply_config_from_settings(cfg: &mut ClipboardConfig, settings: &ModuleSettings) {
+    if let Some(SettingValue::Integer(d)) = settings.get(SETTING_TEXT_DAYS) {
+        cfg.text_days = (*d).clamp(1, 3650);
+    }
+    if let Some(SettingValue::Integer(d)) = settings.get(SETTING_IMAGE_DAYS) {
+        cfg.image_days = (*d).clamp(1, 365);
+    }
+    if let Some(SettingValue::Integer(n)) = settings.get(SETTING_MAX_ITEMS) {
+        cfg.max_items = (*n).clamp(100, 20_000) as usize;
+    }
+    if let Some(SettingValue::Enum(v)) = settings.get(SETTING_PRIMARY_ACTION) {
+        cfg.primary_action = if v == "copy" {
+            PrimaryAction::Copy
+        } else {
+            PrimaryAction::Paste
+        };
+    }
+}
+
+impl Module for ClipboardModule {
+    fn descriptor(&self) -> &ModuleDescriptor {
+        &self.descriptor
+    }
+
+    fn load(&mut self, ctx: ModuleContext) -> Result<(), ModuleError> {
+        let db_path = ctx.storage.data.join("clipboard.db");
+        let media_dir = ctx.storage.data.join("images");
+        let stage_dir = ctx.storage.cache.join("stage");
+        let fav_dir = favorites_dir_from_module_data(&ctx.storage.data);
+        let db = ClipboardDb::open(&db_path).map_err(ModuleError::Io)?;
+
+        let mut guard = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
+        apply_config_from_settings(&mut guard.config, &ctx.settings);
+        let cfg = guard.config;
+        if let Ok(expired) = db.prune_expired(now_millis(), cfg.text_days, cfg.image_days) {
+            remove_files(&expired.paths);
+        }
+        guard.db = Some(db);
+        guard.media_dir = media_dir;
+        guard.stage_dir = stage_dir;
+        guard.fav_dir = fav_dir;
+        Ok(())
+    }
+
+    fn unload(&mut self) {
+        let mut guard = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.thumbs.clear();
+        guard.db = None;
+    }
+
+    fn settings_schema(&self) -> SettingsSchema {
+        const PRIMARY_OPTIONS: &[SettingOption] = &[
+            SettingOption {
+                value: "paste",
+                label: "直接粘贴到当前应用",
+            },
+            SettingOption {
+                value: "copy",
+                label: "仅复制到剪贴板",
+            },
+        ];
+        vec![
+            SettingSpec {
+                key: SettingKey(Arc::from("module.clipboard.primary_action")),
+                label: "剪贴板 · 回车默认动作".into(),
+                description: Some("选择回车时是直接粘贴到原应用，还是仅写回剪贴板".into()),
+                kind: SettingKind::Enum(PRIMARY_OPTIONS),
+                default: SettingValue::Enum("paste".into()),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+            SettingSpec {
+                key: SettingKey(Arc::from("module.clipboard.text_retention_days")),
+                label: "剪贴板 · 文本保留天数".into(),
+                description: Some("非收藏文本与文件记录的自动过期天数（默认 90 天）".into()),
+                kind: SettingKind::Integer { min: 1, max: 3650 },
+                default: SettingValue::Integer(90),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+            SettingSpec {
+                key: SettingKey(Arc::from("module.clipboard.image_retention_days")),
+                label: "剪贴板 · 图片保留天数".into(),
+                description: Some("非收藏图片的自动过期天数（默认 7 天，收藏后永久保留）".into()),
+                kind: SettingKind::Integer { min: 1, max: 365 },
+                default: SettingValue::Integer(7),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+            SettingSpec {
+                key: SettingKey(Arc::from("module.clipboard.max_items")),
+                label: "剪贴板 · 最大历史条数".into(),
+                description: Some("超出上限时自动清理最旧的非收藏条目".into()),
+                kind: SettingKind::Integer {
+                    min: 100,
+                    max: 20_000,
+                },
+                default: SettingValue::Integer(3000),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+        ]
+    }
+
+    fn try_apply_settings(&mut self, changes: SettingsChangeSet) -> Result<(), ModuleError> {
+        let mut guard = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in changes.changes {
+            let short = k.0.strip_prefix("module.clipboard.").unwrap_or(&k.0);
+            match (short, v) {
+                (SETTING_TEXT_DAYS, SettingValue::Integer(d)) => {
+                    guard.config.text_days = d.clamp(1, 3650);
+                }
+                (SETTING_IMAGE_DAYS, SettingValue::Integer(d)) => {
+                    guard.config.image_days = d.clamp(1, 365);
+                }
+                (SETTING_MAX_ITEMS, SettingValue::Integer(n)) => {
+                    guard.config.max_items = n.clamp(100, 20_000) as usize;
+                }
+                (SETTING_PRIMARY_ACTION, SettingValue::Enum(v)) => {
+                    guard.config.primary_action = if v == "copy" {
+                        PrimaryAction::Copy
+                    } else {
+                        PrimaryAction::Paste
+                    };
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LauncherModule for ClipboardModule {
+    fn launcher_descriptor(&self) -> LauncherDescriptor {
+        LauncherDescriptor::triggered("c", &["cb"])
+    }
+
+    fn query(&mut self, ctx: QueryContext) -> QueryFuture {
+        let state = Arc::clone(&self.handle.state);
+        Box::pin(async move {
+            let (filter, term) = parse_query_filter(&ctx.query);
+            let q_lower = term.to_lowercase();
+            let db_kind = match filter {
+                TypeFilter::All => None,
+                TypeFilter::Text | TypeFilter::Link => Some(ClipKind::Text),
+                TypeFilter::Image => Some(ClipKind::Image),
+                TypeFilter::File => Some(ClipKind::File),
+            };
+            // 有关键词时扫描最近 600 条做模糊/拼音过滤，空查询只读前 result_limit 条。
+            let scan_limit = if q_lower.is_empty() && filter != TypeFilter::Link {
+                ctx.result_limit
+            } else {
+                600
+            };
+            let rows = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(db) = guard.db.as_ref() else {
+                    return Ok(QueryResponse { items: Vec::new() });
+                };
+                db.list_recent(db_kind, scan_limit)
+                    .map_err(ModuleError::Io)?
+            };
+            let items: Vec<ModuleItem> = rows
+                .into_iter()
+                .filter(|r| record_matches_filter(r, filter))
+                .filter(|r| record_matches_query(r, &q_lower))
+                .take(ctx.result_limit)
+                .map(|r| ModuleItem::new(ItemId(hash_str_id(&r.id)), Arc::new(r)))
+                .collect();
+            Ok(QueryResponse { items })
+        })
+    }
+
+    fn present(&self, item: &ModuleItem) -> ResultPresentation {
+        let Some(rec) = item.downcast_ref::<Arc<ClipRecord>>() else {
+            return ResultPresentation::new("(无效剪贴板条目)");
+        };
+        let rel_time = format_relative_time(rec.updated_at);
+        let mut badges = Vec::new();
+        if rec.is_favorite {
+            badges.push(ResultBadge {
+                text: Arc::from("★ 收藏"),
+            });
+        }
+
+        match rec.kind {
+            ClipKind::Text => {
+                let is_link = url::is_http_url(&rec.content);
+                let mut pres = ResultPresentation::new(single_line_excerpt(&rec.content, 68));
+                pres.glyph = Some(Arc::from(if is_link { "↗" } else { "⎘" }));
+                pres.subtitle = Some(Arc::from(if is_link {
+                    url::extract_domain(&rec.content)
+                } else {
+                    format!("{} 字符", rec.content.chars().count())
+                }));
+                pres.badges = badges;
+                pres.accessory = Some(ResultAccessory::Text(Arc::from(rel_time.as_str())));
+
+                let lines = rec.content.lines().count().max(1);
+                let excerpt: String = rec.content.chars().take(4000).collect();
+                pres.preview = Some(ResultPreview::Text {
+                    content: Arc::from(excerpt),
+                    metadata: vec![
+                        (
+                            Arc::from("类型"),
+                            Arc::from(if is_link { "链接" } else { "文本" }),
+                        ),
+                        (
+                            Arc::from("长度"),
+                            Arc::from(format!(
+                                "{} 字符 · {} 行",
+                                rec.content.chars().count(),
+                                lines
+                            )),
+                        ),
+                        (Arc::from("时间"), Arc::from(rel_time)),
+                    ],
+                });
+                pres
+            }
+            ClipKind::Image => {
+                let mut pres = ResultPresentation::new(rec.content.as_str());
+                pres.glyph = Some(Arc::from("▣"));
+                let dims = format!("{}×{}", rec.width.unwrap_or(0), rec.height.unwrap_or(0));
+                let size_str = format_bytes(rec.file_size.unwrap_or(0));
+                pres.subtitle = Some(Arc::from(format!("{dims} · {size_str}")));
+                pres.badges = badges;
+                pres.accessory = Some(ResultAccessory::Text(Arc::from(rel_time.as_str())));
+
+                let mut guard = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(icon_p) = &rec.icon_path
+                    && let Some(icon) = guard.thumbs.load_or_get(Path::new(icon_p), ICON_THUMB_SIZE)
+                {
+                    pres.icon = Some(ResultIcon::Raster(icon));
+                }
+                let preview_thumb = rec
+                    .preview_path
+                    .as_deref()
+                    .or(rec.image_path.as_deref())
+                    .and_then(|p| guard.thumbs.load_or_get(Path::new(p), PREVIEW_MAX_WIDTH));
+                let preview_path = rec
+                    .preview_path
+                    .as_deref()
+                    .or(rec.image_path.as_deref())
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                pres.preview = Some(ResultPreview::Image {
+                    path: preview_path,
+                    thumbnail: preview_thumb,
+                    width: rec.width.unwrap_or(0),
+                    height: rec.height.unwrap_or(0),
+                    file_size: rec.file_size.unwrap_or(0),
+                    metadata: vec![
+                        (Arc::from("类型"), Arc::from("图片")),
+                        (Arc::from("尺寸"), Arc::from(dims)),
+                        (Arc::from("大小"), Arc::from(size_str)),
+                        (Arc::from("时间"), Arc::from(rel_time)),
+                    ],
+                });
+                pres
+            }
+            ClipKind::File => {
+                let mut pres = ResultPresentation::new(rec.content.as_str());
+                pres.glyph = Some(Arc::from("▤"));
+                pres.subtitle = rec.file_paths.first().map(|p| Arc::from(p.as_str()));
+                pres.badges = badges;
+                pres.accessory = Some(ResultAccessory::Text(Arc::from(rel_time.as_str())));
+                pres.preview = Some(ResultPreview::FileList {
+                    paths: rec
+                        .file_paths
+                        .iter()
+                        .map(|s| Arc::from(s.as_str()))
+                        .collect(),
+                    metadata: vec![
+                        (Arc::from("类型"), Arc::from("文件")),
+                        (
+                            Arc::from("数量"),
+                            Arc::from(format!("{} 项", rec.file_paths.len())),
+                        ),
+                        (Arc::from("时间"), Arc::from(rel_time)),
+                    ],
+                });
+                pres
+            }
+        }
+    }
+
+    fn actions(&self, item: &ModuleItem) -> Vec<ActionDescriptor> {
+        let Some(rec) = item.downcast_ref::<Arc<ClipRecord>>() else {
+            return Vec::new();
+        };
+        let primary_paste = self
+            .handle
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .primary_action
+            == PrimaryAction::Paste;
+
+        let mut list = vec![
+            ActionDescriptor::primary(if primary_paste {
+                "粘贴到当前应用"
+            } else {
+                "复制到剪贴板"
+            }),
+            ActionDescriptor {
+                id: ACTION_ALT_TRANSFER,
+                label: if primary_paste {
+                    "仅复制到剪贴板".into()
+                } else {
+                    "粘贴到当前应用".into()
+                },
+                shortcut: None,
+            },
+            ActionDescriptor {
+                id: ACTION_TOGGLE_FAVORITE,
+                label: if rec.is_favorite {
+                    "取消收藏".into()
+                } else {
+                    "收藏到统一收藏夹".into()
+                },
+                shortcut: None,
+            },
+        ];
+        if (rec.kind == ClipKind::Text && url::is_http_url(&rec.content))
+            || (rec.kind == ClipKind::File && !rec.file_paths.is_empty())
+        {
+            list.push(ActionDescriptor {
+                id: ACTION_OPEN_EXTERNAL,
+                label: if rec.kind == ClipKind::File {
+                    "在 Finder 中显示".into()
+                } else {
+                    "在浏览器中打开".into()
+                },
+                shortcut: None,
+            });
+        }
+        list.push(ActionDescriptor {
+            id: ACTION_DELETE,
+            label: "删除此条记录".into(),
+            shortcut: None,
+        });
+        list
+    }
+
+    fn activate(&mut self, item: &ModuleItem, action: ActionId) -> ActivationFuture {
+        let rec = item.downcast_ref::<Arc<ClipRecord>>().cloned();
+        let state = Arc::clone(&self.handle.state);
+        Box::pin(async move {
+            let Some(rec) = rec else {
+                return ModuleOutcome::failed(ModuleError::InvalidState("无效剪贴板条目".into()));
+            };
+            let (primary_paste, fav_dir) = {
+                let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    g.config.primary_action == PrimaryAction::Paste,
+                    g.fav_dir.clone(),
+                )
+            };
+
+            match action {
+                ActionId::PRIMARY | ACTION_ALT_TRANSFER => {
+                    let should_paste = if action == ActionId::PRIMARY {
+                        primary_paste
+                    } else {
+                        !primary_paste
+                    };
+                    let write_res = match rec.kind {
+                        ClipKind::Text => pasteboard::write_text(&rec.content),
+                        ClipKind::File => pasteboard::write_files(&rec.file_paths),
+                        ClipKind::Image => match &rec.image_path {
+                            Some(p) => pasteboard::write_image_png_file(Path::new(p)),
+                            None => Err("图片文件已不存在".into()),
+                        },
+                    };
+                    match write_res {
+                        Ok(()) => {
+                            if should_paste {
+                                ModuleOutcome::close_and_paste(None)
+                            } else {
+                                ModuleOutcome::success(SessionDisposition::Close, None)
+                            }
+                        }
+                        Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
+                    }
+                }
+                ACTION_TOGGLE_FAVORITE => {
+                    let next_fav = !rec.is_favorite;
+                    let db_res = {
+                        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.db.as_ref()
+                            .ok_or_else(|| "数据库未就绪".to_string())
+                            .and_then(|db| db.set_favorite(&rec.id, next_fav))
+                    };
+                    if let Err(e) = db_res {
+                        return ModuleOutcome::failed(ModuleError::Io(e));
+                    }
+                    let sync_res = if next_fav {
+                        let (kind, retained_img) = match rec.kind {
+                            ClipKind::Text => (
+                                if url::is_http_url(&rec.content) {
+                                    FavoriteKind::Url
+                                } else {
+                                    FavoriteKind::Snippet
+                                },
+                                None,
+                            ),
+                            ClipKind::File => (FavoriteKind::Files, None),
+                            ClipKind::Image => {
+                                let copied = rec.image_path.as_deref().and_then(|src| {
+                                    retain_favorite_image(&fav_dir, &rec.id, Path::new(src)).ok()
+                                });
+                                (
+                                    FavoriteKind::Image,
+                                    copied.map(|p| p.to_string_lossy().into_owned()),
+                                )
+                            }
+                        };
+                        favorites_store::upsert_pinned(
+                            &fav_dir,
+                            PinnedFavorite {
+                                id: rec.id.clone(),
+                                kind,
+                                title: single_line_excerpt(&rec.content, 60),
+                                content: rec.content.clone(),
+                                file_paths: rec.file_paths.clone(),
+                                image_path: retained_img,
+                                image_width: rec.width,
+                                image_height: rec.height,
+                                image_size: rec.file_size,
+                                alias: rec.alias.clone(),
+                                pinned_at: now_unix_secs(),
+                            },
+                        )
+                        .map_err(|e| e.to_string())
+                    } else {
+                        favorites_store::remove_pinned(&fav_dir, &rec.id)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    };
+                    match sync_res {
+                        Ok(()) => ModuleOutcome::keep_open_and_refresh(),
+                        Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
+                    }
+                }
+                ACTION_OPEN_EXTERNAL => {
+                    let res = match rec.kind {
+                        ClipKind::File => rec
+                            .file_paths
+                            .first()
+                            .ok_or_else(|| "无文件路径".to_string())
+                            .and_then(|p| launch::reveal_in_finder(Path::new(p))),
+                        _ => launch::open_url(&rec.content, None),
+                    };
+                    match res {
+                        Ok(()) => ModuleOutcome::success(SessionDisposition::Close, None),
+                        Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
+                    }
+                }
+                ACTION_DELETE => {
+                    let res = {
+                        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.db.as_ref()
+                            .ok_or_else(|| "数据库未就绪".to_string())
+                            .and_then(|db| db.delete(&rec.id))
+                    };
+                    match res {
+                        Ok(removed) => {
+                            remove_files(&removed.paths);
+                            let _ = favorites_store::remove_pinned(&fav_dir, &rec.id);
+                            ModuleOutcome::keep_open_and_refresh()
+                        }
+                        Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
+                    }
+                }
+                _ => ModuleOutcome::failed(ModuleError::InvalidState("不支持的动作".into())),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_inline_type_filters() {
+        assert_eq!(
+            parse_query_filter("@link github"),
+            (TypeFilter::Link, "github".into())
+        );
+        assert_eq!(parse_query_filter("@img"), (TypeFilter::Image, "".into()));
+        assert_eq!(
+            parse_query_filter("hello @file doc"),
+            (TypeFilter::File, "hello doc".into())
+        );
+    }
+
+    #[test]
+    fn clipboard_end_to_end_record_query_and_pin() {
+        let root =
+            std::env::temp_dir().join(format!("sakana-clip-mod-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mod_root = root.join("modules/clipboard");
+        let storage = ModuleStorage {
+            data: mod_root.join("data"),
+            state: mod_root.join("state"),
+            cache: mod_root.join("cache"),
+        };
+        std::fs::create_dir_all(&storage.data).unwrap();
+        std::fs::create_dir_all(&storage.cache).unwrap();
+
+        struct NoopLog;
+        impl ModuleLog for NoopLog {
+            fn log(&self, _: LogLevel, _: &str) {}
+        }
+        struct NoopEv;
+        impl ModuleEventSend for NoopEv {
+            fn send(&self, _: ModuleEvent) {}
+        }
+        struct NoopUsage;
+        impl UsageRead for NoopUsage {
+            fn stat(&self, _: &str, _: ActionId) -> Option<UsageStat> {
+                None
+            }
+        }
+
+        let mut module = ClipboardModule::new();
+        let handle = module.handle();
+        module
+            .load(ModuleContext {
+                module_id: ModuleId::from_static("clipboard"),
+                storage,
+                settings: ModuleSettings::default(),
+                usage: Arc::new(NoopUsage),
+                logger: Arc::new(NoopLog),
+                events: Arc::new(NoopEv),
+            })
+            .unwrap();
+
+        handle
+            .record_capture(ClipboardCapture::Text(
+                "https://github.com/cyber-fishing/sakana".into(),
+            ))
+            .unwrap();
+        handle
+            .record_capture(ClipboardCapture::Text("会议纪要：今晚发版".into()))
+            .unwrap();
+
+        // 拼音首字母搜索中文剪贴板条目
+        let resp = futures::executor::block_on(module.query(QueryContext {
+            query: "hyjy".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(resp.items.len(), 1);
+
+        // @link 过滤只返回链接
+        let link_resp = futures::executor::block_on(module.query(QueryContext {
+            query: "@link".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(link_resp.items.len(), 1);
+
+        // 收藏到统一收藏夹
+        let outcome =
+            futures::executor::block_on(module.activate(&resp.items[0], ACTION_TOGGLE_FAVORITE));
+        assert!(outcome.refresh_query);
+        let pinned = favorites_store::load_pinned(&root.join("favorites"));
+        assert_eq!(pinned.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

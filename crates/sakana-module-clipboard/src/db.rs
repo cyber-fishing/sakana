@@ -1,0 +1,447 @@
+//! SQLite 剪贴板持久化存储（单文件 DELETE 模式、极低页缓存、零大 mmap）。
+//!
+//! 借鉴 Wox `clipboard_db.go` 的长期留存模型，同时去掉会拉高常驻内存的 256MB mmap：
+//! - `PRAGMA cache_size = -512`（约 512 KiB 页缓存）
+//! - `PRAGMA mmap_size = 0`（不把整个 DB 映射进常驻地址空间）
+//! - 收藏条目（`is_favorite = 1`）永久免疫按天过期与最大条数清理。
+
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipKind {
+    Text,
+    Image,
+    File,
+}
+
+impl ClipKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::File => "file",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "image" => Self::Image,
+            "file" => Self::File,
+            _ => Self::Text,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipRecord {
+    pub id: String,
+    pub kind: ClipKind,
+    pub content: String,
+    pub content_hash: String,
+    pub image_path: Option<String>,
+    pub preview_path: Option<String>,
+    pub icon_path: Option<String>,
+    pub file_paths: Vec<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub file_size: Option<u64>,
+    pub alias: Option<String>,
+    pub is_favorite: bool,
+    pub updated_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemovedMediaPaths {
+    pub paths: Vec<String>,
+}
+
+pub struct ClipboardDb {
+    conn: Connection,
+}
+
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl ClipboardDb {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path).map_err(|e| format!("打开剪贴板数据库失败: {e}"))?;
+        Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, String> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = DELETE;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -512;
+            PRAGMA mmap_size = 0;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA busy_timeout = 3000;
+
+            CREATE TABLE IF NOT EXISTS clipboard_history (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                image_path TEXT,
+                preview_path TEXT,
+                icon_path TEXT,
+                file_paths TEXT,
+                width INTEGER,
+                height INTEGER,
+                file_size INTEGER,
+                alias TEXT,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_clip_updated ON clipboard_history(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_clip_hash ON clipboard_history(kind, content_hash);
+            CREATE INDEX IF NOT EXISTS idx_clip_kind ON clipboard_history(kind);
+            CREATE INDEX IF NOT EXISTS idx_clip_fav ON clipboard_history(is_favorite);
+            ",
+        )
+        .map_err(|e| format!("初始化剪贴板表结构失败: {e}"))?;
+        Ok(Self { conn })
+    }
+
+    /// 若同 `(kind, content_hash)` 已存在，直接置顶其 `updated_at` 并返回已有记录 ID；
+    /// 否则插入新记录。返回 `(id, inserted_new)`。
+    pub fn upsert_dedup(&self, rec: &ClipRecord) -> Result<(String, bool), String> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM clipboard_history WHERE kind = ?1 AND content_hash = ?2 LIMIT 1",
+                params![rec.kind.as_str(), rec.content_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some(id) = existing {
+            self.conn
+                .execute(
+                    "UPDATE clipboard_history SET updated_at = ?1 WHERE id = ?2",
+                    params![rec.updated_at, id],
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok((id, false));
+        }
+
+        let files_json = if rec.file_paths.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&rec.file_paths).ok()
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO clipboard_history (
+                    id, kind, content, content_hash, image_path, preview_path, icon_path,
+                    file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    rec.id,
+                    rec.kind.as_str(),
+                    rec.content,
+                    rec.content_hash,
+                    rec.image_path,
+                    rec.preview_path,
+                    rec.icon_path,
+                    files_json,
+                    rec.width.map(i64::from),
+                    rec.height.map(i64::from),
+                    rec.file_size.map(|v| v as i64),
+                    rec.alias,
+                    if rec.is_favorite { 1i64 } else { 0i64 },
+                    rec.updated_at,
+                    rec.created_at,
+                ],
+            )
+            .map_err(|e| format!("写入剪贴板历史失败: {e}"))?;
+
+        Ok((rec.id.clone(), true))
+    }
+
+    pub fn list_recent(
+        &self,
+        kind_filter: Option<ClipKind>,
+        limit: usize,
+    ) -> Result<Vec<ClipRecord>, String> {
+        let cap = limit.max(1) as i64;
+        let mut out = Vec::new();
+        if let Some(k) = kind_filter {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, kind, content, content_hash, image_path, preview_path, icon_path,
+                            file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at
+                     FROM clipboard_history
+                     WHERE kind = ?1
+                     ORDER BY updated_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![k.as_str(), cap], row_to_record)
+                .map_err(|e| e.to_string())?;
+            for row in rows.flatten() {
+                out.push(row);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, kind, content, content_hash, image_path, preview_path, icon_path,
+                            file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at
+                     FROM clipboard_history
+                     ORDER BY updated_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![cap], row_to_record)
+                .map_err(|e| e.to_string())?;
+            for row in rows.flatten() {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE clipboard_history SET is_favorite = ?1 WHERE id = ?2",
+                params![if favorite { 1i64 } else { 0i64 }, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str) -> Result<RemovedMediaPaths, String> {
+        let removed = self.collect_media_for_ids(&[id.to_string()]);
+        self.conn
+            .execute("DELETE FROM clipboard_history WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
+    /// 清理超过保留天数的非收藏记录，并返回待删磁盘图片路径。
+    pub fn prune_expired(
+        &self,
+        now_ms: i64,
+        text_days: i64,
+        image_days: i64,
+    ) -> Result<RemovedMediaPaths, String> {
+        let day_ms: i64 = 24 * 60 * 60 * 1000;
+        let text_cutoff = now_ms - text_days.max(1) * day_ms;
+        let image_cutoff = now_ms - image_days.max(1) * day_ms;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id FROM clipboard_history
+                 WHERE is_favorite = 0 AND (
+                     (kind IN ('text', 'file') AND updated_at < ?1) OR
+                     (kind = 'image' AND updated_at < ?2)
+                 )",
+            )
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<String> = stmt
+            .query_map(params![text_cutoff, image_cutoff], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        if ids.is_empty() {
+            return Ok(RemovedMediaPaths::default());
+        }
+        let media = self.collect_media_for_ids(&ids);
+        for id in &ids {
+            let _ = self
+                .conn
+                .execute("DELETE FROM clipboard_history WHERE id = ?1", params![id]);
+        }
+        Ok(media)
+    }
+
+    /// 超过最大条数时按时间淘汰最旧的非收藏记录。
+    pub fn enforce_max_count(&self, max_items: usize) -> Result<RemovedMediaPaths, String> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM clipboard_history", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let excess = total - (max_items as i64);
+        if excess <= 0 {
+            return Ok(RemovedMediaPaths::default());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id FROM clipboard_history
+                 WHERE is_favorite = 0
+                 ORDER BY updated_at ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<String> = stmt
+            .query_map(params![excess], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        let media = self.collect_media_for_ids(&ids);
+        for id in &ids {
+            let _ = self
+                .conn
+                .execute("DELETE FROM clipboard_history WHERE id = ?1", params![id]);
+        }
+        Ok(media)
+    }
+
+    /// 释放 SQLite 空闲页缓存（在窗口隐藏 / 内存告警时调用）。
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
+    fn collect_media_for_ids(&self, ids: &[String]) -> RemovedMediaPaths {
+        let mut out = RemovedMediaPaths::default();
+        for id in ids {
+            let row: Option<(Option<String>, Option<String>, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT image_path, preview_path, icon_path FROM clipboard_history WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some((a, b, c)) = row {
+                for p in [a, b, c].into_iter().flatten() {
+                    if !p.is_empty() {
+                        out.paths.push(p);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
+    let kind_str: String = row.get(1)?;
+    let files_json: Option<String> = row.get(7)?;
+    let file_paths: Vec<String> = files_json
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let width: Option<i64> = row.get(8)?;
+    let height: Option<i64> = row.get(9)?;
+    let file_size: Option<i64> = row.get(10)?;
+    let fav: i64 = row.get(12)?;
+    Ok(ClipRecord {
+        id: row.get(0)?,
+        kind: ClipKind::parse(&kind_str),
+        content: row.get(2)?,
+        content_hash: row.get(3)?,
+        image_path: row.get(4)?,
+        preview_path: row.get(5)?,
+        icon_path: row.get(6)?,
+        file_paths,
+        width: width.and_then(|v| u32::try_from(v).ok()),
+        height: height.and_then(|v| u32::try_from(v).ok()),
+        file_size: file_size.and_then(|v| u64::try_from(v).ok()),
+        alias: row.get(11)?,
+        is_favorite: fav != 0,
+        updated_at: row.get(13)?,
+        created_at: row.get(14)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_rec(id: &str, text: &str, hash: &str, ts: i64, fav: bool) -> ClipRecord {
+        ClipRecord {
+            id: id.into(),
+            kind: ClipKind::Text,
+            content: text.into(),
+            content_hash: hash.into(),
+            image_path: None,
+            preview_path: None,
+            icon_path: None,
+            file_paths: Vec::new(),
+            width: None,
+            height: None,
+            file_size: None,
+            alias: None,
+            is_favorite: fav,
+            updated_at: ts,
+            created_at: ts,
+        }
+    }
+
+    #[test]
+    fn dedup_bumps_timestamp_and_favorites_survive_expiry() {
+        let db = ClipboardDb::open_in_memory().unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        let old = 1_000_000;
+        let now = old + 100 * day;
+
+        db.upsert_dedup(&text_rec("a", "old text", "h1", old, false))
+            .unwrap();
+        db.upsert_dedup(&text_rec("b", "pinned text", "h2", old, true))
+            .unwrap();
+        // 重复内容只更新时间戳，不插入第二行
+        let (id, inserted) = db
+            .upsert_dedup(&text_rec("c", "old text", "h1", old + 50, false))
+            .unwrap();
+        assert_eq!(id, "a");
+        assert!(!inserted);
+
+        db.prune_expired(now, 30, 7).unwrap();
+        let rows = db.list_recent(None, 20).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "b");
+        assert!(rows[0].is_favorite);
+    }
+
+    #[test]
+    fn enforce_max_count_keeps_newest_and_favorites() {
+        let db = ClipboardDb::open_in_memory().unwrap();
+        db.upsert_dedup(&text_rec("fav", "keep me", "hf", 10, true))
+            .unwrap();
+        for i in 0..5 {
+            db.upsert_dedup(&text_rec(
+                &format!("r{i}"),
+                &format!("text {i}"),
+                &format!("h{i}"),
+                100 + i,
+                false,
+            ))
+            .unwrap();
+        }
+        db.enforce_max_count(3).unwrap();
+        let rows = db.list_recent(None, 20).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|r| r.id == "fav"));
+        assert!(rows.iter().any(|r| r.id == "r4"));
+    }
+}
