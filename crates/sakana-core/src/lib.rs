@@ -12,6 +12,7 @@ mod registry;
 mod session;
 mod settings;
 mod spawner;
+pub mod state_graph;
 mod usage;
 
 pub use effects::CoreEffect;
@@ -23,6 +24,10 @@ pub use settings::{
     NotifyDndMode, OpenPath, SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
 };
 pub use spawner::TaskSpawner;
+pub use state_graph::{
+    AccessScopeContext, G1Node, G2Node, G3Node, G4Node, G5Node, StoreAccess, StoreId, StoreOp,
+    SubgraphId, TransitionEntry, TransitionOutcome, TransitionTrace,
+};
 pub use usage::UsageStore;
 
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -102,6 +107,8 @@ pub struct Core {
     trigger_keys: std::collections::HashSet<String>,
     /// 空输入态唤醒信息槽位（为未来 To Do / 日程预留，默认空、零开销）。
     wake_widgets: Vec<Box<dyn WakeWidgetProvider>>,
+    /// 有界状态图跃迁轨迹环（记录 G1/G2/G5 合法与拒绝记录，容量恒定 128）。
+    graph_trace: TransitionTrace,
 }
 
 impl Core {
@@ -136,6 +143,7 @@ impl Core {
             effects: Vec::new(),
             trigger_keys: std::collections::HashSet::new(),
             wake_widgets: Vec::new(),
+            graph_trace: TransitionTrace::default(),
         };
         core.load_modules()?;
         // 免打扰开关的初始值同步给 host(托盘状态图标,§127):
@@ -247,6 +255,7 @@ impl Core {
         if self.session.is_some() {
             return;
         }
+        let from = self.g1_node();
         let id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let Some(default_module) = self.registry.default_module().cloned() else {
@@ -255,6 +264,13 @@ impl Core {
         self.session = Some(SessionState::new(id, default_module));
         self.visible = true;
         self.focused = true;
+        self.record_g1(
+            "user",
+            from,
+            "open_session",
+            self.g1_node(),
+            vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+        );
         self.effects.push(CoreEffect::ShowLauncher);
         self.effects.push(CoreEffect::FocusInput);
         // 空查询——打开后由 Module 决定空查询展示什么(usage Top Apps 等)。
@@ -262,9 +278,11 @@ impl Core {
     }
 
     pub fn close_session(&mut self) {
+        let from = self.g1_node();
         if self.session.take().is_some() {
             self.visible = false;
             self.focused = false;
+            self.record_g1("user", from, "close_or_blur", G1Node::Hidden, Vec::new());
             self.effects.push(CoreEffect::HideLauncher);
         }
     }
@@ -333,6 +351,8 @@ impl Core {
 
     /// 打开并预填指定前缀（如托盘直达剪贴板 `"c "` 或收藏夹 `"f "`）。
     pub fn open_with_input(&mut self, prefix: String) {
+        let from = self.g1_node();
+        let was_visible = self.visible;
         self.settings_view = None;
         if self.session.is_none() {
             let id = SessionId(self.next_session_id);
@@ -343,7 +363,9 @@ impl Core {
             self.session = Some(SessionState::new(id, default_module));
             self.visible = true;
             self.focused = true;
-            self.effects.push(CoreEffect::ShowLauncher);
+            if !was_visible {
+                self.effects.push(CoreEffect::ShowLauncher);
+            }
             self.effects.push(CoreEffect::FocusInput);
         } else {
             self.visible = true;
@@ -351,9 +373,23 @@ impl Core {
             self.effects.push(CoreEffect::FocusInput);
         }
         if prefix.is_empty() {
+            self.record_g1(
+                "host",
+                from,
+                "open_session",
+                self.g1_node(),
+                vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+            );
             self.run_query();
         } else {
             self.input_changed(prefix);
+            self.record_g1(
+                "host",
+                from,
+                "open_with_prefix",
+                self.g1_node(),
+                vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+            );
         }
     }
 
@@ -395,6 +431,7 @@ impl Core {
         if self.settings_view.is_some() {
             return;
         }
+        let from = self.g1_node();
         self.session = None;
         self.settings_view = Some(SettingsViewState::default());
         if !self.visible {
@@ -402,6 +439,13 @@ impl Core {
             self.effects.push(CoreEffect::ShowLauncher);
         }
         self.focused = true;
+        self.record_g1(
+            "user",
+            from,
+            "open_settings",
+            G1Node::Settings,
+            vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+        );
         self.effects.push(CoreEffect::FocusInput);
     }
 
@@ -409,6 +453,13 @@ impl Core {
         if self.settings_view.take().is_some() {
             self.visible = false;
             self.focused = false;
+            self.record_g1(
+                "user",
+                G1Node::Settings,
+                "dismiss_settings",
+                G1Node::Hidden,
+                Vec::new(),
+            );
             self.effects.push(CoreEffect::HideLauncher);
         }
     }
@@ -439,6 +490,52 @@ impl Core {
     /// 当前生效的热键(编排层启动注册时读取)。
     pub fn hotkey(&self) -> Hotkey {
         self.settings.hotkey()
+    }
+
+    /// UI 侧设置写入门控：必须在 `G1 == Settings` 状态下才允许写 `S2Settings`。
+    pub fn apply_setting_from_ui(
+        &mut self,
+        key: &str,
+        candidate: SettingValue,
+    ) -> Result<(), String> {
+        let ctx = self.core_scope_ctx();
+        if let Err(reason) = state_graph::check_settings_write(
+            ctx,
+            "ui",
+            "apply_setting",
+            Some(&mut self.graph_trace),
+        ) {
+            return Err(reason.to_string());
+        }
+        self.apply_setting(key, candidate)
+    }
+
+    /// UI 侧行内文本设置写入门控：仅在 `G1 == Settings` 下放行。
+    pub fn apply_setting_text_from_ui(&mut self, key: &str, text: &str) -> Result<(), String> {
+        let ctx = self.core_scope_ctx();
+        if let Err(reason) = state_graph::check_settings_write(
+            ctx,
+            "ui",
+            "apply_setting_text",
+            Some(&mut self.graph_trace),
+        ) {
+            return Err(reason.to_string());
+        }
+        self.apply_setting_text(key, text)
+    }
+
+    /// UI 侧打开路径设置门控：仅在 `G1 == Settings` 下放行。
+    pub fn open_setting_path_from_ui(&mut self, key: &str) -> Result<(), String> {
+        let ctx = self.core_scope_ctx();
+        if let Err(reason) = state_graph::check_settings_write(
+            ctx,
+            "ui",
+            "open_setting_path",
+            Some(&mut self.graph_trace),
+        ) {
+            return Err(reason.to_string());
+        }
+        self.open_setting_path(key)
     }
 
     /// 事务入口:校验 → try-apply → commit → persist。
@@ -630,6 +727,17 @@ impl Core {
     }
 
     pub fn select_next(&mut self) {
+        let ctx = self.core_scope_ctx();
+        if state_graph::check_search_mutation(
+            ctx,
+            "user",
+            "select_next",
+            Some(&mut self.graph_trace),
+        )
+        .is_err()
+        {
+            return;
+        }
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -644,6 +752,17 @@ impl Core {
     }
 
     pub fn select_prev(&mut self) {
+        let ctx = self.core_scope_ctx();
+        if state_graph::check_search_mutation(
+            ctx,
+            "user",
+            "select_prev",
+            Some(&mut self.graph_trace),
+        )
+        .is_err()
+        {
+            return;
+        }
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -693,12 +812,31 @@ impl Core {
                 selected: 0,
                 item_title,
             });
+            self.graph_trace.record(TransitionEntry {
+                subgraph: SubgraphId::G2FocusOverlay,
+                actor: "user".to_owned(),
+                from_node: G2Node::SearchInput.node_id().to_owned(),
+                action: "open_action_menu".to_owned(),
+                to_node: G2Node::ActionMenuOverlay.node_id().to_owned(),
+                outcome: TransitionOutcome::Allowed,
+                effects: vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+            });
         }
     }
 
     pub fn close_action_menu(&mut self) {
-        if let Some(s) = self.session.as_mut() {
-            s.action_menu = None;
+        if let Some(s) = self.session.as_mut()
+            && s.action_menu.take().is_some()
+        {
+            self.graph_trace.record(TransitionEntry {
+                subgraph: SubgraphId::G2FocusOverlay,
+                actor: "user".to_owned(),
+                from_node: G2Node::ActionMenuOverlay.node_id().to_owned(),
+                action: "menu_close".to_owned(),
+                to_node: G2Node::SearchInput.node_id().to_owned(),
+                outcome: TransitionOutcome::Allowed,
+                effects: Vec::new(),
+            });
         }
     }
 
@@ -877,6 +1015,17 @@ impl Core {
     }
 
     pub fn activate_selected(&mut self) {
+        let ctx = self.core_scope_ctx();
+        if state_graph::check_search_mutation(
+            ctx,
+            "user",
+            "activate_selected",
+            Some(&mut self.graph_trace),
+        )
+        .is_err()
+        {
+            return;
+        }
         self.activate_with(ActionId::PRIMARY);
     }
 
@@ -962,6 +1111,15 @@ impl Core {
             || ticket.module_epoch != current_epoch
             || ticket.generation != s.generation
         {
+            self.graph_trace.record(TransitionEntry {
+                subgraph: SubgraphId::G5ExtAsyncTickets,
+                actor: format!("module:{}", ticket.module_id),
+                from_node: G5Node::QueryPending.node_id().to_owned(),
+                action: "discard_stale_ticket".to_owned(),
+                to_node: G5Node::StaleDiscarded.node_id().to_owned(),
+                outcome: TransitionOutcome::Denied("stale query ticket".to_owned()),
+                effects: Vec::new(),
+            });
             return false;
         }
         match result {
@@ -1062,7 +1220,12 @@ impl Core {
             HostEvent::FocusGained => self.focus_gained(),
             HostEvent::OpenSettings => self.open_settings(),
             HostEvent::QuitRequested => {
+                let from = self.g1_node();
                 self.session = None;
+                self.settings_view = None;
+                self.visible = false;
+                self.focused = false;
+                self.record_g1("host", from, "quit", G1Node::Hidden, Vec::new());
                 for id in self.registry.ids() {
                     if let Some(module) = self.registry.module_mut(&id) {
                         module.unload();
@@ -1080,6 +1243,69 @@ impl Core {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// 当前 `G1` 表面与模态状态节点（单一真相）。
+    pub fn g1_node(&self) -> G1Node {
+        G1Node::from_core_state(
+            self.visible,
+            self.settings_view.is_some(),
+            self.session.as_ref().map(|s| s.active_module.as_str()),
+        )
+    }
+
+    /// Core 视角的 `G2` 焦点浮层节点（UI 会进一步细化 `SettingsTextEdit` / `HotkeyCapture`）。
+    pub fn g2_core_node(&self) -> G2Node {
+        if !self.visible {
+            G2Node::Inactive
+        } else if self.settings_view.is_some() {
+            G2Node::SettingsNav
+        } else if self.in_action_menu() {
+            G2Node::ActionMenuOverlay
+        } else if self.session.is_some() {
+            G2Node::SearchInput
+        } else {
+            G2Node::Inactive
+        }
+    }
+
+    /// 有界状态图跃迁轨迹只读视图。
+    pub fn graph_trace(&self) -> &TransitionTrace {
+        &self.graph_trace
+    }
+
+    fn core_scope_ctx(&self) -> AccessScopeContext {
+        let g1 = self.g1_node();
+        AccessScopeContext {
+            g1,
+            g2: self.g2_core_node(),
+            g3: if g1 == G1Node::Hidden {
+                G3Node::Restored
+            } else if self.force_english() {
+                G3Node::ForcedEnglish
+            } else {
+                G3Node::UserSwitchedIme
+            },
+        }
+    }
+
+    fn record_g1(
+        &mut self,
+        actor: &str,
+        from: G1Node,
+        action: &str,
+        to: G1Node,
+        effects: Vec<StoreOp>,
+    ) {
+        self.graph_trace.record(TransitionEntry {
+            subgraph: SubgraphId::G1SurfaceModal,
+            actor: actor.to_owned(),
+            from_node: from.node_id().to_owned(),
+            action: action.to_owned(),
+            to_node: to.node_id().to_owned(),
+            outcome: TransitionOutcome::Allowed,
+            effects,
+        });
     }
 
     pub fn session(&self) -> Option<&SessionState> {

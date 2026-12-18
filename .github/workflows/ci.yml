@@ -37,6 +37,9 @@ jobs:
       - name: arch guard
         run: python3 scripts/check-arch.py
 
+      - name: state-graph SCC verification
+        run: cargo run --locked -p sakana -- --verify-state-graph
+
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -59,3 +62,6 @@ jobs:
 
       - name: arch guard
         run: python3 scripts/check-arch.py
+
+      - name: state-graph SCC verification
+        run: cargo run --locked -p sakana -- --verify-state-graph

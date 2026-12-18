@@ -5,8 +5,10 @@
 
 use crate::icon_cache::PixelCache;
 use futures::StreamExt;
-use rune::{Key, KeyEvent, Mods, Pixels, TextEdit, Tx, Waker};
-use sakana_core::{ActionMenuModel, Core, CoreEffect, CoreEvent, KEY_HOTKEY, SettingsModel};
+use rune::{Ime, Key, KeyEvent, Mods, Pixels, TextEdit, Tx, Waker};
+use sakana_core::{
+    ActionMenuModel, Core, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, KEY_HOTKEY, SettingsModel,
+};
 use sakana_protocol::{
     Hotkey, IconImage, Key as ProtoKey, Modifiers as ProtoModifiers, ResultPresentation,
     SettingKind, SettingValue, WakeWidget,
@@ -36,6 +38,8 @@ pub struct LauncherState {
     pub error: Option<String>,
     pub capturing_hotkey: bool,
     pub editing_setting: Option<(String, TextEdit)>,
+    pub g3_ime: G3Node,
+    pub preedit: String,
     pub icon_cache: PixelCache,
     pending_events: Arc<Mutex<VecDeque<CoreEvent>>>,
     waker_slot: Arc<Mutex<Option<Waker>>>,
@@ -49,6 +53,13 @@ impl LauncherState {
     pub fn new(core: Core) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
+        let g3_ime = if !core.is_visible() {
+            G3Node::Restored
+        } else if core.force_english() {
+            G3Node::ForcedEnglish
+        } else {
+            G3Node::UserSwitchedIme
+        };
         Self {
             core,
             query,
@@ -60,6 +71,8 @@ impl LauncherState {
             error: None,
             capturing_hotkey: false,
             editing_setting: None,
+            g3_ime,
+            preedit: String::new(),
             icon_cache: PixelCache::default(),
             pending_events: Arc::new(Mutex::new(VecDeque::new())),
             waker_slot: Arc::new(Mutex::new(None)),
@@ -90,6 +103,97 @@ impl LauncherState {
 
     pub fn force_english(&self) -> bool {
         self.core.force_english()
+    }
+
+    /// 当前 `G1` 表面与模态节点（委托给 Core 单一真相）。
+    pub fn g1_node(&self) -> G1Node {
+        self.core.g1_node()
+    }
+
+    /// 当前 `G2` 浮层与焦点仲裁节点（唯一真相，覆盖 Core 与 UI 瞬态浮层）。
+    pub fn g2_node(&self) -> G2Node {
+        if !self.core.is_visible() {
+            G2Node::Inactive
+        } else if self.core.in_settings() {
+            if self.capturing_hotkey {
+                G2Node::HotkeyCapture
+            } else if self.editing_setting.is_some() {
+                G2Node::SettingsTextEdit
+            } else {
+                G2Node::SettingsNav
+            }
+        } else if self.core.in_action_menu() {
+            G2Node::ActionMenuOverlay
+        } else if self.core.session().is_some() {
+            G2Node::SearchInput
+        } else {
+            G2Node::Inactive
+        }
+    }
+
+    /// 当前 `G3` IME 强切英文与僵尸提交状态节点。
+    pub fn g3_node(&self) -> G3Node {
+        self.g3_ime
+    }
+
+    /// 处理系统 IME 事件（受 `G2` 焦点范围与 `G3` 僵尸提交防线门控）。
+    pub fn handle_ime(&mut self, ime: &Ime, tx: &mut Tx) -> bool {
+        match ime {
+            Ime::Enabled | Ime::Select(_) => false,
+            Ime::Disabled => {
+                if self.g3_ime == G3Node::ImeComposing {
+                    self.preedit.clear();
+                    self.g3_ime = if self.core.is_visible() {
+                        G3Node::ImeCancelledDrain
+                    } else {
+                        G3Node::Restored
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            Ime::Preedit(text, _, _) => {
+                if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
+                    // 阻断非搜索态的预编辑穿透
+                    self.preedit.clear();
+                    return true;
+                }
+                if text.is_empty() {
+                    self.preedit.clear();
+                    if self.g3_ime == G3Node::ImeComposing {
+                        self.g3_ime = G3Node::UserSwitchedIme;
+                    }
+                } else {
+                    self.preedit = text.clone();
+                    self.g3_ime = G3Node::ImeComposing;
+                }
+                true
+            }
+            Ime::Commit(text) => {
+                if self.g3_ime == G3Node::ImeCancelledDrain {
+                    // 吞噬取消/失焦后的平台滞后僵尸提交，不污染搜索输入
+                    self.preedit.clear();
+                    self.g3_ime = if self.core.is_visible() {
+                        G3Node::UserSwitchedIme
+                    } else {
+                        G3Node::Restored
+                    };
+                    return true;
+                }
+                if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
+                    self.preedit.clear();
+                    return true;
+                }
+                self.preedit.clear();
+                self.g3_ime = G3Node::UserSwitchedIme;
+                if !text.is_empty() {
+                    self.query.text.push_str(text);
+                    self.on_query_text_changed(tx);
+                }
+                true
+            }
+        }
     }
 
     /// 启动后台事件转发线程（将 Core 异步事件泵入队列并唤醒 Rune UI 线程）。
@@ -160,19 +264,48 @@ impl LauncherState {
             force_english: self.core.force_english(),
         };
         for effect in effects {
+            if effect == CoreEffect::ShowLauncher {
+                self.preedit.clear();
+                self.g3_ime = if eff_ctx.force_english {
+                    G3Node::ForcedEnglish
+                } else {
+                    G3Node::UserSwitchedIme
+                };
+            }
             if effect == CoreEffect::FocusInput {
                 self.query.focused = true;
             }
             if effect == CoreEffect::HideLauncher {
+                self.g3_ime = G3Node::Restored;
+                self.preedit.clear();
+                self.capturing_hotkey = false;
+                self.editing_setting = None;
                 self.trim_memory();
             }
             if let Some(handler) = self.effect_handler.as_mut() {
                 handler(effect, eff_ctx, tx);
             }
         }
+        // OnExit 清理不变量：任何时候脱离对应状态节点，瞬态状态必须归零。
         if !self.core.in_settings() {
             self.capturing_hotkey = false;
             self.editing_setting = None;
+        }
+        if !self.core.is_visible() {
+            self.g3_ime = G3Node::Restored;
+            self.preedit.clear();
+        } else if self.g3_ime == G3Node::Restored {
+            self.g3_ime = if self.core.force_english() {
+                G3Node::ForcedEnglish
+            } else {
+                G3Node::UserSwitchedIme
+            };
+        }
+        if self.g3_ime == G3Node::ImeComposing
+            && (!self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput)
+        {
+            self.preedit.clear();
+            self.g3_ime = G3Node::ImeCancelledDrain;
         }
     }
 
@@ -249,15 +382,25 @@ impl LauncherState {
     }
 
     pub fn on_query_text_changed(&mut self, tx: &mut Tx) {
+        if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
+            return;
+        }
         let text = self.query.text.clone();
         self.core.input_changed(text);
         self.after_core_change(true, tx);
     }
 
     pub fn handle_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        // Cmd+, / Ctrl+, 直达设置页
-        if ev.is_command(',')
-            || ((ev.mods.cmd || ev.mods.ctrl) && matches!(ev.key, Key::Text(ref t) if t == ","))
+        // HotkeyCapture 最高优先级：允许录制 Cmd+, 等快捷键而不被设置快捷键劫持
+        if self.g2_node() == G2Node::HotkeyCapture {
+            return self.handle_settings_key(ev, tx);
+        }
+
+        // Cmd+, / Ctrl+, 直达设置页（隐藏态不消费）
+        if self.core.is_visible()
+            && (ev.is_command(',')
+                || ((ev.mods.cmd || ev.mods.ctrl)
+                    && matches!(ev.key, Key::Text(ref t) if t == ",")))
         {
             tx.motion(rune::tok::motion::SNAPPY);
             self.core.open_settings();
@@ -272,11 +415,13 @@ impl LauncherState {
         if self.core.in_action_menu() {
             return match ev.key {
                 Key::Down => {
+                    tx.motion(rune::tok::motion::SNAPPY);
                     self.core.action_menu_select_next();
                     self.after_core_change(true, tx);
                     true
                 }
                 Key::Up => {
+                    tx.motion(rune::tok::motion::SNAPPY);
                     self.core.action_menu_select_prev();
                     self.after_core_change(true, tx);
                     true
@@ -287,6 +432,7 @@ impl LauncherState {
                     true
                 }
                 Key::Escape | Key::Tab => {
+                    tx.motion(rune::tok::motion::SNAPPY);
                     self.core.close_action_menu();
                     self.after_core_change(true, tx);
                     true
@@ -295,18 +441,35 @@ impl LauncherState {
             };
         }
 
+        if !self.g1_node().is_search() {
+            return false;
+        }
+
+        // IME 组合输入态：Esc 优先取消预编辑并进入僵尸提交吞噬态，不误关窗口
+        if self.g3_ime == G3Node::ImeComposing && ev.key == Key::Escape {
+            self.preedit.clear();
+            self.g3_ime = G3Node::ImeCancelledDrain;
+            return true;
+        }
+        if self.g3_ime == G3Node::ImeCancelledDrain {
+            self.g3_ime = G3Node::UserSwitchedIme;
+        }
+
         match ev.key {
             Key::Down => {
+                tx.motion(rune::tok::motion::SNAPPY);
                 self.core.select_next();
                 self.after_core_change(true, tx);
                 true
             }
             Key::Up => {
+                tx.motion(rune::tok::motion::SNAPPY);
                 self.core.select_prev();
                 self.after_core_change(true, tx);
                 true
             }
             Key::Tab => {
+                tx.motion(rune::tok::motion::SNAPPY);
                 self.core.open_action_menu();
                 self.after_core_change(true, tx);
                 true
@@ -339,6 +502,9 @@ impl LauncherState {
     }
 
     pub fn select_and_activate_row(&mut self, index: usize, tx: &mut Tx) {
+        if !self.g2_node().allows_result_row_press() {
+            return;
+        }
         if let Some(s) = self.core.session()
             && index < s.results.len()
         {
@@ -387,7 +553,7 @@ impl LauncherState {
                 self.capturing_hotkey = false;
                 let _ = self
                     .core
-                    .apply_setting(KEY_HOTKEY, SettingValue::Hotkey(hk));
+                    .apply_setting_from_ui(KEY_HOTKEY, SettingValue::Hotkey(hk));
                 self.after_core_change(true, tx);
             }
             return true;
@@ -397,7 +563,7 @@ impl LauncherState {
             match ev.key {
                 Key::Escape => return true,
                 Key::Enter => {
-                    let _ = self.core.apply_setting_text(&key, &edit.text);
+                    let _ = self.core.apply_setting_text_from_ui(&key, &edit.text);
                     self.after_core_change(true, tx);
                     return true;
                 }
@@ -446,9 +612,10 @@ impl LauncherState {
         match row.kind {
             SettingKind::Bool => {
                 if let SettingValue::Bool(cur) = row.value {
+                    tx.motion(rune::tok::motion::SNAPPY);
                     let _ = self
                         .core
-                        .apply_setting(row.key.as_ref(), SettingValue::Bool(!cur));
+                        .apply_setting_from_ui(row.key.as_ref(), SettingValue::Bool(!cur));
                     self.after_core_change(true, tx);
                 }
             }
@@ -456,7 +623,7 @@ impl LauncherState {
                 self.capturing_hotkey = true;
             }
             SettingKind::Path => {
-                let _ = self.core.open_setting_path(row.key.as_ref());
+                let _ = self.core.open_setting_path_from_ui(row.key.as_ref());
                 self.after_core_change(true, tx);
             }
             SettingKind::String => {
@@ -505,7 +672,7 @@ impl LauncherState {
         } else {
             (cur_idx + options.len() - 1) % options.len()
         };
-        let _ = self.core.apply_setting(
+        let _ = self.core.apply_setting_from_ui(
             row.key.as_ref(),
             SettingValue::Enum(options[next_idx].value.to_string()),
         );

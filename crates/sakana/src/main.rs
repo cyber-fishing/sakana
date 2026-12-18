@@ -195,6 +195,46 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if matches!(args.as_slice(), [a] if a == "--verify-state-graph") {
+        let mut ok = true;
+        for spec in sakana_core::state_graph::catalog::all_specs() {
+            match sakana_core::state_graph::verify_graph(&spec) {
+                Ok(sum) => println!(
+                    "[OK] {} ({}): {} nodes, {} edges, SCC={}",
+                    spec.subgraph.code(),
+                    spec.title,
+                    sum.node_count,
+                    sum.edge_count,
+                    sum.scc_count
+                ),
+                Err(errs) => {
+                    ok = false;
+                    eprintln!("[FAIL] {}:", spec.subgraph.code());
+                    for e in errs {
+                        eprintln!("  - {e}");
+                    }
+                }
+            }
+        }
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    if matches!(args.as_slice(), [a] if a == "--state-graph-mermaid") {
+        for spec in sakana_core::state_graph::catalog::all_specs() {
+            let code = spec.subgraph.code();
+            println!("<!-- BEGIN GENERATED: {code} -->");
+            println!("```mermaid");
+            print!("{}", sakana_core::state_graph::render_mermaid(&spec));
+            println!("```");
+            println!("<!-- END GENERATED: {code} -->\n");
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let is_help = args.iter().any(|a| a == "--help" || a == "-h");
     malloc::ensure_malloc_large_cache_disabled(is_help);
     if is_help {
@@ -403,6 +443,7 @@ fn main() -> ExitCode {
                 s.trim_memory();
                 false
             })
+            .on_ime(|s, ime, tx| s.handle_ime(ime, tx))
             .on_quit(|s, tx| {
                 s.dispatch_core_event(CoreEvent::Host(HostEvent::QuitRequested), tx);
             });
