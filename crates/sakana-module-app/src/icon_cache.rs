@@ -8,13 +8,20 @@ use sakana_macos::icns;
 use sakana_protocol::{IconImage, ItemId, ModuleEvent, ModuleEventSink};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+
+static ICON_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 图标缩放边长（64×64×4 = 16 KB，2× Retina 下 32pt 槽位完全清晰）。
 pub const ICON_SIZE: u32 = 64;
-/// 内存图标槽位上限：96 × 16 KB ≈ 1.5 MB，绝不无限膨胀。
+/// 内存图标槽位上限：96 × 16 KB ≈ 1.5 MB（测试期缩容为 4 以快速命中淘汰路径）。
+#[cfg(not(test))]
 const MEMORY_CACHE_CAP: usize = 96;
+#[cfg(test)]
+const MEMORY_CACHE_CAP: usize = 4;
 
 struct IconTask {
     item_id: ItemId,
@@ -37,9 +44,18 @@ impl CacheState {
         }
     }
 
+    fn touch(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.to_owned());
+        }
+    }
+
     fn insert(&mut self, key: String, icon: Option<IconImage>) {
         self.in_flight.remove(&key);
-        if !self.entries.contains_key(&key) {
+        if self.entries.contains_key(&key) {
+            self.touch(&key);
+        } else {
             if self.order.len() >= MEMORY_CACHE_CAP
                 && let Some(evicted) = self.order.pop_front()
             {
@@ -59,6 +75,7 @@ impl CacheState {
 pub struct AppIconStore {
     state: Arc<Mutex<CacheState>>,
     tx: Mutex<Option<mpsc::Sender<IconTask>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl AppIconStore {
@@ -66,6 +83,7 @@ impl AppIconStore {
         Self {
             state: Arc::new(Mutex::new(CacheState::new())),
             tx: Mutex::new(None),
+            worker: Mutex::new(None),
         }
     }
 
@@ -74,7 +92,7 @@ impl AppIconStore {
         let (tx, rx) = mpsc::channel::<IconTask>();
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let state = Arc::clone(&self.state);
-        let _ = std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("sakana-app-icons".into())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
@@ -90,18 +108,31 @@ impl AppIconStore {
                         });
                     }
                 }
-            });
+            })
+        {
+            *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
     }
 
-    pub fn stop(&self) {
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// 窗口隐藏或系统内存告警时释放全部 64px 内存图标槽位。
+    pub fn trim_memory(&self) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .trim_memory();
     }
 
-    /// 零 IO 查询：命中直接返回复用 `Arc`；未命中时异步排队一次提取。
+    pub fn stop(&self) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.trim_memory();
+        guard.in_flight.clear();
+    }
+
+    /// 零 IO 查询：命中直接返回复用 `Arc` 并更新 LRU；未命中时异步排队一次提取。
     pub fn get_or_request(
         &self,
         item_id: ItemId,
@@ -109,8 +140,9 @@ impl AppIconStore {
         source_path: Option<&Path>,
     ) -> Option<IconImage> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = guard.entries.get(cache_key) {
-            return hit.clone();
+        if let Some(hit) = guard.entries.get(cache_key).cloned() {
+            guard.touch(cache_key);
+            return hit;
         }
         let src = source_path?;
         if guard.in_flight.insert(cache_key.to_string()) {
@@ -145,10 +177,50 @@ fn load_or_extract(cache_dir: &Path, cache_key: &str, source_path: &Path) -> Opt
     }
     let icon = icns::load_icon_rgba(source_path, ICON_SIZE)?;
     if let Some(img) = RgbaImage::from_raw(icon.width, icon.height, icon.rgba.to_vec()) {
-        let tmp = cached.with_extension("png.tmp");
-        if img.save_with_format(&tmp, ImageFormat::Png).is_ok() {
-            let _ = std::fs::rename(&tmp, &cached);
+        let mut png_bytes = Vec::new();
+        let mut cursor = Cursor::new(&mut png_bytes);
+        if img.write_to(&mut cursor, ImageFormat::Png).is_ok() {
+            let seq = ICON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = cached.with_extension(format!("png.{}.{seq}.tmp", std::process::id()));
+            let ok = (|| -> std::io::Result<()> {
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(&png_bytes)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if ok.is_ok() {
+                if std::fs::rename(&tmp, &cached).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
     Some(icon)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_lru_evicts_least_recently_used_and_trims() {
+        let store = AppIconStore::new();
+        let mk = |v: u8| Some(IconImage::new(Arc::from(vec![v; 4]), 1, 1));
+        {
+            let mut g = store.state.lock().unwrap();
+            for i in 0..4u8 {
+                g.insert(format!("k{i}"), mk(i));
+            }
+            // 命中 k0 后 k0 变成最新，接下来插入 k4 应淘汰 k1 而非 k0
+            g.touch("k0");
+            g.insert("k4".into(), mk(4));
+            assert!(g.entries.contains_key("k0"));
+            assert!(!g.entries.contains_key("k1"));
+            assert_eq!(g.entries.len(), MEMORY_CACHE_CAP);
+        }
+        store.trim_memory();
+        assert_eq!(store.state.lock().unwrap().entries.len(), 0);
+    }
 }

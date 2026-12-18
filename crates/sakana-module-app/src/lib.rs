@@ -50,6 +50,8 @@ struct CatalogState {
     dir_fp: Vec<(PathBuf, Option<SystemTime>)>,
     last_checked: Option<Instant>,
     scanning: bool,
+    /// 单调递增扫描代号：任何早于 `latest_gen` 的慢速后台扫描回执直接丢弃，杜绝旧覆盖新。
+    latest_gen: u64,
     logger: Option<ModuleLogger>,
 }
 
@@ -77,6 +79,7 @@ impl CatalogGate {
                 dir_fp: Vec::new(),
                 last_checked: None,
                 scanning: false,
+                latest_gen: 0,
                 logger: None,
             }),
             ready: Condvar::new(),
@@ -87,9 +90,11 @@ impl CatalogGate {
         &self,
         roots: Vec<PathBuf>,
         logger: Option<ModuleLogger>,
-    ) -> Vec<(PathBuf, Option<SystemTime>)> {
+    ) -> (u64, Vec<(PathBuf, Option<SystemTime>)>) {
         let fp = dir_fingerprint(&roots);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest_gen = guard.latest_gen.saturating_add(1);
+        let scan_gen = guard.latest_gen;
         guard.roots = roots;
         guard.dir_fp = fp.clone();
         guard.last_checked = Some(Instant::now());
@@ -97,18 +102,23 @@ impl CatalogGate {
         if let Some(log) = logger {
             guard.logger = Some(log);
         }
-        fp
+        (scan_gen, fp)
     }
 
     fn publish(
         &self,
+        scan_gen: u64,
         entries: Vec<Arc<AppEntry>>,
         fp: Vec<(PathBuf, Option<SystemTime>)>,
         log_prefix: &str,
-    ) {
+    ) -> bool {
         let count = entries.len();
         let logger = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if scan_gen < guard.latest_gen {
+                // 过期后台扫描线程晚于新扫描完成，直接丢弃以防旧目录覆写新目录。
+                return false;
+            }
             guard.entries = Some(Arc::new(entries));
             guard.dir_fp = fp;
             guard.last_checked = Some(Instant::now());
@@ -119,6 +129,7 @@ impl CatalogGate {
         if let Some(log) = logger {
             log.log(LogLevel::Info, &format!("{log_prefix}: {count} apps"));
         }
+        true
     }
 
     fn snapshot_or_wait(&self) -> Arc<Vec<Arc<AppEntry>>> {
@@ -132,7 +143,7 @@ impl CatalogGate {
     /// 零常驻 watcher：每次查询最多每 5 秒比对一次扫描根目录 mtime；
     /// 若新装/卸载了 `.app`，立即拉起单次短命后台线程增量刷新目录。
     fn maybe_spawn_lazy_refresh(self: &Arc<Self>) {
-        let roots_to_scan = {
+        let job = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.scanning || guard.roots.is_empty() {
                 return;
@@ -148,30 +159,54 @@ impl CatalogGate {
             if cur_fp == guard.dir_fp {
                 return;
             }
+            guard.latest_gen = guard.latest_gen.saturating_add(1);
             guard.scanning = true;
-            Some((guard.roots.clone(), cur_fp))
+            Some((guard.latest_gen, guard.roots.clone(), cur_fp))
         };
-        if let Some((roots, fp)) = roots_to_scan {
+        if let Some((scan_gen, roots, fp)) = job {
             let gate = Arc::clone(self);
             let _ = std::thread::Builder::new()
                 .name("sakana-app-rescan".into())
                 .spawn(move || {
                     let discovered = apps::discover_apps(&roots);
-                    gate.publish(build_entries(discovered), fp, "app catalog refreshed");
+                    gate.publish(
+                        scan_gen,
+                        build_entries(discovered),
+                        fp,
+                        "app catalog refreshed",
+                    );
                 });
         }
     }
 
-    /// 显式同步重扫（由工作线程执行，完成后立刻立即可见）。
+    /// 显式同步重扫（由工作线程执行，完成后立即可见）。
     fn rescan_now(&self) {
-        let roots = {
+        let (scan_gen, roots) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.latest_gen = guard.latest_gen.saturating_add(1);
             guard.scanning = true;
-            guard.roots.clone()
+            (guard.latest_gen, guard.roots.clone())
         };
         let fp = dir_fingerprint(&roots);
         let discovered = apps::discover_apps(&roots);
-        self.publish(build_entries(discovered), fp, "app catalog refreshed");
+        self.publish(
+            scan_gen,
+            build_entries(discovered),
+            fp,
+            "app catalog refreshed",
+        );
+    }
+}
+
+/// 供编排层在隐藏/休眠/内存告警时释放 64px 应用图标缓存的轻量句柄。
+#[derive(Clone)]
+pub struct AppTrimHandle {
+    icons: Arc<AppIconStore>,
+}
+
+impl AppTrimHandle {
+    pub fn trim_memory(&self) {
+        self.icons.trim_memory();
     }
 }
 
@@ -204,6 +239,13 @@ impl AppModule {
         m.custom_roots = Some(roots);
         m
     }
+
+    /// 返回用于休眠/内存告警回收 64px 图标缓存的轻量句柄。
+    pub fn trim_handle(&self) -> AppTrimHandle {
+        AppTrimHandle {
+            icons: Arc::clone(&self.icons),
+        }
+    }
 }
 
 impl Default for AppModule {
@@ -212,11 +254,21 @@ impl Default for AppModule {
     }
 }
 
+/// 基于应用 `item_key` 的不可变稳定哈希 ID（确保跨重扫后异步图标回执不会错位打到别的应用）。
+fn stable_app_id(item_key: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in item_key.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    // 避开保留 ID（0/1 用于 OpenUrl 等合成项）
+    h.max(10)
+}
+
 fn build_entries(discovered: Vec<DiscoveredApp>) -> Vec<Arc<AppEntry>> {
     let mut entries: Vec<Arc<AppEntry>> = discovered
         .into_iter()
-        .enumerate()
-        .map(|(idx, app)| {
+        .map(|app| {
             let (py_full, py_init) = pinyin_index::keys(&app.display_name);
             let item_key = app
                 .bundle_id
@@ -228,8 +280,9 @@ fn build_entries(discovered: Vec<DiscoveredApp>) -> Vec<Arc<AppEntry>> {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| app.bundle_path.to_string_lossy().into_owned());
             let icon_cache_key = format!("{item_key}@{}", app.bundle_path.display());
+            let id = stable_app_id(&item_key);
             Arc::new(AppEntry {
-                id: (idx as u64) + 10,
+                id,
                 item_key,
                 display_name: Arc::from(app.display_name),
                 subtitle: Arc::from(subtitle),
@@ -356,13 +409,13 @@ impl Module for AppModule {
         if let Some(SettingValue::String(extra)) = ctx.settings.get(SETTING_EXTRA_DIRS) {
             roots.extend(parse_extra_dirs(extra));
         }
-        let fp = self.catalog.configure(roots.clone(), Some(ctx.logger));
+        let (scan_gen, fp) = self.catalog.configure(roots.clone(), Some(ctx.logger));
         let catalog = Arc::clone(&self.catalog);
         let _ = std::thread::Builder::new()
             .name("sakana-app-scan".into())
             .spawn(move || {
                 let discovered = apps::discover_apps(&roots);
-                catalog.publish(build_entries(discovered), fp, "app catalog ready");
+                catalog.publish(scan_gen, build_entries(discovered), fp, "app catalog ready");
             });
         Ok(())
     }
@@ -393,13 +446,18 @@ impl Module for AppModule {
                     .clone()
                     .unwrap_or_else(apps::default_app_roots);
                 roots.extend(parse_extra_dirs(&extra));
-                let fp = self.catalog.configure(roots.clone(), None);
+                let (scan_gen, fp) = self.catalog.configure(roots.clone(), None);
                 let catalog = Arc::clone(&self.catalog);
                 let _ = std::thread::Builder::new()
                     .name("sakana-app-rescan".into())
                     .spawn(move || {
                         let discovered = apps::discover_apps(&roots);
-                        catalog.publish(build_entries(discovered), fp, "app catalog refreshed");
+                        catalog.publish(
+                            scan_gen,
+                            build_entries(discovered),
+                            fp,
+                            "app catalog refreshed",
+                        );
                     });
             }
         }
@@ -678,5 +736,46 @@ mod tests {
 
         module.unload();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_scan_generation_cannot_overwrite_newer_catalog_and_ids_are_stable() {
+        let gate = CatalogGate::new();
+        let (gen1, fp1) = gate.configure(vec![PathBuf::from("/tmp/a")], None);
+        let (gen2, fp2) = gate.configure(vec![PathBuf::from("/tmp/b")], None);
+        assert!(gen2 > gen1);
+
+        let app_new = DiscoveredApp {
+            display_name: "NewApp".into(),
+            aliases: Vec::new(),
+            bundle_id: Some("com.test.new".into()),
+            bundle_path: PathBuf::from("/tmp/b/NewApp.app"),
+            icon_path: None,
+        };
+        let app_old = DiscoveredApp {
+            display_name: "OldApp".into(),
+            aliases: Vec::new(),
+            bundle_id: Some("com.test.old".into()),
+            bundle_path: PathBuf::from("/tmp/a/OldApp.app"),
+            icon_path: None,
+        };
+
+        // 较新的 gen2 先到达并发布，随后慢速旧 gen1 到达必须被版本栅栏丢弃
+        assert!(gate.publish(gen2, build_entries(vec![app_new.clone()]), fp2, "new"));
+        assert!(!gate.publish(gen1, build_entries(vec![app_old.clone()]), fp1, "stale"));
+        let snap = gate.snapshot_or_wait();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].display_name.as_ref(), "NewApp");
+
+        // 不可变稳定 ID：重扫新增其他应用前后，同应用的 ItemId 绝不漂移
+        let before = build_entries(vec![app_new.clone()]);
+        let after = build_entries(vec![app_old, app_new]);
+        let id_before = before[0].id;
+        let id_after = after
+            .iter()
+            .find(|e| e.item_key == "com.test.new")
+            .unwrap()
+            .id;
+        assert_eq!(id_before, id_after);
     }
 }

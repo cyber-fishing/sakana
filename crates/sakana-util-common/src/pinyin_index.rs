@@ -30,4 +30,25 @@ mod tests {
         assert_eq!(keys("微信 (WeChat)"), ("weixin".into(), "wx".into()));
         assert_eq!(keys("设置"), ("shezhi".into(), "sz".into()));
     }
+
+    #[test]
+    fn pinyin_keys_invariants_across_mixed_unicode_inputs() {
+        let samples = [
+            "",
+            "ASCII Only 123!@#",
+            "备忘录 Notes 2026 🚀",
+            "剪贴板历史·统一收藏夹",
+            "👩\u{200d}💻\t\n\0中文",
+            "日本語と漢字",
+        ];
+        for s in samples {
+            let (full, init) = keys(s);
+            assert!(full.is_ascii(), "full must be ASCII for {s:?}");
+            assert!(init.is_ascii(), "initials must be ASCII for {s:?}");
+            assert!(init.len() <= full.len());
+            if s.is_ascii() {
+                assert!(full.is_empty() && init.is_empty());
+            }
+        }
+    }
 }

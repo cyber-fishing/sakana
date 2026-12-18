@@ -36,3 +36,47 @@ pub fn usage_bonus(usage: Option<&UsageReader>, item_key: &str) -> i32 {
     };
     freq + recency
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sakana_protocol::{UsageRead, UsageStat};
+    use std::sync::Arc;
+
+    struct FakeUsage {
+        stat: Option<UsageStat>,
+    }
+
+    impl UsageRead for FakeUsage {
+        fn stat(&self, item_key: &str, action: ActionId) -> Option<UsageStat> {
+            (item_key == "hit" && action == ActionId::PRIMARY)
+                .then_some(self.stat)
+                .flatten()
+        }
+    }
+
+    #[test]
+    fn usage_bonus_covers_all_recency_buckets_and_count_cap() {
+        assert_eq!(usage_bonus(None, "hit"), 0);
+
+        let now = SystemTime::now();
+        let make = |count: u64, age: Duration| -> UsageReader {
+            Arc::new(FakeUsage {
+                stat: Some(UsageStat {
+                    count,
+                    last_used: now.checked_sub(age).unwrap_or(now),
+                }),
+            })
+        };
+
+        let recent = make(3, Duration::from_secs(60));
+        assert_eq!(usage_bonus(Some(&recent), "miss"), 0);
+        assert_eq!(usage_bonus(Some(&recent), "hit"), 3 * 2 + 10);
+
+        let within_week = make(5, Duration::from_secs(2 * 86_400));
+        assert_eq!(usage_bonus(Some(&within_week), "hit"), 5 * 2 + 5);
+
+        let stale_capped = make(99, Duration::from_secs(14 * 86_400));
+        assert_eq!(usage_bonus(Some(&stale_capped), "hit"), 20 * 2);
+    }
+}

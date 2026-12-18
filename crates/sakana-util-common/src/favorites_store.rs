@@ -130,13 +130,29 @@ pub fn stable_content_id(prefix: &str, payload: &[u8]) -> String {
 }
 
 pub fn load_pinned(fav_dir: &Path) -> Vec<PinnedFavorite> {
+    load_pinned_checked(fav_dir).unwrap_or_default()
+}
+
+/// 严格读取 `pinned.toml`：文件不存在或为空返回空列表；
+/// 若文件存在但解析失败，返回 `InvalidData` 拒绝后续写入，绝不覆盖用户损坏的原文件。
+pub fn load_pinned_checked(fav_dir: &Path) -> std::io::Result<Vec<PinnedFavorite>> {
     let path = pinned_path(fav_dir);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     toml::from_str::<PinnedFileDoc>(&raw)
         .map(|d| d.items)
-        .unwrap_or_default()
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("pinned.toml 已损坏，已暂停写入以保护原文件: {e}"),
+            )
+        })
 }
 
 pub fn save_pinned(fav_dir: &Path, items: &[PinnedFavorite]) -> std::io::Result<()> {
@@ -153,7 +169,7 @@ pub fn save_pinned(fav_dir: &Path, items: &[PinnedFavorite]) -> std::io::Result<
 /// 置顶或更新一条收藏项；若已存在同 `id` 则更新并移到顶部（Single-Writer 串行化）。
 pub fn upsert_pinned(fav_dir: &Path, item: PinnedFavorite) -> std::io::Result<()> {
     let _guard = PINNED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut items = load_pinned(fav_dir);
+    let mut items = load_pinned_checked(fav_dir)?;
     items.retain(|existing| existing.id != item.id);
     items.insert(0, item);
     save_pinned(fav_dir, &items)
@@ -162,7 +178,7 @@ pub fn upsert_pinned(fav_dir: &Path, item: PinnedFavorite) -> std::io::Result<()
 /// 移除一条置顶收藏项；返回是否命中移除（Single-Writer 串行化）。
 pub fn remove_pinned(fav_dir: &Path, id: &str) -> std::io::Result<bool> {
     let _guard = PINNED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut items = load_pinned(fav_dir);
+    let mut items = load_pinned_checked(fav_dir)?;
     let before = items.len();
     items.retain(|existing| existing.id != id);
     if items.len() == before {
@@ -179,7 +195,7 @@ pub fn update_pinned_alias(
     alias: Option<String>,
 ) -> std::io::Result<bool> {
     let _guard = PINNED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut items = load_pinned(fav_dir);
+    let mut items = load_pinned_checked(fav_dir)?;
     let normalized = alias
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -262,9 +278,19 @@ pub fn load_custom(fav_dir: &Path) -> Vec<CustomFavorite> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -308,7 +334,49 @@ mod tests {
         assert_eq!(load_pinned(&dir)[0].alias, None);
 
         assert!(remove_pinned(&dir, &item.id).unwrap());
+        assert!(!remove_pinned(&dir, &item.id).unwrap());
+        assert!(!update_pinned_alias(&dir, &item.id, Some("nope".into())).unwrap());
         assert!(load_pinned(&dir).is_empty());
+
+        // 空白文件视为合法空收藏列表
+        std::fs::write(pinned_path(&dir), "   \n\t  ").unwrap();
+        assert!(load_pinned_checked(&dir).unwrap().is_empty());
+        assert!(now_unix_secs() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retain_favorite_image_and_dir_helpers_cover_edge_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("sakana-fav-media-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let nested = dir.join("modules").join("clipboard").join("data");
+        assert_eq!(
+            favorites_dir_from_module_data(&nested),
+            dir.join("favorites")
+        );
+        assert_eq!(
+            favorites_dir_from_module_data(Path::new("shallow")),
+            PathBuf::from("shallow/favorites")
+        );
+
+        let src = dir.join("src.png");
+        let payload = b"\x89PNG\r\n\x1a\nfake-image";
+        std::fs::write(&src, payload).unwrap();
+
+        let kept = retain_favorite_image(&dir, "img-01_ok", &src).unwrap();
+        assert_eq!(kept, media_dir(&dir).join("img-01_ok.png"));
+        assert_eq!(std::fs::read(&kept).unwrap(), payload);
+
+        // 同路径复用分支（src == dst）与全非法字符 ID 回退分支
+        let same = retain_favorite_image(&dir, "img-01_ok", &kept).unwrap();
+        assert_eq!(same, kept);
+        let fallback = retain_favorite_image(&dir, "///...", &src).unwrap();
+        assert!(fallback.exists());
+        assert_eq!(std::fs::read(&fallback).unwrap(), payload);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -320,6 +388,40 @@ mod tests {
         let path = ensure_custom_seeded(&dir);
         assert!(path.exists());
         assert!(load_custom(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_pinned_file_is_never_overwritten_on_mutation() {
+        let dir =
+            std::env::temp_dir().join(format!("sakana-fav-corrupt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let corrupt_bytes = b"[[items]\nbroken = [unclosed\x00";
+        let path = pinned_path(&dir);
+        std::fs::write(&path, corrupt_bytes).unwrap();
+
+        let item = PinnedFavorite {
+            id: "pin-x".into(),
+            kind: FavoriteKind::Snippet,
+            title: "t".into(),
+            content: "c".into(),
+            file_paths: Vec::new(),
+            image_path: None,
+            image_width: None,
+            image_height: None,
+            image_size: None,
+            alias: None,
+            pinned_at: 1,
+        };
+        assert!(upsert_pinned(&dir, item).is_err());
+        assert!(update_pinned_alias(&dir, "pin-x", Some("a".into())).is_err());
+        assert!(remove_pinned(&dir, "pin-x").is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            corrupt_bytes,
+            "corrupt pinned.toml bytes must NEVER be overwritten"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

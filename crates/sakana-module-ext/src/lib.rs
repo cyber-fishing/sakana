@@ -68,6 +68,7 @@ struct ExtEntry {
 #[derive(Default)]
 struct ExtCache {
     dir: PathBuf,
+    loaded: bool,
     dir_mtime: Option<SystemTime>,
     file_mtimes: Vec<(PathBuf, Option<SystemTime>, u64)>,
     specs: Vec<(ExtCommandSpec, String, String)>,
@@ -77,7 +78,7 @@ impl ExtCache {
     fn refresh_if_needed(&mut self) -> Vec<(ExtCommandSpec, String, String)> {
         let dir_m = file_mtime(&self.dir);
         let current_files = scan_toml_files(&self.dir);
-        if dir_m == self.dir_mtime && current_files == self.file_mtimes && !self.specs.is_empty() {
+        if self.loaded && dir_m == self.dir_mtime && current_files == self.file_mtimes {
             return self.specs.clone();
         }
         let mut loaded = Vec::new();
@@ -94,6 +95,7 @@ impl ExtCache {
                 }
             }
         }
+        self.loaded = true;
         self.dir_mtime = dir_m;
         self.file_mtimes = current_files;
         self.specs = loaded.clone();
@@ -292,11 +294,9 @@ impl Module for ExtModule {
     }
 
     fn unload(&mut self) {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .specs
-            .clear();
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.loaded = false;
+        guard.specs.clear();
     }
 
     fn settings_schema(&self) -> SettingsSchema {
