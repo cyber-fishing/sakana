@@ -334,7 +334,49 @@ mod tests {
         assert_eq!(load_pinned(&dir)[0].alias, None);
 
         assert!(remove_pinned(&dir, &item.id).unwrap());
+        assert!(!remove_pinned(&dir, &item.id).unwrap());
+        assert!(!update_pinned_alias(&dir, &item.id, Some("nope".into())).unwrap());
         assert!(load_pinned(&dir).is_empty());
+
+        // 空白文件视为合法空收藏列表
+        std::fs::write(pinned_path(&dir), "   \n\t  ").unwrap();
+        assert!(load_pinned_checked(&dir).unwrap().is_empty());
+        assert!(now_unix_secs() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retain_favorite_image_and_dir_helpers_cover_edge_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("sakana-fav-media-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let nested = dir.join("modules").join("clipboard").join("data");
+        assert_eq!(
+            favorites_dir_from_module_data(&nested),
+            dir.join("favorites")
+        );
+        assert_eq!(
+            favorites_dir_from_module_data(Path::new("shallow")),
+            PathBuf::from("shallow/favorites")
+        );
+
+        let src = dir.join("src.png");
+        let payload = b"\x89PNG\r\n\x1a\nfake-image";
+        std::fs::write(&src, payload).unwrap();
+
+        let kept = retain_favorite_image(&dir, "img-01_ok", &src).unwrap();
+        assert_eq!(kept, media_dir(&dir).join("img-01_ok.png"));
+        assert_eq!(std::fs::read(&kept).unwrap(), payload);
+
+        // 同路径复用分支（src == dst）与全非法字符 ID 回退分支
+        let same = retain_favorite_image(&dir, "img-01_ok", &kept).unwrap();
+        assert_eq!(same, kept);
+        let fallback = retain_favorite_image(&dir, "///...", &src).unwrap();
+        assert!(fallback.exists());
+        assert_eq!(std::fs::read(&fallback).unwrap(), payload);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
