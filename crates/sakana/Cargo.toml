@@ -3,22 +3,18 @@ name = "sakana"
 version.workspace = true
 edition.workspace = true
 
-[[bin]]
-name = "sakana"
-path = "src/main.rs"
-
 [dependencies]
 sakana-protocol.workspace = true
 sakana-core.workspace = true
 sakana-ui.workspace = true
-sakana-windows.workspace = true
+sakana-macos.workspace = true
 sakana-module-app.workspace = true
-sakana-module-bookmark.workspace = true
-sakana-module-file.workspace = true
-sakana-module-system.workspace = true
-sakana-module-web.workspace = true
+sakana-module-clipboard.workspace = true
+sakana-module-favorites.workspace = true
+sakana-module-ext.workspace = true
+dirs.workspace = true
 futures.workspace = true
-gpui.workspace = true
+rune.workspace = true
 
-[build-dependencies]
-embed-resource = "3"
+[lints]
+workspace = true

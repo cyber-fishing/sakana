@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/sakana",
     "crates/sakana-core",
     "crates/sakana-macos",
     "crates/sakana-module-app",
@@ -8,6 +9,7 @@ members = [
     "crates/sakana-module-ext",
     "crates/sakana-module-favorites",
     "crates/sakana-protocol",
+    "crates/sakana-ui",
     "crates/sakana-util-common",
 ]
 
@@ -18,6 +20,7 @@ version = "0.8.0"
 [workspace.dependencies]
 sakana-protocol = { path = "crates/sakana-protocol" }
 sakana-core = { path = "crates/sakana-core" }
+sakana-ui = { path = "crates/sakana-ui" }
 sakana-macos = { path = "crates/sakana-macos" }
 sakana-util-common = { path = "crates/sakana-util-common" }
 sakana-module-app = { path = "crates/sakana-module-app" }

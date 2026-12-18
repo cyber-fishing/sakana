@@ -4,10 +4,10 @@
 
 ## 0. 文档状态
 
-**目标平台:** Windows
-**技术栈:** Rust + GPUI + Windows API
-**当前阶段:** V1 完成 + V1.x 模块(书签 / 文件 / 系统动作 / 动作菜单)持续迭代
-**核心原则:** 克制、低延迟、模块化、不过度抽象
+**目标平台:** macOS 优先（跨平台纯 Rust 核心 + Linux 无头验证）
+**技术栈:** Rust + Rune + SQLite + macOS 原生桥接
+**当前阶段:** v0.8.0 —— Rune UI 迁移与三大核心（应用 / 长时间剪贴板 / 统一收藏夹）+ L0 扩展 + WakeWidget 槽位（旧版 Windows + GPUI 归档于 `archive/main-gpui`）
+**核心原则:** 克制、低延迟、低内存、模块化、不过度抽象
 
 所有 Module 在当前版本中均为**可信内置 Rust Module,并静态编译进入 Launcher**。
 
@@ -89,6 +89,7 @@
 | §151 | [151-build-artifacts-exclusion.md](architecture/records/151-build-artifacts-exclusion.md) | 构建产物排除(target/obj 目录 + 编译中间产物后缀进噪声表) |
 | §152 | [152-tool-cache-exclusion.md](architecture/records/152-tool-cache-exclusion.md) | 工具缓存目录扩充(通用片段 15 → 43,含展开 25 → 52)+ 排除匹配编译为分段查表 |
 | §153 | [153-macos-prep.md](architecture/records/153-macos-prep.md) | macOS 预备:双平台编译门禁 + 平台绑定纯净度扩展(无平台代码动工) |
+| §154 | [154-rune-macos-pivot.md](architecture/records/154-rune-macos-pivot.md) | 转向 Rune UI + macOS 优先架构（剥离 GPUI，三大核心 + L0 扩展 + WakeWidget + 低内存治理） |
 
 ## 0.3 阅读顺序
 

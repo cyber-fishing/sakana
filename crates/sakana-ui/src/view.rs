@@ -1,0 +1,624 @@
+//! Rune 声明式启动器视图 —— 克制、通透、高可读性的原生 macOS 启动器界面。
+
+use crate::state::{LauncherState, VISIBLE_ROWS};
+use crate::theme::Palette;
+use rune::tok::TextStyle;
+use rune::{
+    Color, Cx, El, KeyEvent, SurfaceFit, SystemMaterial, Tx, col, el, row, spacer, text, text_input,
+};
+use sakana_core::{ActionMenuModel, SettingsModel, SettingsRow};
+use sakana_protocol::{
+    ResultAccessory, ResultIcon, ResultPresentation, ResultPreview, SettingKind, SettingValue,
+    WakeWidget,
+};
+
+const FONT_INPUT: TextStyle = TextStyle::new(16.0, 500.0).lh(24.0);
+const FONT_SEARCH_ICON: TextStyle = TextStyle::new(18.0, 500.0);
+const FONT_TITLE: TextStyle = TextStyle::new(15.0, 600.0);
+const FONT_ROW_TITLE: TextStyle = TextStyle::new(13.5, 500.0).lh(18.0);
+const FONT_BODY: TextStyle = TextStyle::new(13.0, 400.0);
+const FONT_PREVIEW: TextStyle = TextStyle::new(12.5, 400.0).lh(19.0);
+const FONT_WIDGET_BODY: TextStyle = TextStyle::new(12.5, 400.0);
+const FONT_LABEL: TextStyle = TextStyle::new(12.0, 500.0);
+const FONT_SUB: TextStyle = TextStyle::new(11.5, 400.0).lh(15.0);
+const FONT_META: TextStyle = TextStyle::new(11.0, 500.0);
+const FONT_KEYCAP: TextStyle = TextStyle::new(10.5, 500.0);
+
+pub fn launcher_view(s: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
+    let p = Palette::for_mode(cx.system_dark());
+
+    let content = if let Some(settings) = s.settings_model() {
+        settings_view(s, &settings, &p)
+    } else {
+        search_view(s, &p)
+    };
+
+    let mut shell = col()
+        .key("sakana-shell")
+        .w_full()
+        .h_full()
+        .radius(14.0)
+        .clip_rounded(14.0)
+        .system_material(SystemMaterial::Popover)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(content);
+
+    if let Some(menu) = s.action_menu_model() {
+        shell = shell.child(action_menu_overlay(&menu, &p));
+    }
+
+    shell
+}
+
+fn search_view(s: &LauncherState, p: &Palette) -> El {
+    let search_input = text_input(&s.query, FONT_INPUT)
+        .key("search-input")
+        .label("搜索应用、剪贴板或收藏夹")
+        .single_line()
+        .grow(1.0)
+        .color(p.text)
+        .placeholder("搜索应用 · c 剪贴板 · f 收藏夹 · x 扩展", p.text_muted)
+        .on_edit(|st: &mut LauncherState| &mut st.query)
+        .on_input_key(|st: &mut LauncherState, ev: &KeyEvent, tx: &mut Tx| {
+            st.handle_input_key(ev, tx)
+        })
+        .on_input_change(|st: &mut LauncherState, tx: &mut Tx| st.on_query_text_changed(tx))
+        .on_submit(|st: &mut LauncherState, tx: &mut Tx| st.on_submit(tx));
+
+    let mut header = row()
+        .key("search-header")
+        .h(54.0)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .window_drag()
+        .child(text("⌕").font(FONT_SEARCH_ICON).color(p.text_secondary));
+
+    if let Some(badge) = &s.modal_badge {
+        header = header.child(
+            row()
+                .key("modal-badge")
+                .h(24.0)
+                .px(9.0)
+                .radius(6.0)
+                .center_y()
+                .fill(p.accent_soft)
+                .child(text(badge.as_ref()).font(FONT_LABEL).color(p.accent)),
+        );
+    }
+
+    header = header.child(search_input);
+
+    let active_preview = s
+        .selected
+        .and_then(|idx| s.rows.get(idx))
+        .and_then(|r| r.preview.as_ref());
+
+    let mut body = col().key("search-body").w_full().grow(1.0);
+
+    // 空输入态唤醒信息槽位（默认零注册、不占高度；未来挂接 To Do / 日程）
+    if s.query.text.is_empty() && !s.wake_widgets.is_empty() {
+        body = body.child(wake_widgets_strip(&s.wake_widgets, p));
+        body = body.child(hairline(p));
+    }
+
+    if let Some(preview) = active_preview {
+        let list_col = result_list_view(s, p, true).w(304.0).h_full();
+        let preview_col = preview_pane_view(s, preview, p).grow(1.0).h_full();
+        body = body.child(
+            row()
+                .key("split-results")
+                .w_full()
+                .grow(1.0)
+                .child(list_col)
+                .child(el().w(1.0).h_full().fill(p.divider))
+                .child(preview_col),
+        );
+    } else {
+        body = body.child(result_list_view(s, p, false).w_full().grow(1.0));
+    }
+
+    col()
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(hairline(p))
+        .child(body)
+        .child(hairline(p))
+        .child(footer_bar(s, p))
+}
+
+fn wake_widgets_strip(widgets: &[WakeWidget], p: &Palette) -> El {
+    let mut strip = row().key("wake-widgets").w_full().px(12.0).py(8.0).gap(8.0);
+    for w in widgets.iter().take(2) {
+        let mut card = col()
+            .key(format!("wake-widget-{}", w.id))
+            .grow(1.0)
+            .px(10.0)
+            .py(7.0)
+            .gap(4.0)
+            .radius(8.0)
+            .fill(p.preview_bg)
+            .border(1.0, p.divider)
+            .child(text(w.title.as_ref()).font(FONT_META).color(p.text_muted));
+        for item in w.items.iter().take(2) {
+            let mut line = row().gap(6.0).center_y().child(
+                text(item.primary.as_ref())
+                    .font(FONT_WIDGET_BODY)
+                    .color(if item.done { p.text_muted } else { p.text })
+                    .single_line(),
+            );
+            if let Some(sec) = &item.secondary {
+                line = line
+                    .child(spacer())
+                    .child(text(sec.as_ref()).font(FONT_META).color(p.text_muted));
+            }
+            card = card.child(line);
+        }
+        strip = strip.child(card);
+    }
+    strip
+}
+
+fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
+    if s.rows.is_empty() {
+        let empty_msg = if s.query.text.is_empty() {
+            "输入关键词开始搜索，或键入 c / f / x 切换模态"
+        } else {
+            "没有匹配结果"
+        };
+        return col()
+            .key("results-empty")
+            .center()
+            .padding(24.0)
+            .child(text(empty_msg).font(FONT_BODY).color(p.text_muted));
+    }
+
+    let start = s.scroll_offset.min(s.rows.len());
+    let end = (start + VISIBLE_ROWS).min(s.rows.len());
+    let mut list = col().key("results-list").padding(8.0).gap(3.0);
+    for (rel_i, pres) in s.rows[start..end].iter().enumerate() {
+        let abs_i = start + rel_i;
+        let selected = s.selected == Some(abs_i);
+        list = list.child(result_row_view(s, abs_i, pres, selected, compact, p));
+    }
+    list
+}
+
+fn result_row_view(
+    s: &LauncherState,
+    index: usize,
+    pres: &ResultPresentation,
+    selected: bool,
+    compact: bool,
+    p: &Palette,
+) -> El {
+    let icon_box = match &pres.icon {
+        Some(ResultIcon::Raster(img)) => {
+            if let Some(pixels) = s.lookup_pixels(img) {
+                el().size(28.0, 28.0)
+                    .radius(6.0)
+                    .clip_rounded(6.0)
+                    .pixels_fit(&pixels, SurfaceFit::Fit)
+            } else {
+                fallback_glyph_box(pres, selected, p)
+            }
+        }
+        None => fallback_glyph_box(pres, selected, p),
+    };
+
+    let mut text_col = col().grow(1.0).gap(2.0).child(
+        text(pres.title.as_ref())
+            .font(FONT_ROW_TITLE)
+            .color(p.text)
+            .single_line()
+            .truncate_fade(),
+    );
+
+    if let Some(sub) = &pres.subtitle {
+        text_col = text_col.child(
+            text(sub.as_ref())
+                .font(FONT_SUB)
+                .color(p.text_secondary)
+                .single_line()
+                .elide_middle(),
+        );
+    }
+
+    let mut r = row()
+        .key(format!("result-row-{index}"))
+        .role("option")
+        .label(pres.title.as_ref())
+        .h(if compact { 50.0 } else { 52.0 })
+        .px(10.0)
+        .gap(10.0)
+        .radius(8.0)
+        .center_y()
+        .fill(if selected {
+            p.selection_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            if selected { 1.0 } else { 0.0 },
+            if selected {
+                p.selection_border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(icon_box)
+        .child(text_col)
+        .on_press(move |st: &mut LauncherState, tx: &mut Tx| {
+            st.select_and_activate_row(index, tx);
+        });
+
+    if !compact {
+        for badge in pres.badges.iter().take(2) {
+            r = r.child(
+                row()
+                    .h(20.0)
+                    .px(7.0)
+                    .radius(5.0)
+                    .center_y()
+                    .fill(p.badge_bg)
+                    .child(
+                        text(badge.text.as_ref())
+                            .font(FONT_META)
+                            .color(p.text_secondary),
+                    ),
+            );
+        }
+    }
+
+    if let Some(acc) = &pres.accessory {
+        let label = match acc {
+            ResultAccessory::Text(t) | ResultAccessory::Shortcut(t) => t.as_ref(),
+        };
+        r = r.child(
+            text(label)
+                .font(FONT_META)
+                .color(p.text_muted)
+                .single_line(),
+        );
+    }
+
+    r
+}
+
+fn fallback_glyph_box(pres: &ResultPresentation, selected: bool, p: &Palette) -> El {
+    let glyph = pres.glyph.as_deref().unwrap_or("•");
+    el().size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .fill(if selected { p.accent_soft } else { p.badge_bg })
+        .child(text(glyph).font(FONT_ROW_TITLE).color(if selected {
+            p.accent
+        } else {
+            p.text_secondary
+        }))
+}
+
+fn preview_pane_view(s: &LauncherState, preview: &ResultPreview, p: &Palette) -> El {
+    let (content_el, meta) = match preview {
+        ResultPreview::Text { content, metadata } => {
+            let body = col().grow(1.0).w_full().padding(14.0).child(
+                text(content.as_ref())
+                    .font(FONT_PREVIEW)
+                    .color(p.text)
+                    .wrap()
+                    .max_lines(14),
+            );
+            (body, metadata.as_slice())
+        }
+        ResultPreview::Image {
+            thumbnail,
+            width,
+            height,
+            metadata,
+            ..
+        } => {
+            let img_box = if let Some(thumb) = thumbnail
+                && let Some(pixels) = s.lookup_pixels(thumb)
+            {
+                col().grow(1.0).w_full().center().padding(14.0).child(
+                    el().size(320.0, 220.0)
+                        .radius(8.0)
+                        .clip_rounded(8.0)
+                        .border(1.0, p.divider)
+                        .pixels_fit(&pixels, SurfaceFit::Fit),
+                )
+            } else {
+                col().grow(1.0).w_full().center().padding(14.0).child(
+                    text(format!("图片预览 {width}×{height}"))
+                        .font(FONT_WIDGET_BODY)
+                        .color(p.text_muted),
+                )
+            };
+            (img_box, metadata.as_slice())
+        }
+        ResultPreview::FileList { paths, metadata } => {
+            let mut list = col().grow(1.0).w_full().padding(14.0).gap(6.0);
+            for path in paths.iter().take(10) {
+                list = list.child(
+                    row().px(8.0).py(5.0).radius(6.0).fill(p.badge_bg).child(
+                        text(path.as_ref())
+                            .font(FONT_SUB)
+                            .color(p.text)
+                            .single_line()
+                            .elide_middle(),
+                    ),
+                );
+            }
+            (list, metadata.as_slice())
+        }
+    };
+
+    let mut meta_bar = col().w_full().px(14.0).py(10.0).gap(4.0);
+    for (k, v) in meta {
+        meta_bar = meta_bar.child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text(k.as_ref()).font(FONT_META).color(p.text_muted))
+                .child(spacer())
+                .child(text(v.as_ref()).font(FONT_META).color(p.text_secondary)),
+        );
+    }
+
+    col()
+        .key("preview-pane")
+        .fill(p.preview_bg)
+        .child(content_el)
+        .child(hairline(p))
+        .child(meta_bar)
+}
+
+fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
+    let mut rows_col = col().gap(3.0);
+    for (idx, r) in menu.rows.iter().enumerate() {
+        let on = idx == menu.selected;
+        let mut item = row()
+            .key(format!("action-row-{idx}"))
+            .role("menuitem")
+            .label(r.label.as_ref())
+            .h(34.0)
+            .px(10.0)
+            .radius(7.0)
+            .center_y()
+            .fill(if on {
+                p.selection_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(text(r.label.as_ref()).font(FONT_BODY).color(p.text))
+            .on_press(move |st: &mut LauncherState, tx: &mut Tx| {
+                st.select_and_activate_action_menu(idx, tx);
+            });
+        if let Some(sc) = &r.shortcut {
+            item = item.child(spacer()).child(keycap(sc, p));
+        }
+        rows_col = rows_col.child(item);
+    }
+
+    let card = col()
+        .key("action-menu")
+        .role("dialog")
+        .label("动作菜单")
+        .w(300.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(p.surface_elevated)
+        .border(1.0, p.border)
+        .child(
+            text(menu.item_title.as_ref())
+                .font(FONT_SUB)
+                .color(p.text_muted)
+                .single_line()
+                .elide_middle(),
+        )
+        .child(hairline(p))
+        .child(rows_col);
+
+    el().key("action-menu-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(if p.dark { 0.38 } else { 0.16 }))
+        .center()
+        .child(card)
+}
+
+fn settings_view(s: &LauncherState, model: &SettingsModel, p: &Palette) -> El {
+    let header = row()
+        .key("settings-header")
+        .h(48.0)
+        .px(16.0)
+        .center_y()
+        .window_drag()
+        .child(text("sakana 设置").font(FONT_TITLE).color(p.text))
+        .child(spacer())
+        .child(keycap("Esc 返回", p));
+
+    let mut rows_col = col().key("settings-list").grow(1.0).padding(8.0).gap(3.0);
+    for (idx, r) in model.rows.iter().enumerate() {
+        let selected = idx == model.selected;
+        rows_col = rows_col.child(settings_row_view(s, idx, r, selected, p));
+    }
+
+    let desc = model
+        .rows
+        .get(model.selected)
+        .and_then(|r| r.description.as_deref())
+        .unwrap_or("方向键选择，Enter 修改或打开");
+
+    let mut bottom = col().px(14.0).py(9.0).gap(4.0);
+    if let Some(err) = &model.error {
+        bottom = bottom.child(
+            row()
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(p.error_bg)
+                .child(text(err.as_ref()).font(FONT_SUB).color(p.error_text)),
+        );
+    } else if model.restart_required {
+        bottom = bottom.child(
+            text("部分改动需重启 sakana 后生效")
+                .font(FONT_SUB)
+                .color(p.accent),
+        );
+    }
+    bottom = bottom.child(
+        text(desc)
+            .font(FONT_SUB)
+            .color(p.text_muted)
+            .single_line()
+            .elide_middle(),
+    );
+
+    col()
+        .key("settings-view")
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(hairline(p))
+        .child(rows_col)
+        .child(hairline(p))
+        .child(bottom)
+}
+
+fn settings_row_view(
+    s: &LauncherState,
+    index: usize,
+    r: &SettingsRow,
+    selected: bool,
+    p: &Palette,
+) -> El {
+    let value_slot = if s.capturing_hotkey && r.key.as_ref() == "core.hotkey" {
+        keycap("按下新快捷键…", p)
+    } else if let Some((edit_key, edit_buf)) = &s.editing_setting
+        && edit_key == r.key.as_ref()
+    {
+        text_input(edit_buf, FONT_LABEL)
+            .key("settings-inline-input")
+            .single_line()
+            .w(200.0)
+            .color(p.text)
+            .on_edit(|st: &mut LauncherState| {
+                &mut st
+                    .editing_setting
+                    .as_mut()
+                    .expect("editing setting active")
+                    .1
+            })
+            .on_input_key(|st: &mut LauncherState, ev: &KeyEvent, tx: &mut Tx| {
+                st.handle_input_key(ev, tx)
+            })
+    } else {
+        match (&r.kind, &r.value) {
+            (SettingKind::Bool, SettingValue::Bool(on)) => bool_switch(*on, p),
+            (SettingKind::Hotkey, SettingValue::Hotkey(hk)) => keycap(&hk.to_string(), p),
+            (SettingKind::Enum(options), SettingValue::Enum(val)) => {
+                let label = options
+                    .iter()
+                    .find(|o| o.value == val)
+                    .map(|o| o.label)
+                    .unwrap_or(val.as_str());
+                keycap(label, p)
+            }
+            (SettingKind::Path, SettingValue::Path(path)) => {
+                text(path.to_string_lossy().into_owned())
+                    .font(FONT_SUB)
+                    .color(p.accent)
+                    .single_line()
+                    .elide_middle()
+                    .w(240.0)
+            }
+            (_, SettingValue::String(v)) => text(if v.is_empty() { "(空)" } else { v.as_str() })
+                .font(FONT_LABEL)
+                .color(p.accent)
+                .single_line(),
+            (_, SettingValue::Integer(n)) => keycap(&n.to_string(), p),
+            _ => text("").font(FONT_LABEL),
+        }
+    };
+
+    row()
+        .key(format!("setting-row-{index}"))
+        .h(38.0)
+        .px(10.0)
+        .radius(7.0)
+        .center_y()
+        .fill(if selected {
+            p.selection_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(text(r.label.as_ref()).font(FONT_BODY).color(p.text))
+        .child(spacer())
+        .child(value_slot)
+}
+
+fn footer_bar(s: &LauncherState, p: &Palette) -> El {
+    let left = if let Some(err) = &s.error {
+        row().px(7.0).py(2.0).radius(4.0).fill(p.error_bg).child(
+            text(err.as_str())
+                .font(FONT_META)
+                .color(p.error_text)
+                .single_line(),
+        )
+    } else {
+        let count_hint = if s.rows.is_empty() {
+            "sakana".to_string()
+        } else {
+            format!("{} 项", s.rows.len())
+        };
+        text(count_hint).font(FONT_META).color(p.text_muted)
+    };
+
+    row()
+        .key("footer-bar")
+        .h(30.0)
+        .px(14.0)
+        .gap(8.0)
+        .center_y()
+        .child(left)
+        .child(spacer())
+        .child(keycap("↵ 执行", p))
+        .child(keycap("⇥ 动作", p))
+        .child(keycap("⌘, 设置", p))
+}
+
+fn bool_switch(on: bool, p: &Palette) -> El {
+    let knob = el().size(12.0, 12.0).radius(6.0).fill(Color::WHITE).pin(
+        Some(if on { 16.0 } else { 2.0 }),
+        Some(2.0),
+        None,
+        None,
+    );
+    el().size(30.0, 16.0)
+        .radius(8.0)
+        .fill(if on { p.accent } else { p.switch_off })
+        .child(knob)
+}
+
+fn keycap(label: &str, p: &Palette) -> El {
+    row()
+        .h(20.0)
+        .px(6.0)
+        .radius(5.0)
+        .center_y()
+        .fill(p.keycap_bg)
+        .border(1.0, p.keycap_border)
+        .child(
+            text(label)
+                .font(FONT_KEYCAP)
+                .color(p.text_secondary)
+                .single_line(),
+        )
+}
+
+fn hairline(p: &Palette) -> El {
+    el().h(1.0).w_full().fill(p.divider)
+}

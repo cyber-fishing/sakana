@@ -1,374 +1,414 @@
-// release 用 GUI 子系统:双击/开始菜单/自启不再给进程挂控制台窗口。
-// debug 保留控制台(cargo run 可见 [boot]/[perf] 探针);release 下
-// 探针仍可由父进程重定向 stderr 捕获(E2E 正是这么测的)。
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! sakana —— Launcher 可执行文件,唯一的 composition root。
+//! sakana —— macOS 优先的轻量 Rune 启动器（唯一 composition root）。
 //!
-//! 编排:HostEvent → Core → CoreEffect → sakana-ui / sakana-windows。
-//! 只有本 crate 同时认识 Core、GPUI 和 Win32。
+//! 职责边界：
+//! - 仅本 crate 同时连接 Core、Rune UI、macOS 适配层与具体 Module；
+//! - 内置 3 大核心模块（应用 / 长时间多模态剪贴板 / 统一收藏夹）+ 零常驻 L0 扩展；
+//! - 严格低内存策略：`MallocLargeCache=0`、`GpuMemoryPolicy::MemoryUsage`、
+//!   `WideColorDepth::Compact`、隐藏与内存告警即时回收缓存。
 
 use futures::future::BoxFuture;
-use gpui::*;
-use sakana_core::{
-    Core, CoreConfig, CoreEffect, CoreEvent, CoreEventSender, HostEvent, ModuleRegistry,
-    TaskSpawner,
+use rune::{
+    Align, App, AppHandle, AppSpec, DisplayTarget, OverlayPlacement, PowerEvent, ScreenEdge, Tray,
+    TrayEvent, TrayIcon, TrayItem, TraySpec, WideColorDepth, WindowSpec,
 };
+use sakana_core::{
+    Core, CoreConfig, CoreEffect, CoreEvent, HostEvent, ModuleRegistry, TaskSpawner,
+};
+use sakana_macos::ime::SavedInputSource;
+use sakana_macos::{launch, malloc, paste};
 use sakana_module_app::AppModule;
-use sakana_module_bookmark::BookmarkModule;
-use sakana_module_file::FileModule;
-use sakana_module_system::SystemModule;
-use sakana_module_web::WebModule;
-use sakana_protocol::Hotkey;
-use sakana_protocol::logln;
-use sakana_ui::LauncherView;
-use sakana_windows as win;
+use sakana_module_clipboard::ClipboardModule;
+use sakana_module_clipboard::image_pipeline::{HELPER_FLAG, run_image_thumb_helper};
+use sakana_module_ext::ExtModule;
+use sakana_module_favorites::FavoritesModule;
+use sakana_protocol::{Hotkey, logln};
+use sakana_ui::{
+    LauncherState, WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view, launcher_window_options,
+    prepare_desktop_startup,
+};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 
-/// 生产环境 TaskSpawner,把 Core 的异步工作挂到 GPUI 后台线程池。
-struct GpuiSpawner {
-    executor: BackgroundExecutor,
+const APP_ID: &str = "com.cyber-fishing.sakana";
+const TRAY_ID: &str = "com.cyber-fishing.sakana.tray";
+const MENU_SHOW: &str = "sakana-show";
+const MENU_CLIPBOARD: &str = "sakana-clipboard";
+const MENU_FAVORITES: &str = "sakana-favorites";
+const MENU_SETTINGS: &str = "sakana-settings";
+const MENU_QUIT: &str = "sakana-quit";
+
+/// 极轻量双线程异步执行器（零 Tokio / async-std 常驻开销）。
+struct MiniPoolSpawner {
+    tx: mpsc::Sender<BoxFuture<'static, ()>>,
 }
 
-impl TaskSpawner for GpuiSpawner {
-    fn spawn(&self, fut: BoxFuture<'static, ()>) {
-        // 北极星:Core 不做物理取消——spawn 即移交,detach 后
-        // 结果有效性由 SessionId / ModuleEpoch / Generation 判定。
-        self.executor.spawn(fut).detach();
+impl MiniPoolSpawner {
+    fn new(workers: usize) -> Self {
+        let (tx, rx) = mpsc::channel::<BoxFuture<'static, ()>>();
+        let shared = Arc::new(Mutex::new(rx));
+        for idx in 0..workers.max(1) {
+            let rx = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name(format!("sakana-worker-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(fut) => futures::executor::block_on(fut),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        Self { tx }
     }
 }
 
-const WINDOW_WIDTH: i32 = 640;
-const WINDOW_HEIGHT: i32 = 450;
+impl TaskSpawner for MiniPoolSpawner {
+    fn spawn(&self, fut: BoxFuture<'static, ()>) {
+        let _ = self.tx.send(fut);
+    }
+}
 
-/// 开发期热键覆盖:`SAKANA_HOTKEY="ctrl+alt+k"`(格式同设置值)。
-/// 只影响本次进程的初始注册,不写入 settings.tsv——调试覆盖不应
-/// 变成持久配置。正式修改走托盘 → 设置。
+fn resolve_storage_root() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("SAKANA_DATA_DIR") {
+        return PathBuf::from(override_dir);
+    }
+    dirs::data_dir()
+        .map(|d| d.join("sakana"))
+        .unwrap_or_else(|| PathBuf::from(".sakana"))
+}
+
 fn parse_hotkey_env() -> Option<Hotkey> {
     std::env::var("SAKANA_HOTKEY").ok()?.parse().ok()
 }
 
-/// HostMsg → CoreEvent 的翻译。退出先经 Core 停止模块并 flush usage。
-fn to_core_event(msg: win::host::HostMsg) -> CoreEvent {
-    let event = match msg {
-        win::host::HostMsg::HotkeyPressed => HostEvent::HotkeyPressed,
-        win::host::HostMsg::ShowRequested => HostEvent::ShowRequested,
-        win::host::HostMsg::OpenSettings => HostEvent::OpenSettings,
-        win::host::HostMsg::FocusLost => HostEvent::FocusLost,
-        win::host::HostMsg::FocusGained => HostEvent::FocusGained,
-        win::host::HostMsg::QuitRequested => HostEvent::QuitRequested,
+/// 生成极简 18×18 单色模板菜单栏图标（macOS 自动适配浅/深色菜单栏，零外部资源依赖）。
+fn build_tray_icon() -> TrayIcon {
+    const W: u32 = 18;
+    const H: u32 = 18;
+    let mut rgba = vec![0u8; (W * H * 4) as usize];
+    let mut put = |x: u32, y: u32, alpha: u8| {
+        if x < W && y < H {
+            let i = ((y * W + x) * 4) as usize;
+            rgba[i] = 0;
+            rgba[i + 1] = 0;
+            rgba[i + 2] = 0;
+            rgba[i + 3] = alpha;
+        }
     };
-    CoreEvent::Host(event)
+    for y in 4..14 {
+        let dy = (y as i32 - 9).unsigned_abs();
+        let span = 5u32.saturating_sub(dy);
+        for dx in 0..=span {
+            let alpha = if dx == span { 230 } else { 190 };
+            put(7u32.saturating_sub(dx), y, alpha);
+            put(7 + dx, y, alpha);
+        }
+    }
+    for y in 6..12 {
+        let dy = (y as i32 - 9).unsigned_abs();
+        put(13 + dy / 2, y, 220);
+        put(14 + dy / 2, y, 220);
+    }
+    TrayIcon::rgba(W, H, rgba).template(true)
 }
 
-/// §139 改名迁移:旧 CUE 存储目录 → sakana。同卷 rename 原子完成,
-/// settings/usage/模块数据与图标缓存整体随迁。两边都在 = 用户跑过
-/// 新版又装了旧版:保留新目录,旧目录留着不动(里面仍是用户数据)。
-fn migrate_storage_root() -> PathBuf {
-    let root = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let new = root.join("sakana");
-    let old = root.join("CUE");
-    if !new.exists()
-        && old.is_dir()
-        && let Err(e) = std::fs::rename(&old, &new)
-    {
-        eprintln!("[migrate] rename {old:?} -> {new:?} failed: {e}");
+fn install_tray(handle: AppHandle<LauncherState>) -> Option<Tray> {
+    if rune::is_headless() {
+        return None;
     }
-    new
+    let menu = vec![
+        TrayItem::action(MENU_SHOW, "打开 sakana"),
+        TrayItem::Separator,
+        TrayItem::action(MENU_CLIPBOARD, "剪贴板历史 (c)"),
+        TrayItem::action(MENU_FAVORITES, "统一收藏夹 (f)"),
+        TrayItem::Separator,
+        TrayItem::action(MENU_SETTINGS, "设置…"),
+        TrayItem::action(MENU_QUIT, "退出 sakana"),
+    ];
+    let spec = TraySpec::new(TRAY_ID, "sakana", build_tray_icon())
+        .tooltip("sakana")
+        .menu(menu)
+        .menu_on_primary_click(true);
+
+    Tray::new(spec, move |event| match event {
+        TrayEvent::Menu(id) => {
+            let h = handle.clone();
+            match id.as_str() {
+                MENU_SHOW => h.update(|s, tx| {
+                    s.dispatch_core_event(CoreEvent::Host(HostEvent::ShowRequested), tx);
+                }),
+                MENU_CLIPBOARD => h.update(|s, tx| {
+                    s.dispatch_core_event(
+                        CoreEvent::Host(HostEvent::OpenWithInput("c ".into())),
+                        tx,
+                    );
+                }),
+                MENU_FAVORITES => h.update(|s, tx| {
+                    s.dispatch_core_event(
+                        CoreEvent::Host(HostEvent::OpenWithInput("f ".into())),
+                        tx,
+                    );
+                }),
+                MENU_SETTINGS => h.update(|s, tx| {
+                    s.dispatch_core_event(CoreEvent::Host(HostEvent::OpenSettings), tx);
+                }),
+                MENU_QUIT => h.update(|s, tx| {
+                    s.dispatch_core_event(CoreEvent::Host(HostEvent::QuitRequested), tx);
+                }),
+                _ => {}
+            }
+        }
+        TrayEvent::Activate { .. } => {
+            handle.update(|s, tx| {
+                s.dispatch_core_event(CoreEvent::Host(HostEvent::ShowRequested), tx);
+            });
+        }
+        _ => {}
+    })
+    .ok()
 }
 
-fn main() {
-    let boot_started = std::time::Instant::now();
-    let storage_root = migrate_storage_root();
-    // 诊断日志(§132)在最早时机落地:之后的 [boot]/[host] 行都进文件。
-    // 写线程承载全部文件 IO;打开失败退回纯 stderr,不影响启动。
-    sakana_protocol::log::init(&storage_root.join(sakana_protocol::log::LOG_FILE_NAME));
-    // 单实例必须在最早时机——任何状态文件被打开之前。
-    // 第二实例:signal_first_instance 已在 acquire 内完成,直接退出。
-    let single_instance = match win::single_instance::acquire() {
-        win::single_instance::AcquireOutcome::Primary(guard) => guard,
-        win::single_instance::AcquireOutcome::AlreadyRunning => return,
-    };
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // §139 改名迁移:HKCU Run 的旧 `CUE` 自启值换名接管(指向当前
-    // exe 新路径)。失败只记日志,不阻断启动——下次启动会重试。
-    if let Ok(exe) = std::env::current_exe()
-        && let Err(e) = win::autostart::migrate_legacy_entry(&exe)
-    {
-        logln!("[migrate] autostart legacy entry: {e}");
+    // Wox 风格短命子进程：为 >1M 像素剪贴板大图生成缩略图后立即退出归还内存。
+    if args.first().map(String::as_str) == Some(HELPER_FLAG) {
+        return match run_image_thumb_helper(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("sakana image helper failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
-    // 热键尽早注册(启动序列的核心设计):host window 与热键都是纯
-    // Win32,不依赖 GPUI,抢在 Application 初始化之前完成——进程入口
-    // 后 ~10 ms 热键即生效。GPUI 起来之前按下的热键进线程消息队列,
-    // 主循环启动时分发到 handler;Core 未就位则由 backlog 暂存,
-    // Core::new 后原序补发。开机/安装后立刻按键不再被吞。
-    let core_tx_slot: Rc<RefCell<Option<CoreEventSender>>> = Rc::new(RefCell::new(None));
-    let backlog: Rc<RefCell<Vec<win::host::HostMsg>>> = Rc::new(RefCell::new(Vec::new()));
-    let host = {
-        let slot = Rc::clone(&core_tx_slot);
-        let backlog = Rc::clone(&backlog);
-        win::host::HostWindow::create(Box::new(move |msg| {
-            logln!("[host] {msg:?}");
-            match slot.borrow().as_ref() {
-                Some(tx) => {
-                    // §142:Core 随 LauncherView 一起销毁时接收端已
-                    // 消失,退出请求会静默丢失。托盘"退出"是唯一
-                    // 退出路径,这里必须兜底,否则进程无 UI 且退不掉。
-                    let quit = matches!(msg, win::host::HostMsg::QuitRequested);
-                    if tx.unbounded_send(to_core_event(msg)).is_err() && quit {
-                        logln!("[warn] core queue gone: quitting without Core");
-                        win::tray::remove();
-                        win::host::request_quit();
-                    }
-                }
-                None => backlog.borrow_mut().push(msg),
-            }
-        }))
-        .expect("host window")
-    };
-
-    // 初始注册用 env 覆盖(仅本次进程)或默认 Alt+Space;设置里的
-    // 自定义值要等 Core 读了 settings.tsv 才知道,Core 就位后再次
-    // apply(相同则 apply 早退;不同则事务式换绑,这 ~100 ms 内
-    // 默认键暂可用,是可接受的瞬态)。
-    let hotkey_slot: Rc<RefCell<Option<win::hotkey::HotkeyManager>>> = Rc::new(RefCell::new(None));
-    *hotkey_slot.borrow_mut() = Some(win::hotkey::HotkeyManager::new(host.hwnd()));
-    let registered = hotkey_slot
-        .borrow_mut()
-        .as_mut()
-        .expect("hotkey manager just installed")
-        .apply(parse_hotkey_env().unwrap_or_default());
-    // 热键被其他应用(如另一个 launcher)占用时降级为警告:
-    // Launcher 继续运行,可经第二实例信号唤起,设置里可换键。
-    if let Err(e) = registered {
-        logln!("[warn] hotkey registration failed: {e}");
+    if matches!(args.as_slice(), [a] if a == "--version" || a == "-V") {
+        println!("sakana {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
     }
-    // 冷启动预算(< 500 ms)的常驻探针:进程入口 → 热键就绪。
-    logln!("[boot] hotkey ready in {:?}", boot_started.elapsed());
 
-    Application::new().run(move |cx: &mut App| {
-        logln!("[boot] gpui entered in {:?}", boot_started.elapsed());
-        let spawner = Arc::new(GpuiSpawner {
-            executor: cx.background_executor().clone(),
-        });
-
-        let mut registry = ModuleRegistry::new();
-        // AppModule 是 V1 的 required default module。
-        registry
-            .register(Box::new(AppModule::new()))
-            .expect("register app module");
-        // BookmarkModule,触发词 `b`(词边界规则)。
-        registry
-            .register(Box::new(BookmarkModule::new()))
-            .expect("register bookmark module");
-        // FileModule,触发词 `/`(自建索引,§138)。
-        registry
-            .register(Box::new(FileModule::new()))
-            .expect("register file module");
-        // SystemModule,触发词 `>`(固定系统动作,§126)。
-        registry
-            .register(Box::new(SystemModule::new()))
-            .expect("register system module");
-        // WebModule,触发词 `g`(必应+Edge / Google+Chrome 固定
-        // 搜索组合,§143)。
-        registry
-            .register(Box::new(WebModule::new()))
-            .expect("register web module");
-
-        let storage_root = storage_root.clone();
-
-        // apply_hotkey 回调与初始注册共用同一个 HotkeyManager——
-        // manager 在 main 里已创建并入槽(host window 早于 GPUI);
-        // 共享槽只在 UI 线程访问。
-        let apply_hotkey = {
-            let slot = Rc::clone(&hotkey_slot);
-            move |hk: &Hotkey| -> Result<(), String> {
-                match slot.borrow_mut().as_mut() {
-                    Some(m) => {
-                        let r = m.apply(*hk).map_err(|e| e.to_string());
-                        logln!(
-                            "[hotkey] try-apply {hk} -> {}",
-                            if r.is_ok() { "ok" } else { "failed" }
-                        );
-                        r
-                    }
-                    // manager 未就位只可能发生在窗口创建前,而设置 UI
-                    // 那时还不存在——真走到这里说明接线坏了,宁可事务
-                    // 失败也不静默提交一个未注册的值。
-                    None => Err("hotkey manager not installed".to_string()),
-                }
-            }
-        };
-
-        // core.start_on_boot 的 try-apply:写当前 exe 到 HKCU Run 键。
-        // exe 路径启动时解析一次;解析失败则事务恒失败(不 commit)。
-        let apply_start_on_boot = {
-            let exe = std::env::current_exe().ok();
-            move |on: bool| -> Result<(), String> {
-                match &exe {
-                    Some(path) => win::autostart::set_enabled(on, path),
-                    None => Err("cannot resolve current exe path".to_string()),
-                }
-            }
-        };
-
-        // Path 类设置行的"打开":explorer 拉起文件的默认关联
-        // (.txt → 用户默认编辑器)。explorer 返回码不可靠(成功也常
-        // 非零),只认 spawn 失败;GUI 子进程,无控制台闪烁。
-        let open_path = |path: &std::path::Path| -> Result<(), String> {
-            std::process::Command::new("explorer")
-                .arg(path)
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| format!("打开失败:{e}"))
-        };
-
-        let core = Core::new(
-            CoreConfig {
-                usage_file: Some(storage_root.join("usage.tsv")),
-                settings_file: Some(storage_root.join("settings.tsv")),
-                apply_hotkey: Some(Box::new(apply_hotkey)),
-                apply_start_on_boot: Some(Box::new(apply_start_on_boot)),
-                open_path: Some(Box::new(open_path)),
-                // 免打扰模式(§127):全屏探针——UI 线程热键路径上的
-                // 几次便宜 Win32 查询,无 IO、无锁,同步注入。
-                fullscreen_probe: Some(Box::new(win::fullscreen::foreground_is_fullscreen)),
-                // 托盘状态图标(§127):Core 告知 dnd 开关的初始值与每次
-                // commit;host 侧合成"开关 && 前台全屏"决定红/灰。
-                notify_dnd_mode: Some(Box::new(|on| {
-                    logln!("[dnd] enabled={on}");
-                    win::host::set_dnd_enabled(on);
-                })),
-                storage_root,
-                ..CoreConfig::default()
-            },
-            registry,
-            spawner,
-        )
-        .expect("core init");
-        logln!("[boot] core ready in {:?}", boot_started.elapsed());
-        let core_tx = core.event_sender();
-
-        // Core 就位:backlog 里攒下的早期消息(启动后抢先按的热键/
-        // 第二实例唤起)原序补发,再装上发送端。handler 与本段同在
-        // UI 线程,不存在交错。
-        {
-            let mut pending = backlog.borrow_mut();
-            for msg in pending.drain(..) {
-                let _ = core_tx.unbounded_send(to_core_event(msg));
-            }
-            *core_tx_slot.borrow_mut() = Some(core_tx);
-        }
-
-        // 托盘图标是进程存活的唯一常驻可见信号。
-        win::tray::add(host.hwnd()).expect("tray icon");
-
-        // 设置里的自定义热键此时才读到:与早期注册(默认/env)不同
-        // 则事务式换绑;相同则 apply 早退,零成本。
-        let registered = hotkey_slot
-            .borrow_mut()
-            .as_mut()
-            .expect("hotkey manager installed in main")
-            .apply(parse_hotkey_env().unwrap_or_else(|| core.hotkey()));
-        // 热键被其他应用(如另一个 launcher)占用时降级为警告:
-        // Launcher 继续运行,可经第二实例信号唤起,设置里可换键。
-        if let Err(e) = registered {
-            logln!("[warn] hotkey re-apply from settings failed: {e}");
-        }
-
-        // 常驻但默认隐藏——窗口创建时不可见,等待 ShowLauncher 效果。
-        let bounds = Bounds::centered(
-            None,
-            size(px(WINDOW_WIDTH as f32), px(WINDOW_HEIGHT as f32)),
-            cx,
+    let is_help = args.iter().any(|a| a == "--help" || a == "-h");
+    malloc::ensure_malloc_large_cache_disabled(is_help);
+    if is_help {
+        println!(
+            "sakana {} — macOS 轻量 Rune 启动器（应用 / 剪贴板 / 统一收藏夹）",
+            env!("CARGO_PKG_VERSION")
         );
-        let window_handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: None,
-                    show: false,
-                    focus: false,
-                    is_resizable: false,
-                    ..Default::default()
-                },
-                |_, cx| cx.new(|cx| LauncherView::new(core, cx)),
+        return ExitCode::SUCCESS;
+    }
+
+    if !rune::is_headless() && !rune::single_instance(APP_ID) {
+        return ExitCode::SUCCESS;
+    }
+
+    let storage_root = resolve_storage_root();
+    let _ = std::fs::create_dir_all(&storage_root);
+    sakana_protocol::log::init(&storage_root.join(sakana_protocol::log::LOG_FILE_NAME));
+    prepare_desktop_startup();
+
+    let spawner = Arc::new(MiniPoolSpawner::new(2));
+    let clipboard_module = ClipboardModule::new();
+    let clipboard_handle = clipboard_module.handle();
+
+    let mut registry = ModuleRegistry::new();
+    registry
+        .register(Box::new(AppModule::new()))
+        .expect("register app module");
+    registry
+        .register(Box::new(clipboard_module))
+        .expect("register clipboard module");
+    registry
+        .register(Box::new(FavoritesModule::new()))
+        .expect("register favorites module");
+    registry
+        .register(Box::new(ExtModule::new()))
+        .expect("register ext module");
+
+    let apply_start_on_boot = |on: bool| -> Result<(), String> {
+        rune::login_item::set_enabled(on)
+            .map(|_| ())
+            .map_err(|e| format!("更新登录项失败: {e:?}"))
+    };
+    let open_path = |path: &std::path::Path| -> Result<(), String> { launch::open_path(path) };
+
+    let core = Core::new(
+        CoreConfig {
+            storage_root: storage_root.clone(),
+            usage_file: Some(storage_root.join("usage.tsv")),
+            settings_file: Some(storage_root.join("settings.tsv")),
+            apply_start_on_boot: Some(Box::new(apply_start_on_boot)),
+            open_path: Some(Box::new(open_path)),
+            ..CoreConfig::default()
+        },
+        registry,
+        spawner,
+    )
+    .expect("initialize sakana core");
+
+    let initial_hotkey = parse_hotkey_env().unwrap_or_else(|| core.hotkey());
+    let accelerator = initial_hotkey.to_rune_accelerator();
+    logln!(
+        "[boot] sakana {} hotkey={accelerator}",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    // 剪贴板捕获单工后台线程（合批队列容量 1，零阻塞 UI 线程）。
+    let (clip_tx, clip_rx) = mpsc::sync_channel::<()>(1);
+    {
+        let handle = clipboard_handle.clone();
+        let _ = std::thread::Builder::new()
+            .name("sakana-clip-capture".into())
+            .spawn(move || {
+                while clip_rx.recv().is_ok() {
+                    handle.capture_if_changed();
+                }
+            });
+    }
+
+    let core_slot = Mutex::new(Some(core));
+    let clip_slot = clipboard_handle.clone();
+    let clip_tx_slot = clip_tx.clone();
+
+    rune::run_windows(move |_displays| {
+        let launcher_spec = AppSpec::<LauncherState> {
+            setup: Some(|s, waker| s.attach_waker(waker)),
+            poll: Some(|s, _dt, tx| s.drain_core_events(tx)),
+            on_key: Some(|s, ev, tx| s.handle_input_key(ev, tx)),
+            ..AppSpec::new(
+                "sakana",
+                (WINDOW_WIDTH, WINDOW_HEIGHT),
+                || unreachable!("initialized via App::init"),
+                launcher_view,
             )
-            .expect("open window");
-        logln!("[boot] window created in {:?}", boot_started.elapsed());
+        };
 
-        cx.activate(true);
+        let app = App::new(launcher_spec)
+            .windowless()
+            .keep_running()
+            .wide_color_depth(WideColorDepth::Compact);
 
-        // HWND 发现(按进程枚举,避开 GPUI 内部 API 漂移)。
-        let hwnd = win::window::find_main_window_hwnd().expect("launcher hwnd");
-        win::host::set_launcher_hwnd(hwnd);
-        win::window::set_brand_icon(hwnd); // alt-tab / 任务栏图标(资源 id 1)
-        // GPUI 在"记录的显示器断开"时会无条件 ShowWindow 隐藏窗口
-        // (多屏变单屏即误唤醒);隐藏状态下吞掉 WM_DISPLAYCHANGE。
-        win::window::install_display_change_guard(hwnd);
-        // §149 止血:IME 不挂靠 Launcher 窗口(一次性窗口属性,
-        // 创建后调用一次即常驻;GPUI 0.2 不投递 IME 组合字符)。
-        win::window::detach_ime(hwnd);
-        let focus_hook = win::host::install_focus_hook().expect("focus hook");
+        let handle = app.handle();
+        let me = handle.clone();
+        let me_tray = handle.clone();
+        let core_taken = core_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("core initialized once");
 
-        // CoreEffect → Win32 执行。FocusInput 的视图侧焦点
-        // 由 LauncherView 自己在 render 时消费(见 sakana-ui)。
-        // ever_shown 同时是渲染预热的护栏:会话开过就不必预热。
-        let ever_shown = Rc::new(std::cell::Cell::new(false));
-        let ever_shown_fx = ever_shown.clone();
-        window_handle
-            .update(cx, |view, _window, _cx| {
-                view.set_effect_handler(Box::new(move |effect| {
-                    logln!("[effect] {effect:?}");
+        // macOS 菜单栏常驻模式：不占 Dock 图标
+        handle.set_dock_icon(false);
+
+        let tray_guard = Arc::new(Mutex::new(install_tray(me_tray)));
+        let saved_ime: Rc<RefCell<Option<SavedInputSource>>> = Rc::new(RefCell::new(None));
+        let clip_for_trim = clip_slot.clone();
+        let clip_trigger = clip_tx_slot.clone();
+
+        let app = app
+            .init(move || {
+                let mut ui = LauncherState::new(core_taken);
+                ui.set_clipboard_hook(Box::new(move || {
+                    let _ = clip_trigger.try_send(());
+                }));
+                ui.set_trim_hook(Box::new(move || {
+                    clip_for_trim.trim_memory();
+                }));
+
+                let me_eff = me.clone();
+                let ime_eff = Rc::clone(&saved_ime);
+                let tray_keep = Arc::clone(&tray_guard);
+                ui.set_effect_handler(Box::new(move |effect, eff_ctx, tx| {
+                    let _ = &tray_keep;
                     match effect {
                         CoreEffect::ShowLauncher => {
-                            ever_shown_fx.set(true);
-                            win::monitor::place_on_active_monitor(
-                                hwnd,
-                                WINDOW_WIDTH,
-                                WINDOW_HEIGHT,
+                            if eff_ctx.force_english && ime_eff.borrow().is_none() {
+                                *ime_eff.borrow_mut() = SavedInputSource::switch_to_english();
+                            }
+                            me_eff.place(
+                                DisplayTarget::Primary,
+                                OverlayPlacement::Edge {
+                                    edge: ScreenEdge::Top,
+                                    margin: 140.0,
+                                    align: Align::Center,
+                                    inset: 0.0,
+                                },
                             );
-                            win::window::show_and_focus(hwnd);
+                            if let Some(token) = tx.activation_token() {
+                                me_eff.activate(token);
+                            } else {
+                                me_eff.open();
+                            }
                         }
                         CoreEffect::HideLauncher => {
-                            win::window::hide(hwnd);
+                            tx.close_window();
+                            if let Some(prev) = ime_eff.borrow_mut().take() {
+                                prev.restore();
+                            }
                         }
-                        CoreEffect::FocusInput => {
-                            let _ = win::window::focus(hwnd);
+                        CoreEffect::FocusInput => {}
+                        CoreEffect::PasteToPreviousApp => {
+                            paste::trigger_paste_after_hide();
                         }
                         CoreEffect::QuitApplication => {
-                            // Core 已停止模块并刷完 usage,再退出消息循环。
-                            win::tray::remove();
-                            win::host::request_quit();
+                            if let Some(prev) = ime_eff.borrow_mut().take() {
+                                prev.restore();
+                            }
+                            tx.quit();
                         }
                     }
                 }));
+                ui
             })
-            .expect("wire effect handler");
-
-        // 首次唤起的 406 ms 是 GPU/字体管线的惰性初始化。
-        // 空闲时离屏预热一帧,把它从唤起热路径上挪走。
-        // 若用户抢先唤起,ever_shown 护栏让预热直接跳过。
-        cx.spawn(async move |cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(700))
-                .await;
-            let _ = cx.update(|_cx| {
-                if !ever_shown.get() {
-                    win::window::render_warmup_offscreen(hwnd);
+            .global_shortcut_named(
+                &accelerator,
+                "sakana.toggle",
+                "唤起或隐藏 sakana 启动器",
+                |s, tx| {
+                    s.dispatch_core_event(CoreEvent::Host(HostEvent::HotkeyPressed), tx);
+                },
+            )
+            .on_focus(|s, focused, tx| {
+                let ev = if focused {
+                    HostEvent::FocusGained
+                } else {
+                    HostEvent::FocusLost
+                };
+                s.dispatch_core_event(CoreEvent::Host(ev), tx);
+            })
+            .on_power(|s, ev, tx| {
+                if matches!(ev, PowerEvent::ScreenLocked | PowerEvent::WillSleep) {
+                    s.dispatch_core_event(CoreEvent::Host(HostEvent::FocusLost), tx);
                 }
+            })
+            .on_reopen(|s, _has_visible, tx| {
+                s.dispatch_core_event(CoreEvent::Host(HostEvent::ShowRequested), tx);
+                true
+            })
+            .on_clipboard_change(|s, _tx| {
+                s.notify_clipboard_changed();
+            })
+            .on_rest(|s, _tx| {
+                s.trim_memory();
+                false
+            })
+            .on_memory_warning(|s, _tx| {
+                s.trim_memory();
+                false
+            })
+            .on_quit(|s, tx| {
+                s.dispatch_core_event(CoreEvent::Host(HostEvent::QuitRequested), tx);
             });
-        })
-        .detach();
 
-        // 进程生命周期资源:guard 随进程退出释放,无回收点。
-        // hotkey_slot 被 run 闭包环境与 Core 内回调共同持有,
-        // 无需 forget 进元组以外的额外处置。
-        std::mem::forget((host, focus_hook, window_handle, single_instance));
+        vec![WindowSpec::from_app("sakana", app).options(launcher_window_options())]
     });
+
+    ExitCode::SUCCESS
 }
