@@ -73,3 +73,12 @@ jobs:
         run: |
           cargo build --locked -p sakana
           python3 scripts/smoke-cli.py target/debug/sakana
+
+      - name: install llvm-cov for core coverage ratchet
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: core coverage ratchet (sakana-core & sakana-util-common)
+        run: |
+          rustup component add llvm-tools-preview
+          cargo llvm-cov --locked --workspace --json --output-path coverage.json
+          python3 scripts/coverage-ratchet.py --report coverage.json --baseline coverage-baseline.json --root . --include crates/sakana-core/src/ --include crates/sakana-util-common/src/

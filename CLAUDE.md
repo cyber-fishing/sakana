@@ -9,9 +9,9 @@ This file provides up-to-date guidance for AI coding assistants working in `saka
 Core design thesis:
 - **Restraint & Craft**: Ship only the 3 essential core capabilities — **App Launcher** (default), **Long-Term Multimodal Clipboard** (`c` / `cb`), and **Unified Favorites** (`f` / `b`: pinned clipboard/snippets + custom `favorites/custom.toml` + macOS browser bookmarks) — plus zero-resident **L0 Extensions** (`x`) and a reserved empty-state **WakeWidget** slot for future To Do / Calendar cards.
 - **Native Rune Aesthetics with Minimal Memory**: `WindowOptions::launcher_panel()` (macOS non-activating `NSPanel`), `El::system_material(SystemMaterial::Popover)`, restrained `motion::SNAPPY` springs, automatic light/dark system palette, `default-features = false` on `rune`, `GpuMemoryPolicy::MemoryUsage`, `WideColorDepth::Compact`, macOS `MallocLargeCache=0`, and cache trimming on hide / `on_rest` / `on_memory_warning`.
-- **Clean Architecture (inspired by Retty & Pica without over-engineering)**:
+- **Clean Architecture (aligned with `graph-harness`, see [AGENTS.md](AGENTS.md))**:
   - **Core owns how features run; Modules own how features work.**
-  - Pure synchronous zero-I/O `sakana-core` (`Event -> Vec<CoreEffect>`), `QueryTicket` staleness checks, Single-Writer atomic TOML/SQLite persistence, Blast-Radius (`L0`–`L3`) contract tests, and `rune::Runtime` headless UI regression tests.
+  - Synchronous single-threaded `sakana-core` (`Event -> Vec<CoreEffect>`), `G1`–`G5` Tarjan `SCC == 1` state graph + `S1`–`S6` access-scope gate, monotonic fences (`QueryTicket` / `ActivationTicket` / `scan_gen`), Single-Writer `fsync` + corrupt-file-blocked persistence (`settings.tsv` / `usage.tsv` / `favorites/pinned.toml` / `clipboard.db`), operator differential tests, and `rune::Runtime` headless smart-monkey regression tests.
 
 ## Workspace layout (10 crates, strict one-way DAG)
 
@@ -19,7 +19,7 @@ Core design thesis:
 crates/
 ├── sakana                   Composition root (only crate tying Core + Rune UI + macOS host + modules)
 ├── sakana-protocol          Platform-neutral Core <-> Module contract (ModuleItem, ResultPreview, WakeWidget)
-├── sakana-core              Pure synchronous state machine (Session, modal triggers/aliases, Settings, Usage)
+├── sakana-core              Synchronous state machine (G1-G5 graph, Session, triggers, corrupt-safe Settings & Usage)
 ├── sakana-ui                Rune GPU UI + rune-headless automated tests (zero platform FFI)
 ├── sakana-macos             Thin macOS bridge (ONLY crate allowed FFI unsafe_code; Linux stubs for dev/CI)
 ├── sakana-util-common       Platform-neutral shared utils (usage_bonus, fuzzy matcher, pinyin, url, favorites_store)
