@@ -249,6 +249,10 @@ struct ShadowModel {
     seen_g1: BTreeSet<G1Node>,
     seen_g2: BTreeSet<G2Node>,
     seen_g3: BTreeSet<G3Node>,
+    seen_g1_edges: BTreeSet<(G1Node, G1Node)>,
+    seen_g2_edges: BTreeSet<(G2Node, G2Node)>,
+    last_g1: Option<G1Node>,
+    last_g2: Option<G2Node>,
     zombie_commits_blocked: usize,
     overlay_paste_probes: usize,
     overlay_row_click_probes: usize,
@@ -256,6 +260,7 @@ struct ShadowModel {
     corrupt_injections: usize,
     cold_restarts: usize,
     geometry_audits: usize,
+    overlap_checks: usize,
 }
 
 /// 封闭、可序列化的 36 种聪明猴子操作字母表。
@@ -919,6 +924,14 @@ impl LiveMonkeyEnv {
         let g1 = s.g1_node();
         let g2 = s.g2_node();
         let g3 = s.g3_node();
+        if let Some(prev) = self.shadow.last_g1 {
+            self.shadow.seen_g1_edges.insert((prev, g1));
+        }
+        if let Some(prev) = self.shadow.last_g2 {
+            self.shadow.seen_g2_edges.insert((prev, g2));
+        }
+        self.shadow.last_g1 = Some(g1);
+        self.shadow.last_g2 = Some(g2);
         self.shadow.seen_g1.insert(g1);
         self.shadow.seen_g2.insert(g2);
         self.shadow.seen_g3.insert(g3);
@@ -1024,8 +1037,10 @@ impl LiveMonkeyEnv {
         }
         assert!(s.core.graph_trace().len() <= 128);
 
-        // I6: L5 Rune 布局、元素键唯一性与无障碍角色一致性审计
+        // I6: L5 Rune 布局、元素键唯一性、同级行几何零重叠/不越界与无障碍角色一致性审计
         let mut live_keys = HashSet::new();
+        let mut result_row_rects: Vec<(String, [f32; 4])> = Vec::new();
+        let mut action_row_rects: Vec<(String, [f32; 4])> = Vec::new();
         for el in self.rt.elements() {
             let [x, y, w, h] = el.visible;
             assert!(
@@ -1046,6 +1061,35 @@ impl LiveMonkeyEnv {
                     live_keys.insert(k.to_owned()),
                     "{ctx}: duplicate live Rune element key `{k}`"
                 );
+                if k == "sakana-shell" && w > 0.0 && h > 0.0 {
+                    assert!(
+                        x >= -1.0
+                            && y >= -1.0
+                            && x + w <= self.vp.0 + 1.0
+                            && y + h <= self.vp.1 + 1.0,
+                        "{ctx}: sakana-shell rect {:?} escaped viewport {:?}",
+                        el.visible,
+                        self.vp
+                    );
+                } else if k.starts_with("result-row-") && w > 0.0 && h > 0.0 {
+                    result_row_rects.push((k.to_owned(), el.visible));
+                } else if k.starts_with("action-row-") && w > 0.0 && h > 0.0 {
+                    action_row_rects.push((k.to_owned(), el.visible));
+                }
+            }
+        }
+        for group in [&mut result_row_rects, &mut action_row_rects] {
+            if group.len() >= 2 {
+                group.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+                for pair in group.windows(2) {
+                    let (k1, r1) = &pair[0];
+                    let (k2, r2) = &pair[1];
+                    assert!(
+                        r1[1] + r1[3] <= r2[1] + 0.5,
+                        "{ctx}: sibling UI rows overlapped! {k1}={r1:?} vs {k2}={r2:?}"
+                    );
+                }
+                self.shadow.overlap_checks += 1;
             }
         }
         let a11y = self.rt.accessibility_tree();
@@ -1510,16 +1554,22 @@ fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
     let mut total_ooo = 0usize;
     let mut total_corrupt = 0usize;
     let mut total_restarts = 0usize;
+    let mut union_g1_edges = BTreeSet::new();
+    let mut union_g2_edges = BTreeSet::new();
+    let mut total_overlaps_checked = 0usize;
     for seed in [0x5A4A_1001u64, 0x5A4A_2002, 0x5A4A_3003, 0x5A4A_4004] {
         let shadow = run_smart_monkey_seed(seed, steps);
         union_g1.extend(shadow.seen_g1);
         union_g2.extend(shadow.seen_g2);
         union_g3.extend(shadow.seen_g3);
+        union_g1_edges.extend(shadow.seen_g1_edges);
+        union_g2_edges.extend(shadow.seen_g2_edges);
         total_overlay_paste += shadow.overlay_paste_probes;
         total_overlay_click += shadow.overlay_row_click_probes;
         total_ooo += shadow.out_of_order_pumps;
         total_corrupt += shadow.corrupt_injections;
         total_restarts += shadow.cold_restarts;
+        total_overlaps_checked += shadow.overlap_checks;
     }
     assert_eq!(
         union_g1.len(),
@@ -1535,6 +1585,20 @@ fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
         union_g3.len(),
         G3Node::ALL.len(),
         "union G3 missed nodes: {union_g3:?}"
+    );
+    assert!(
+        union_g1_edges.len() >= 18,
+        "union G1 edge coverage too shallow ({}): {union_g1_edges:?}",
+        union_g1_edges.len()
+    );
+    assert!(
+        union_g2_edges.len() >= 14,
+        "union G2 edge coverage too shallow ({}): {union_g2_edges:?}",
+        union_g2_edges.len()
+    );
+    assert!(
+        total_overlaps_checked > 0,
+        "must audit sibling row geometry"
     );
     assert!(total_overlay_paste > 0 && total_overlay_click > 0);
     assert!(total_ooo > 0 && total_corrupt > 0 && total_restarts > 0);
@@ -1711,4 +1775,99 @@ fn l3_inline_prompt_alias_edit_clear_and_bidirectional_sync() {
         1,
         "Favorites alias edit must bidirectionally sync to Clipboard and survive cold restart"
     );
+}
+
+#[test]
+fn l4_corrupt_persistent_files_never_overwritten_on_live_writes() {
+    let mut env = LiveMonkeyEnv::new("corrupt-non-overwrite");
+    let settings_file = env.storage_root.join("settings.tsv");
+    let pinned_file = env.storage_root.join("favorites/pinned.toml");
+    let corrupt_settings = b"CORRUPT_HEADER\ncore.force_english\tfalse\n";
+    let corrupt_pinned = b"[[items]\nbroken = [unclosed\x00";
+    std::fs::write(&settings_file, corrupt_settings).unwrap();
+    std::fs::write(&pinned_file, corrupt_pinned).unwrap();
+
+    // 冷重启读入损坏文件后，刻意尝试修改设置与置顶收藏：磁盘原字节必须一比特都不变！
+    env.execute(MonkeyOp::ColdRestart, "cold restart with corrupt files");
+
+    env.execute(MonkeyOp::OpenSettings, "open settings");
+    env.rt.update(|s, tx| {
+        let _ = s
+            .core
+            .apply_setting_from_ui(KEY_FORCE_ENGLISH, SettingValue::Bool(false));
+        s.after_core_change(true, tx);
+    });
+    assert_eq!(
+        std::fs::read(&settings_file).unwrap(),
+        corrupt_settings,
+        "corrupt settings.tsv must NEVER be overwritten on commit"
+    );
+
+    env.execute(MonkeyOp::OpenWithClipboard, "open clipboard");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump clipboard");
+    env.execute(MonkeyOp::KeyTab, "open clip menu");
+    env.execute(MonkeyOp::KeyDown, "down 1");
+    env.execute(MonkeyOp::KeyDown, "down 2");
+    env.execute(MonkeyOp::KeyEnter, "try pin onto corrupt pinned.toml");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump failed pin");
+    assert_eq!(
+        std::fs::read(&pinned_file).unwrap(),
+        corrupt_pinned,
+        "corrupt pinned.toml must NEVER be overwritten on pin"
+    );
+    assert!(
+        env.rt.state.error.is_some(),
+        "failed write to corrupt pinned.toml should surface readable error"
+    );
+}
+
+#[test]
+fn l5_l0_script_timeout_recovery_keeps_launcher_usable() {
+    let mut env = LiveMonkeyEnv::new("ext-timeout");
+    std::fs::write(
+        env.storage_root.join("extensions/slow.toml"),
+        r#"
+[[commands]]
+id = "slow-sleep"
+title = "慢速超时脚本"
+kind = "script"
+program = "/bin/sleep"
+args = ["3"]
+timeout_ms = 200
+"#,
+    )
+    .unwrap();
+
+    env.rt.update(|s, tx| {
+        s.dispatch_core_event(
+            CoreEvent::Host(HostEvent::OpenWithInput("x 慢速超时脚本".into())),
+            tx,
+        );
+    });
+    env.execute(MonkeyOp::PumpAsyncInOrder, "query slow ext");
+    assert_eq!(env.rt.state.rows.len(), 1);
+
+    // 激活超时脚本：200ms 强杀回收，窗口保持可见可用且展示错误横幅
+    env.execute(MonkeyOp::KeyEnter, "activate slow ext");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump slow ext timeout");
+    assert_eq!(env.rt.state.g1_node(), G1Node::SearchExt);
+    assert!(
+        env.rt
+            .state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("超时")),
+        "timeout error should be surfaced: {:?}",
+        env.rt.state.error
+    );
+    assert!(
+        !env.rt.state.core.session().unwrap().activation_in_flight,
+        "activation_in_flight must reset after script timeout"
+    );
+
+    // 超时后立刻切回应用搜索仍完全正常
+    env.execute(MonkeyOp::SetQuery(1), "recover search notes");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump notes after timeout");
+    assert_eq!(env.rt.state.g1_node(), G1Node::SearchApp);
+    assert!(!env.rt.state.rows.is_empty());
 }

@@ -618,6 +618,156 @@ mod tests {
     }
 
     #[test]
+    fn differential_search_full_db_matches_naive_linear_scan() {
+        let db = ClipboardDb::open_in_memory().unwrap();
+        let mut records = Vec::new();
+        let mut rng: u64 = 0x5011_D1FF_9988_7766;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let pieces = [
+            "alpha",
+            "BETA",
+            "100%",
+            "under_score",
+            "back\\slash",
+            "quote's",
+            "中文片段",
+            "https://github.com/cyber-fishing",
+            "http://localhost:8080/api",
+        ];
+        for i in 0..60usize {
+            let kind = match i % 4 {
+                0 | 1 => ClipKind::Text,
+                2 => ClipKind::Image,
+                _ => ClipKind::File,
+            };
+            let p1 = pieces[(next() as usize) % pieces.len()];
+            let p2 = pieces[(next() as usize) % pieces.len()];
+            let content = if i % 5 == 0 {
+                format!("https://example.com/{p1}/{i}")
+            } else {
+                format!("{p1} {p2} item-{i}")
+            };
+            let alias = if i % 3 == 0 {
+                Some(format!("tag_{}", pieces[(next() as usize) % pieces.len()]))
+            } else {
+                None
+            };
+            let file_paths = if kind == ClipKind::File {
+                vec![format!("/tmp/{p1}/doc_{i}.txt")]
+            } else {
+                Vec::new()
+            };
+            let rec = ClipRecord {
+                id: format!("rec-{i:03}"),
+                kind,
+                content,
+                content_hash: format!("hash-{i:03}"),
+                image_path: None,
+                preview_path: None,
+                icon_path: None,
+                file_paths,
+                width: None,
+                height: None,
+                file_size: None,
+                alias,
+                is_favorite: i % 7 == 0,
+                updated_at: 10_000 + (i as i64) * 10,
+                created_at: 10_000 + (i as i64) * 10,
+            };
+            db.upsert_dedup(&rec).unwrap();
+            records.push(rec);
+        }
+
+        // 15 行笨参考实现：直接线性扫描内存中的 records
+        let naive_search = |kind_filter: Option<ClipKind>,
+                            only_links: bool,
+                            tokens: &[String],
+                            limit: usize|
+         -> Vec<String> {
+            let mut hits: Vec<&ClipRecord> = records
+                .iter()
+                .filter(|r| kind_filter.is_none_or(|k| r.kind == k))
+                .filter(|r| {
+                    if !only_links {
+                        return true;
+                    }
+                    let low = r.content.to_ascii_lowercase();
+                    low.starts_with("http://") || low.starts_with("https://")
+                })
+                .filter(|r| {
+                    let c_low = r.content.to_ascii_lowercase();
+                    let a_low = r.alias.as_deref().unwrap_or("").to_ascii_lowercase();
+                    let f_low = if r.file_paths.is_empty() {
+                        String::new()
+                    } else {
+                        serde_json::to_string(&r.file_paths)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                    };
+                    tokens.iter().filter(|t| !t.is_empty()).take(8).all(|tok| {
+                        let t_low = tok.to_ascii_lowercase();
+                        c_low.contains(&t_low) || a_low.contains(&t_low) || f_low.contains(&t_low)
+                    })
+                })
+                .collect();
+            hits.sort_by(|a, b| {
+                b.is_favorite
+                    .cmp(&a.is_favorite)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+            hits.truncate(limit.max(1));
+            hits.into_iter().map(|r| r.id.clone()).collect()
+        };
+
+        let query_tokens = [
+            "alpha",
+            "beta",
+            "100%",
+            "under_score",
+            "back\\slash",
+            "quote's",
+            "中文",
+            "tag_",
+            "doc_",
+            "github",
+            "nonexistent_xyz",
+        ];
+
+        for _ in 0..200 {
+            let kind_filter = match next() % 4 {
+                0 => None,
+                1 => Some(ClipKind::Text),
+                2 => Some(ClipKind::Image),
+                _ => Some(ClipKind::File),
+            };
+            let only_links = next() % 5 == 0;
+            let tok_count = (next() as usize) % 3;
+            let tokens: Vec<String> = (0..tok_count)
+                .map(|_| query_tokens[(next() as usize) % query_tokens.len()].to_owned())
+                .collect();
+            let limit = ((next() as usize) % 15) + 1;
+
+            let got: Vec<String> = db
+                .search_full_db(kind_filter, only_links, &tokens, limit)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            let expected = naive_search(kind_filter, only_links, &tokens, limit);
+            assert_eq!(
+                got, expected,
+                "SQLite search_full_db disagreed with naive oracle: kind={kind_filter:?} only_links={only_links} tokens={tokens:?}"
+            );
+        }
+    }
+
+    #[test]
     fn monkey_500_ops_clipboard_db_preserves_favorites_and_bounds() {
         let db = ClipboardDb::open_in_memory().unwrap();
         let mut rng: u64 = 0xC11B_0A5D_1234_5678;

@@ -34,6 +34,11 @@ const ACTION_TOGGLE_FAVORITE: ActionId = ActionId(2);
 const ACTION_OPEN_EXTERNAL: ActionId = ActionId(3);
 const ACTION_DELETE: ActionId = ActionId(4);
 const ACTION_EDIT_ALIAS: ActionId = ActionId(5);
+/// 内存拼音/模糊窗口：生产为最近 600 条，测试期缩容为 8 条以快速覆盖 SQLite 全库回退路径。
+#[cfg(not(test))]
+const RECENT_WINDOW_LIMIT: usize = 600;
+#[cfg(test)]
+const RECENT_WINDOW_LIMIT: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrimaryAction {
@@ -552,7 +557,7 @@ impl LauncherModule for ClipboardModule {
             let scan_limit = if q_lower.is_empty() && filter != TypeFilter::Link {
                 ctx.result_limit
             } else {
-                600
+                RECENT_WINDOW_LIMIT
             };
             let tokens: Vec<String> = q_lower.split_whitespace().map(str::to_owned).collect();
             let (recent_rows, full_db_rows) = {

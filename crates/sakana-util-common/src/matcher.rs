@@ -84,4 +84,68 @@ mod tests {
         assert!(s.is_some());
         assert!(multi_token_score("wx nope", &["微信", "weixin", "wx"]).is_none());
     }
+
+    /// 15 行笨参考实现：纯粹判定 `q_lower` 是否是 `key` 逐字符小写后的子序列。
+    fn naive_is_subsequence(q_lower: &str, key: &str) -> bool {
+        let mut q_chars = q_lower.chars().peekable();
+        for c in key.chars() {
+            let lc = if c.is_ascii() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_lowercase().next().unwrap_or(c)
+            };
+            if q_chars.peek() == Some(&lc) {
+                q_chars.next();
+            }
+        }
+        q_chars.peek().is_none()
+    }
+
+    #[test]
+    fn differential_fuzzy_and_multi_token_match_naive_oracle() {
+        const ALPHABET: &[char] = &[
+            'a', 'b', 'c', 'A', 'B', 'C', '0', '1', '-', '_', ' ', '/', '微', '信', '鱼', '🚀',
+        ];
+        let mut rng: u64 = 0xD1FF_F022_0001;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let gen_str = |next: &mut dyn FnMut() -> u64, max_len: usize| -> String {
+            let len = (next() as usize) % (max_len + 1);
+            (0..len)
+                .map(|_| ALPHABET[(next() as usize) % ALPHABET.len()])
+                .collect()
+        };
+
+        for _ in 0..600 {
+            let key1 = gen_str(&mut next, 24);
+            let key2 = gen_str(&mut next, 24);
+            let raw_q = gen_str(&mut next, 6);
+            let q_lower = raw_q.to_lowercase();
+
+            assert_eq!(
+                fuzzy_score(&q_lower, &key1).is_some(),
+                naive_is_subsequence(&q_lower, &key1),
+                "fuzzy_score disagreed with naive oracle for q={q_lower:?} key={key1:?}"
+            );
+
+            let multi_q = format!(
+                "{} {}",
+                gen_str(&mut next, 3).to_lowercase(),
+                gen_str(&mut next, 3).to_lowercase()
+            );
+            let expected_multi = multi_q
+                .split_whitespace()
+                .all(|tok| naive_is_subsequence(tok, &key1) || naive_is_subsequence(tok, &key2));
+            assert_eq!(
+                multi_token_score(&multi_q, &[key1.as_str(), key2.as_str()]).is_some(),
+                expected_multi,
+                "multi_token_score disagreed with naive oracle for q={multi_q:?}"
+            );
+        }
+    }
 }

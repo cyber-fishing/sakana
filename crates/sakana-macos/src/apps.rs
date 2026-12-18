@@ -252,4 +252,31 @@ mod tests {
         assert_eq!(apps[0].bundle_id.as_deref(), Some("com.apple.Notes"));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn corrupt_plist_and_utf16_strings_never_panic() {
+        let root = std::env::temp_dir().join(format!("sakana-app-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1) 损坏 Info.plist 仍按 bundle 文件名安全回退
+        let broken = root.join("BrokenApp.app/Contents");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("Info.plist"), b"\x00\xff<not-valid-plist").unwrap();
+
+        // 2) UTF-16LE 与奇数截断字节的 InfoPlist.strings 均不 panic
+        let utf16_app = root.join("Utf16App.app/Contents/Resources/zh-Hans.lproj");
+        std::fs::create_dir_all(&utf16_app).unwrap();
+        let mut bytes = vec![0xFFu8, 0xFEu8];
+        for u in "\"CFBundleDisplayName\" = \"演示应用\";\n".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes.push(0x99); // 故意加奇数尾字节检验 chunks 截断安全
+        std::fs::write(utf16_app.join("InfoPlist.strings"), bytes).unwrap();
+
+        let apps = discover_apps(std::slice::from_ref(&root));
+        assert_eq!(apps.len(), 2);
+        assert!(apps.iter().any(|a| a.display_name == "BrokenApp"));
+        assert!(apps.iter().any(|a| a.display_name == "演示应用"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
