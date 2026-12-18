@@ -112,16 +112,18 @@ pub enum G2Node {
     Inactive,
     SearchInput,
     ActionMenuOverlay,
+    InlinePromptOverlay,
     SettingsNav,
     SettingsTextEdit,
     HotkeyCapture,
 }
 
 impl G2Node {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Inactive,
         Self::SearchInput,
         Self::ActionMenuOverlay,
+        Self::InlinePromptOverlay,
         Self::SettingsNav,
         Self::SettingsTextEdit,
         Self::HotkeyCapture,
@@ -133,6 +135,7 @@ impl G2Node {
             Self::Inactive => "Inactive",
             Self::SearchInput => "SearchInput",
             Self::ActionMenuOverlay => "ActionMenuOverlay",
+            Self::InlinePromptOverlay => "InlinePromptOverlay",
             Self::SettingsNav => "SettingsNav",
             Self::SettingsTextEdit => "SettingsTextEdit",
             Self::HotkeyCapture => "HotkeyCapture",

@@ -30,7 +30,10 @@ pub fn assert_product_invariants(s: &ProductState, context: &str) {
         | G1Node::SearchFavorites
         | G1Node::SearchExt => {
             assert!(
-                matches!(s.g2, G2Node::SearchInput | G2Node::ActionMenuOverlay),
+                matches!(
+                    s.g2,
+                    G2Node::SearchInput | G2Node::ActionMenuOverlay | G2Node::InlinePromptOverlay
+                ),
                 "{context}: Law1 violated: Search modal {:?} paired with invalid G2 {:?}",
                 s.g1,
                 s.g2

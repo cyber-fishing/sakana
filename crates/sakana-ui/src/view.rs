@@ -6,7 +6,7 @@ use rune::tok::TextStyle;
 use rune::{
     Color, Cx, El, KeyEvent, SurfaceFit, SystemMaterial, Tx, col, el, row, spacer, text, text_input,
 };
-use sakana_core::{ActionMenuModel, SettingsModel, SettingsRow};
+use sakana_core::{ActionMenuModel, InlinePromptModel, SettingsModel, SettingsRow};
 use sakana_protocol::{
     ResultAccessory, ResultIcon, ResultPresentation, ResultPreview, SettingKind, SettingValue,
     WakeWidget,
@@ -44,7 +44,9 @@ pub fn launcher_view(s: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
         .border(1.0, p.border)
         .child(content);
 
-    if let Some(menu) = s.action_menu_model() {
+    if let Some(prompt) = s.inline_prompt_model() {
+        shell = shell.child(inline_prompt_overlay(s, &prompt, &p));
+    } else if let Some(menu) = s.action_menu_model() {
         shell = shell.child(action_menu_overlay(&menu, &p));
     }
 
@@ -426,7 +428,77 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::BLACK.alpha(if p.dark { 0.38 } else { 0.16 }))
         .center()
-        .on_press(|_st: &mut LauncherState, _tx: &mut Tx| {})
+        .on_press(|_st: &mut LauncherState, tx: &mut Tx| {
+            tx.blur();
+        })
+        .child(card)
+}
+
+fn inline_prompt_overlay(s: &LauncherState, prompt: &InlinePromptModel, p: &Palette) -> El {
+    let input = text_input(&s.prompt_edit, FONT_BODY)
+        .key("inline-prompt-input")
+        .label(prompt.title.as_ref())
+        .single_line()
+        .grow(1.0)
+        .color(p.text)
+        .placeholder(prompt.placeholder.as_ref(), p.text_muted)
+        .on_edit(|st: &mut LauncherState| &mut st.prompt_edit)
+        .on_input_key(|st: &mut LauncherState, ev: &KeyEvent, tx: &mut Tx| {
+            st.handle_input_key(ev, tx)
+        })
+        .on_submit(|st: &mut LauncherState, tx: &mut Tx| st.on_submit(tx));
+
+    let input_box = row()
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .radius(8.0)
+        .center_y()
+        .fill(p.preview_bg)
+        .border(1.0, p.selection_border)
+        .child(input);
+
+    let card = col()
+        .key("inline-prompt")
+        .role("dialog")
+        .label("行内输入")
+        .w(360.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(p.surface_elevated)
+        .border(1.0, p.border)
+        .child(
+            col()
+                .gap(2.0)
+                .child(text(prompt.title.as_ref()).font(FONT_TITLE).color(p.text))
+                .child(
+                    text(prompt.item_title.as_ref())
+                        .font(FONT_SUB)
+                        .color(p.text_muted)
+                        .single_line()
+                        .elide_middle(),
+                ),
+        )
+        .child(input_box)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(spacer())
+                .child(keycap("↵ 保存", p))
+                .child(keycap("Esc 取消", p)),
+        );
+
+    el().key("inline-prompt-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(if p.dark { 0.42 } else { 0.18 }))
+        .center()
+        .on_press(|st: &mut LauncherState, tx: &mut Tx| {
+            st.prompt_edit.focused = true;
+            tx.focus("inline-prompt-input", false);
+        })
         .child(card)
 }
 

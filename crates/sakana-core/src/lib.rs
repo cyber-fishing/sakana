@@ -18,7 +18,7 @@ mod usage;
 pub use effects::CoreEffect;
 pub use event::{ActivationTicket, CoreEvent, HostEvent, QueryTicket};
 pub use registry::{ModuleRegistry, RegistryError};
-pub use session::{ActionMenuState, SessionId, SessionState};
+pub use session::{ActionMenuState, InlinePromptState, SessionId, SessionState};
 pub use settings::{
     ApplyHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HOTKEY, KEY_START_ON_BOOT,
     NotifyDndMode, OpenPath, SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
@@ -682,12 +682,13 @@ impl Core {
                 s.active_module = module_id.clone();
             }
             // 输入变化立即清空——stale 结果永不可激活;
-            // 动作菜单引用旧选中项的动作快照,一并关闭。
+            // 动作菜单与行内输入浮层引用旧选中项的快照,一并关闭。
             s.generation += 1;
             s.results.clear();
             s.selected = None;
             s.error = None;
             s.action_menu = None;
+            s.inline_prompt = None;
         }
         self.run_query_with(module_id, query);
     }
@@ -787,7 +788,7 @@ impl Core {
         let opened = self
             .session
             .as_ref()
-            .is_some_and(|s| s.action_menu.is_some());
+            .is_some_and(|s| s.action_menu.is_some() || s.inline_prompt.is_some());
         if opened {
             return;
         }
@@ -883,6 +884,82 @@ impl Core {
                 .collect(),
             selected: menu.selected,
         })
+    }
+
+    // ------------------------------------------------------------------
+    // 协议级单行行内输入浮层（G2::InlinePromptOverlay，例如修改别名）
+    // ------------------------------------------------------------------
+
+    pub fn in_inline_prompt(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.inline_prompt.is_some())
+    }
+
+    pub fn inline_prompt_model(&self) -> Option<InlinePromptModel> {
+        let prompt = self.session.as_ref()?.inline_prompt.as_ref()?;
+        Some(InlinePromptModel {
+            item_title: prompt.item_title.clone(),
+            title: prompt.title.clone(),
+            placeholder: prompt.placeholder.clone(),
+            initial_value: prompt.initial_value.clone(),
+        })
+    }
+
+    pub fn cancel_inline_prompt(&mut self) {
+        if let Some(s) = self.session.as_mut()
+            && s.inline_prompt.take().is_some()
+        {
+            self.graph_trace.record(TransitionEntry {
+                subgraph: SubgraphId::G2FocusOverlay,
+                actor: "user".to_owned(),
+                from_node: G2Node::InlinePromptOverlay.node_id().to_owned(),
+                action: "prompt_cancel".to_owned(),
+                to_node: G2Node::SearchInput.node_id().to_owned(),
+                outcome: TransitionOutcome::Allowed,
+                effects: Vec::new(),
+            });
+        }
+    }
+
+    pub fn submit_inline_prompt(&mut self, text: String) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.activation_in_flight {
+            return;
+        }
+        let Some(prompt) = s.inline_prompt.take() else {
+            return;
+        };
+        let ticket = ActivationTicket {
+            session_id: s.id,
+            module_id: s.active_module.clone(),
+            module_epoch: self.registry.epoch(&s.active_module).unwrap_or(0),
+        };
+        let Some(module) = self.registry.module_mut(&ticket.module_id) else {
+            return;
+        };
+        s.activation_in_flight = true;
+        s.pending_activation_item = Some((prompt.item.clone(), prompt.item_title.clone()));
+        self.graph_trace.record(TransitionEntry {
+            subgraph: SubgraphId::G2FocusOverlay,
+            actor: "user".to_owned(),
+            from_node: G2Node::InlinePromptOverlay.node_id().to_owned(),
+            action: "prompt_submit".to_owned(),
+            to_node: G2Node::SearchInput.node_id().to_owned(),
+            outcome: TransitionOutcome::Allowed,
+            effects: vec![
+                StoreOp::new(StoreAccess::Write, StoreId::S4Clipboard),
+                StoreOp::new(StoreAccess::Write, StoreId::S5Favorites),
+            ],
+        });
+        let fut = module.submit_prompt(&prompt.item, prompt.submit_action, text);
+        let tx = self.event_tx.clone();
+        self.spawner.spawn(Box::pin(async move {
+            let outcome = fut.await;
+            let _ = tx.unbounded_send(CoreEvent::ActivationCompleted { ticket, outcome });
+        }));
     }
 
     // ------------------------------------------------------------------
@@ -1065,7 +1142,9 @@ impl Core {
         let Some(module) = self.registry.module_mut(&ticket.module_id) else {
             return;
         };
+        let item_title = module.present(&item).title;
         s.activation_in_flight = true;
+        s.pending_activation_item = Some((item.clone(), item_title));
         let fut = module.activate(&item, action);
         let tx = self.event_tx.clone();
         self.spawner.spawn(Box::pin(async move {
@@ -1140,9 +1219,9 @@ impl Core {
         // 无论结果空满、成功失败,这都是一次"提交":视图的保持
         // 绘制到此为止,换画新状态。
         s.results_pending = false;
-        // 结果集在菜单打开期间被替换:菜单的动作快照属于旧选中项,
-        // 继续用会把旧动作打到新结果上——关掉。
+        // 结果集在菜单/行内输入打开期间被替换:旧快照作废——关掉。
         s.action_menu = None;
+        s.inline_prompt = None;
         true
     }
 
@@ -1163,6 +1242,7 @@ impl Core {
             return false;
         }
         s.activation_in_flight = false;
+        let pending_item = s.pending_activation_item.take();
         // epoch 失配(模块 reload 换过实例):处置是旧实例激活的意图,
         // 不落到当前实例上;flag 已复位、usage 已记录(§96 三元绑定)。
         let current_epoch = self.registry.epoch(&ticket.module_id).unwrap_or(u64::MAX);
@@ -1171,7 +1251,28 @@ impl Core {
         }
         match &outcome.status {
             OutcomeStatus::Success => {
-                if outcome.session == SessionDisposition::Close {
+                if let Some(prompt) = outcome.prompt {
+                    if let Some((item, item_title)) = pending_item {
+                        s.action_menu = None;
+                        s.inline_prompt = Some(InlinePromptState {
+                            item,
+                            item_title,
+                            title: prompt.title,
+                            placeholder: prompt.placeholder,
+                            initial_value: prompt.initial_value,
+                            submit_action: prompt.submit_action,
+                        });
+                        self.graph_trace.record(TransitionEntry {
+                            subgraph: SubgraphId::G2FocusOverlay,
+                            actor: format!("module:{}", ticket.module_id),
+                            from_node: G2Node::SearchInput.node_id().to_owned(),
+                            action: "open_inline_prompt".to_owned(),
+                            to_node: G2Node::InlinePromptOverlay.node_id().to_owned(),
+                            outcome: TransitionOutcome::Allowed,
+                            effects: vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+                        });
+                    }
+                } else if outcome.session == SessionDisposition::Close {
                     self.close_session();
                     if outcome.post_close == PostCloseAction::Paste {
                         self.effects.push(CoreEffect::PasteToPreviousApp);
@@ -1260,6 +1361,8 @@ impl Core {
             G2Node::Inactive
         } else if self.settings_view.is_some() {
             G2Node::SettingsNav
+        } else if self.in_inline_prompt() {
+            G2Node::InlinePromptOverlay
         } else if self.in_action_menu() {
             G2Node::ActionMenuOverlay
         } else if self.session.is_some() {
@@ -1382,6 +1485,15 @@ pub struct ActionMenuRow {
     pub label: Arc<str>,
     /// 预格式化的快捷键提示(如 "Ctrl+Enter");模块未给则为 None。
     pub shortcut: Option<String>,
+}
+
+/// 协议级单行行内输入浮层的 UI 模型（Core 出模型，UI 只渲染）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlinePromptModel {
+    pub item_title: Arc<str>,
+    pub title: Arc<str>,
+    pub placeholder: Arc<str>,
+    pub initial_value: String,
 }
 
 /// `module.<id>.<rest>` → ModuleId。

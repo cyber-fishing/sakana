@@ -18,6 +18,20 @@ pub trait LauncherModule: Module {
     fn actions(&self, item: &ModuleItem) -> Vec<ActionDescriptor>;
 
     fn activate(&mut self, item: &ModuleItem, action: ActionId) -> ActivationFuture;
+
+    /// 提交行内单行输入浮层的值（仅对声明返回 `ModuleOutcome::open_prompt` 的模块生效）。
+    fn submit_prompt(
+        &mut self,
+        _item: &ModuleItem,
+        _action: ActionId,
+        _text: String,
+    ) -> ActivationFuture {
+        Box::pin(async {
+            ModuleOutcome::failed(ModuleError::InvalidState(
+                "当前模块不支持行内输入提交".into(),
+            ))
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

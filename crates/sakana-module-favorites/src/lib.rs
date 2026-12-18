@@ -20,6 +20,7 @@ use std::time::SystemTime;
 
 const ACTION_SECONDARY: ActionId = ActionId(1);
 const ACTION_UNPIN: ActionId = ActionId(2);
+const ACTION_EDIT_ALIAS: ActionId = ActionId(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FavSource {
@@ -63,6 +64,7 @@ struct CacheSnapshot {
     fav_dir: PathBuf,
     home_dir: Option<PathBuf>,
     custom_file_path: PathBuf,
+    pinned_rev: u64,
     pinned_mtime: Option<SystemTime>,
     custom_mtime: Option<SystemTime>,
     browser_fp: Vec<(PathBuf, Option<SystemTime>)>,
@@ -71,13 +73,18 @@ struct CacheSnapshot {
 
 impl CacheSnapshot {
     fn refresh_if_needed(&mut self) -> Arc<Vec<Arc<FavoriteEntry>>> {
+        let p_rev = favorites_store::pinned_revision();
         let p_mtime = file_mtime(&pinned_path(&self.fav_dir));
         let c_mtime = file_mtime(&custom_path(&self.fav_dir));
         let b_paths: Vec<PathBuf> = self.browser_fp.iter().map(|(p, _)| p.clone()).collect();
         let b_changed =
             self.entries.is_empty() || browsers::fingerprint(&b_paths) != self.browser_fp;
 
-        if !b_changed && p_mtime == self.pinned_mtime && c_mtime == self.custom_mtime {
+        if !b_changed
+            && p_rev == self.pinned_rev
+            && p_mtime == self.pinned_mtime
+            && c_mtime == self.custom_mtime
+        {
             return Arc::clone(&self.entries);
         }
 
@@ -155,6 +162,7 @@ impl CacheSnapshot {
             }
         }
 
+        self.pinned_rev = p_rev;
         self.pinned_mtime = p_mtime;
         self.custom_mtime = c_mtime;
         self.entries = Arc::new(list);
@@ -403,19 +411,31 @@ impl LauncherModule for FavoritesModule {
         pres.badges.push(ResultBadge {
             text: Arc::from(entry.source.badge_label()),
         });
-        if let Some(alias) = &entry.alias {
-            pres.accessory = Some(ResultAccessory::Shortcut(Arc::from(alias.as_str())));
+        if let Some(alias) = entry.alias.as_deref().filter(|s| !s.is_empty()) {
+            pres.accessory = Some(ResultAccessory::Shortcut(Arc::from(format!("#{alias}"))));
         }
+
+        let alias_meta = entry
+            .alias
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|a| (Arc::from("别名"), Arc::from(a)));
 
         // 仅片段/图片/文件类收藏附带多模态右侧预览，普通网页书签保持极简。
         pres.preview = match entry.kind {
-            FavoriteKind::Snippet => Some(ResultPreview::Text {
-                content: Arc::from(entry.target.as_str()),
-                metadata: vec![
+            FavoriteKind::Snippet => {
+                let mut metadata = vec![
                     (Arc::from("来源"), Arc::from(entry.source.badge_label())),
                     (Arc::from("类型"), Arc::from("常用片段")),
-                ],
-            }),
+                ];
+                if let Some(m) = alias_meta {
+                    metadata.push(m);
+                }
+                Some(ResultPreview::Text {
+                    content: Arc::from(entry.target.as_str()),
+                    metadata,
+                })
+            }
             FavoriteKind::Image => {
                 let (w, h, sz) = entry.image_dims.unwrap_or((0, 0, 0));
                 let thumb = entry.image_path.as_deref().and_then(|p| {
@@ -426,6 +446,13 @@ impl LauncherModule for FavoritesModule {
                     let (tw, th) = rgba.dimensions();
                     Some(IconImage::new(Arc::from(rgba.into_raw()), tw, th))
                 });
+                let mut metadata = vec![
+                    (Arc::from("来源"), Arc::from("置顶图片")),
+                    (Arc::from("尺寸"), Arc::from(format!("{w}×{h}"))),
+                ];
+                if let Some(m) = alias_meta {
+                    metadata.push(m);
+                }
                 Some(ResultPreview::Image {
                     path: entry
                         .image_path
@@ -436,20 +463,23 @@ impl LauncherModule for FavoritesModule {
                     width: w,
                     height: h,
                     file_size: sz,
-                    metadata: vec![
-                        (Arc::from("来源"), Arc::from("置顶图片")),
-                        (Arc::from("尺寸"), Arc::from(format!("{w}×{h}"))),
-                    ],
+                    metadata,
                 })
             }
-            FavoriteKind::Files => Some(ResultPreview::FileList {
-                paths: entry
-                    .file_paths
-                    .iter()
-                    .map(|p| Arc::from(p.as_str()))
-                    .collect(),
-                metadata: vec![(Arc::from("来源"), Arc::from("置顶文件"))],
-            }),
+            FavoriteKind::Files => {
+                let mut metadata = vec![(Arc::from("来源"), Arc::from("置顶文件"))];
+                if let Some(m) = alias_meta {
+                    metadata.push(m);
+                }
+                Some(ResultPreview::FileList {
+                    paths: entry
+                        .file_paths
+                        .iter()
+                        .map(|p| Arc::from(p.as_str()))
+                        .collect(),
+                    metadata,
+                })
+            }
             FavoriteKind::Url | FavoriteKind::Path => None,
         };
         pres
@@ -487,6 +517,15 @@ impl LauncherModule for FavoritesModule {
         };
         if entry.pinned_id.is_some() {
             actions.push(ActionDescriptor {
+                id: ACTION_EDIT_ALIAS,
+                label: if entry.alias.is_some() {
+                    "修改 / 清除别名".into()
+                } else {
+                    "设置别名".into()
+                },
+                shortcut: None,
+            });
+            actions.push(ActionDescriptor {
                 id: ACTION_UNPIN,
                 label: "移出收藏夹".into(),
                 shortcut: None,
@@ -507,6 +546,19 @@ impl LauncherModule for FavoritesModule {
             let Some(entry) = entry else {
                 return ModuleOutcome::failed(ModuleError::InvalidState("无效收藏项".into()));
             };
+            if action == ACTION_EDIT_ALIAS {
+                if entry.pinned_id.is_some() {
+                    return ModuleOutcome::open_prompt(PromptRequest {
+                        title: Arc::from("设置收藏别名"),
+                        placeholder: Arc::from("输入检索别名（留空并回车可清除）"),
+                        initial_value: entry.alias.clone().unwrap_or_default(),
+                        submit_action: ACTION_EDIT_ALIAS,
+                    });
+                }
+                return ModuleOutcome::failed(ModuleError::InvalidState(
+                    "仅置顶收藏项支持行内修改别名".into(),
+                ));
+            }
             if action == ACTION_UNPIN {
                 if let Some(pin_id) = &entry.pinned_id {
                     match favorites_store::remove_pinned(&fav_dir, pin_id) {
@@ -567,6 +619,40 @@ impl LauncherModule for FavoritesModule {
                         Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
                     }
                 }
+            }
+        })
+    }
+
+    fn submit_prompt(
+        &mut self,
+        item: &ModuleItem,
+        action: ActionId,
+        text: String,
+    ) -> ActivationFuture {
+        let entry = item.downcast_ref::<Arc<FavoriteEntry>>().cloned();
+        let fav_dir = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fav_dir
+            .clone();
+        Box::pin(async move {
+            let Some(entry) = entry else {
+                return ModuleOutcome::failed(ModuleError::InvalidState("无效收藏项".into()));
+            };
+            if action != ACTION_EDIT_ALIAS {
+                return ModuleOutcome::failed(ModuleError::InvalidState(
+                    "不支持的行内输入动作".into(),
+                ));
+            }
+            let Some(pin_id) = entry.pinned_id.as_deref() else {
+                return ModuleOutcome::failed(ModuleError::InvalidState(
+                    "仅置顶收藏项支持行内修改别名".into(),
+                ));
+            };
+            match favorites_store::update_pinned_alias(&fav_dir, pin_id, Some(text)) {
+                Ok(_) => ModuleOutcome::keep_open_and_refresh(),
+                Err(e) => ModuleOutcome::failed(ModuleError::Io(e.to_string())),
             }
         })
     }
@@ -660,7 +746,7 @@ alias = "doc"
         .unwrap();
         assert_eq!(all.items.len(), 3);
 
-        // 按别名搜索置顶片段
+        // 按别名搜索置顶片段并支持行内修改别名
         let mail = futures::executor::block_on(module.query(QueryContext {
             query: "mail".into(),
             result_limit: 10,
@@ -668,6 +754,29 @@ alias = "doc"
         .unwrap();
         assert_eq!(mail.items.len(), 1);
         assert!(module.present(&mail.items[0]).preview.is_some());
+
+        let prompt_out =
+            futures::executor::block_on(module.activate(&mail.items[0], ACTION_EDIT_ALIAS));
+        let prompt = prompt_out.prompt.expect("应返回收藏别名 PromptRequest");
+        assert_eq!(prompt.initial_value, "mail");
+
+        let submit_out = futures::executor::block_on(module.submit_prompt(
+            &mail.items[0],
+            ACTION_EDIT_ALIAS,
+            "workmail".into(),
+        ));
+        assert!(submit_out.refresh_query);
+
+        let renamed = futures::executor::block_on(module.query(QueryContext {
+            query: "workmail".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(renamed.items.len(), 1);
+        assert!(matches!(
+            module.present(&renamed.items[0]).accessory,
+            Some(ResultAccessory::Shortcut(ref s)) if s.as_ref() == "#workmail"
+        ));
 
         // 按域名搜索浏览器书签
         let gh = futures::executor::block_on(module.query(QueryContext {

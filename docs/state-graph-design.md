@@ -24,8 +24,8 @@
 
 | 代号 | 数据真源 | 唯一所有者 | 允许写入的活跃节点 | 明确禁止写入的节点 |
 | --- | --- | --- | --- | --- |
-| `S1` | 搜索会话内存态（`SessionState`） | `sakana-core` | `SearchApp` / `SearchClipboard` / `SearchFavorites` / `SearchExt` 且 `G2 == SearchInput` | `Hidden`、`Settings`、`ActionMenuOverlay`、`ImeCancelledDrain` |
-| `S2` | 设置真源（`settings.tsv`、热键、触发词） | `sakana-core::SettingsHost` | UI 侧仅限 `G1 == Settings`（`SettingsNav` / `SettingsTextEdit` / `HotkeyCapture`） | `Hidden`、全部 `Search*`、`ActionMenuOverlay` |
+| `S1` | 搜索会话内存态（`SessionState`） | `sakana-core` | `SearchApp` / `SearchClipboard` / `SearchFavorites` / `SearchExt` 且 `G2 == SearchInput` | `Hidden`、`Settings`、`ActionMenuOverlay`、`InlinePromptOverlay`、`ImeCancelledDrain` |
+| `S2` | 设置真源（`settings.tsv`、热键、触发词） | `sakana-core::SettingsHost` | UI 侧仅限 `G1 == Settings`（`SettingsNav` / `SettingsTextEdit` / `HotkeyCapture`） | `Hidden`、全部 `Search*`、`ActionMenuOverlay`、`InlinePromptOverlay` |
 | `S3` | 使用频率与近期排序（`usage.tsv`） | `sakana-core::UsageStore` | 仅限确认激活结果边 | `Hidden`、`Settings` |
 | `S4` | 长时间多模态剪贴板库（`clipboard.sqlite` + 媒体文件） | `sakana-module-clipboard` | 后台 `G4::Capturing` / `ThumbSubprocess`；用户侧仅限 `G1 == SearchClipboard` | `SearchApp`、`SearchFavorites`、`SearchExt`、`Settings` |
 | `S5` | 统一收藏夹（`favorites/*.toml` + 浏览器书签） | `sakana-util-common` / `sakana-module-favorites` | 仅限 `SearchClipboard`（置顶同步）与 `SearchFavorites`（管理）；浏览器书签严格只读 | `SearchApp`、`SearchExt`、`Settings` |
@@ -100,6 +100,7 @@ flowchart TD
     Inactive["Inactive (窗口未聚焦)\n状态: 面板隐藏，不接收窗口内键盘与指针事件\n数据: none"]
     SearchInput["SearchInput (搜索输入聚焦)\n状态: 搜索框聚焦，允许打字/上下选行/Enter/Tab/Esc/Cmd+,\n数据: read:S1, write:S1"]
     ActionMenuOverlay["ActionMenuOverlay (动作菜单模态浮层)\n状态: 阻断搜索输入与背景列表点击，仅允许菜单上下/Enter/Esc/Tab\n数据: read:S1, async:S6"]
+    InlinePromptOverlay["InlinePromptOverlay (行内单行输入浮层)\n状态: 阻断搜索输入与背景列表点击，聚焦协议级单行输入框，仅允许编辑/Enter提交/Esc取消\n数据: read:S1, write:S4, write:S5, async:S6"]
     SettingsNav["SettingsNav (设置列表导航)\n状态: 设置页列表聚焦，允许 Up/Down/Enter/Left/Right/Esc\n数据: read:S2, write:S2"]
     SettingsTextEdit["SettingsTextEdit (设置行内文本编辑)\n状态: 行内输入框聚焦，阻断列表上下导航，仅允许输入/Enter提交/Esc取消\n数据: read:S2, write:S2"]
     HotkeyCapture["HotkeyCapture (全局热键录制态)\n状态: 捕获下一组带修饰键热键，阻断所有常规输入与导航\n数据: read:S2, write:S2"]
@@ -107,14 +108,22 @@ flowchart TD
     Inactive -->|"focus_settings [G1==Settings]"| SettingsNav
     SearchInput -->|"type_or_nav / write:S1"| SearchInput
     SearchInput -->|"open_action_menu [has_actions] / read:S1"| ActionMenuOverlay
+    SearchInput -->|"open_inline_prompt [prompt_outcome] / read:S1"| InlinePromptOverlay
     SearchInput -->|"open_settings [cmd_comma]"| SettingsNav
     SearchInput -->|"deactivate [hide_or_blur]"| Inactive
     ActionMenuOverlay -->|"menu_nav / read:S1"| ActionMenuOverlay
     ActionMenuOverlay -->|"menu_activate [keep_open] / async:S6"| SearchInput
     ActionMenuOverlay -->|"menu_activate [close_session] / async:S6"| Inactive
+    ActionMenuOverlay -->|"menu_activate [open_prompt] / read:S1"| InlinePromptOverlay
     ActionMenuOverlay -->|"menu_close [esc_or_tab]"| SearchInput
     ActionMenuOverlay -->|"open_settings [cmd_comma]"| SettingsNav
     ActionMenuOverlay -->|"deactivate [hide_or_blur]"| Inactive
+    InlinePromptOverlay -->|"prompt_edit"| InlinePromptOverlay
+    InlinePromptOverlay -->|"prompt_submit [keep_open_refresh] / write:S4, write:S5"| SearchInput
+    InlinePromptOverlay -->|"prompt_submit [close_session] / async:S6"| Inactive
+    InlinePromptOverlay -->|"prompt_cancel [esc]"| SearchInput
+    InlinePromptOverlay -->|"open_settings [cmd_comma]"| SettingsNav
+    InlinePromptOverlay -->|"deactivate [hide_or_blur]"| Inactive
     SettingsNav -->|"settings_nav_or_toggle / write:S2"| SettingsNav
     SettingsNav -->|"begin_inline_edit [string_or_int_row] / read:S2"| SettingsTextEdit
     SettingsNav -->|"begin_hotkey_capture [hotkey_row] / read:S2"| HotkeyCapture

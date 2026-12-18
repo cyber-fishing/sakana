@@ -92,8 +92,21 @@ impl LauncherModule for MockModule {
             },
         ]
     }
-    fn activate(&mut self, _: &ModuleItem, _: ActionId) -> ActivationFuture {
+    fn activate(&mut self, _: &ModuleItem, action: ActionId) -> ActivationFuture {
+        if action == ActionId(1) {
+            return Box::pin(async {
+                ModuleOutcome::open_prompt(PromptRequest {
+                    title: Arc::from("设置别名"),
+                    placeholder: Arc::from("输入别名"),
+                    initial_value: "init".into(),
+                    submit_action: ActionId(1),
+                })
+            });
+        }
         Box::pin(async { ModuleOutcome::success(SessionDisposition::Close, None) })
+    }
+    fn submit_prompt(&mut self, _: &ModuleItem, _: ActionId, _: String) -> ActivationFuture {
+        Box::pin(async { ModuleOutcome::keep_open_and_refresh() })
     }
 }
 
@@ -239,6 +252,38 @@ fn headless_clipboard_modal_shows_badge_split_preview_and_action_menu() {
             .iter()
             .any(|(_, n)| n.role() == rune::a11y::Role::Dialog && n.label() == Some("动作菜单"))
     );
+
+    // 选中次级动作触发协议级 InlinePromptOverlay（聚焦独立输入框且阻断背景搜索输入）
+    rt.update(|s, tx| {
+        s.handle_input_key(&KeyEvent::from(Key::Down), tx);
+        s.handle_input_key(&KeyEvent::from(Key::Enter), tx);
+    });
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    rt.frame(0.15);
+    assert!(rt.find("inline-prompt").is_some());
+    assert!(rt.find("inline-prompt-input").is_some());
+    assert!(!rt.state.query.focused);
+    assert!(rt.state.prompt_edit.focused);
+    let prompt_tree = rt.accessibility_tree();
+    assert!(
+        prompt_tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == rune::a11y::Role::Dialog && n.label() == Some("行内输入"))
+    );
+
+    // Esc 退出 InlinePromptOverlay 恢复 SearchInput 焦点
+    rt.update(|s, tx| {
+        s.handle_input_key(&KeyEvent::from(Key::Escape), tx);
+    });
+    rt.frame(0.18);
+    assert!(rt.find("inline-prompt").is_none());
+    assert!(rt.state.query.focused);
 
     // 打开设置页后渲染设置行，且休息态清空图标缓存
     rt.update(|s, tx| {

@@ -1,5 +1,15 @@
 use crate::action::ActionId;
 use crate::error::ModuleError;
+use std::sync::Arc;
+
+/// 协议级单行行内输入请求（如设置剪贴板/收藏夹别名），由 Core 路由至 `G2::InlinePromptOverlay`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRequest {
+    pub title: Arc<str>,
+    pub placeholder: Arc<str>,
+    pub initial_value: String,
+    pub submit_action: ActionId,
+}
 
 /// ModuleOutcome：Module 不直接操控窗口，只声明意图，由 Core 统一裁决。
 #[derive(Clone, Debug)]
@@ -11,6 +21,8 @@ pub struct ModuleOutcome {
     pub post_close: PostCloseAction,
     /// 在 `SessionDisposition::KeepOpen` 时请求 Core 重新查询当前输入（如收藏/删除条目后即时刷新）。
     pub refresh_query: bool,
+    /// 在 `SessionDisposition::KeepOpen` 时请求 Core 打开单行行内输入浮层（如设置别名）。
+    pub prompt: Option<PromptRequest>,
 }
 
 impl ModuleOutcome {
@@ -21,6 +33,7 @@ impl ModuleOutcome {
             usage,
             post_close: PostCloseAction::None,
             refresh_query: false,
+            prompt: None,
         }
     }
 
@@ -31,6 +44,7 @@ impl ModuleOutcome {
             usage,
             post_close: PostCloseAction::Paste,
             refresh_query: false,
+            prompt: None,
         }
     }
 
@@ -41,6 +55,18 @@ impl ModuleOutcome {
             usage: None,
             post_close: PostCloseAction::None,
             refresh_query: true,
+            prompt: None,
+        }
+    }
+
+    pub fn open_prompt(prompt: PromptRequest) -> Self {
+        Self {
+            status: OutcomeStatus::Success,
+            session: SessionDisposition::KeepOpen,
+            usage: None,
+            post_close: PostCloseAction::None,
+            refresh_query: false,
+            prompt: Some(prompt),
         }
     }
 
@@ -52,6 +78,7 @@ impl ModuleOutcome {
             usage: None,
             post_close: PostCloseAction::None,
             refresh_query: false,
+            prompt: None,
         }
     }
 }

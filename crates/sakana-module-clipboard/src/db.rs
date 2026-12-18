@@ -226,6 +226,57 @@ impl ClipboardDb {
         Ok(out)
     }
 
+    /// 全库多词 SQLite 检索（突破内存最近 600 条窗口，覆盖 content / alias / file_paths）。
+    ///
+    /// - 全部词元经 `ESCAPE '\'` 字面转义并参数绑定，杜绝 LIKE 通配符滥用与注入；
+    /// - 收藏项与近期项优先排序，支持按类型与链接前缀筛选。
+    pub fn search_full_db(
+        &self,
+        kind_filter: Option<ClipKind>,
+        only_links: bool,
+        tokens: &[String],
+        limit: usize,
+    ) -> Result<Vec<ClipRecord>, String> {
+        let cap = limit.max(1) as i64;
+        let mut sql = String::from(
+            "SELECT id, kind, content, content_hash, image_path, preview_path, icon_path,
+                    file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at
+             FROM clipboard_history
+             WHERE 1 = 1",
+        );
+        let mut owned_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(k) = kind_filter {
+            sql.push_str(" AND kind = ?");
+            owned_params.push(rusqlite::types::Value::Text(k.as_str().to_owned()));
+        }
+        if only_links {
+            sql.push_str(
+                " AND (LOWER(content) LIKE 'http://%' OR LOWER(content) LIKE 'https://%')",
+            );
+        }
+        for token in tokens.iter().filter(|t| !t.is_empty()).take(8) {
+            let pattern = format!("%{}%", escape_like_literal(&token.to_lowercase()));
+            sql.push_str(
+                " AND (LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(alias, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(file_paths, '')) LIKE ? ESCAPE '\\')",
+            );
+            owned_params.push(rusqlite::types::Value::Text(pattern.clone()));
+            owned_params.push(rusqlite::types::Value::Text(pattern.clone()));
+            owned_params.push(rusqlite::types::Value::Text(pattern));
+        }
+        sql.push_str(" ORDER BY is_favorite DESC, updated_at DESC LIMIT ?");
+        owned_params.push(rusqlite::types::Value::Integer(cap));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(owned_params), row_to_record)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            out.push(row);
+        }
+        Ok(out)
+    }
+
     pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<(), String> {
         self.conn
             .execute(
@@ -233,6 +284,48 @@ impl ClipboardDb {
                 params![if favorite { 1i64 } else { 0i64 }, id],
             )
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 设置或清除单条记录的别名（空白串自动归一为 `None`）。
+    pub fn update_alias(&self, id: &str, alias: Option<&str>) -> Result<(), String> {
+        let normalized = alias.map(str::trim).filter(|s| !s.is_empty());
+        self.conn
+            .execute(
+                "UPDATE clipboard_history SET alias = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 从共享 `favorites/pinned.toml` 反向对齐置顶状态与别名（保证 Favorites → Clipboard 双向一致）。
+    pub fn sync_from_pinned(&self, pinned: &[(String, Option<String>)]) -> Result<(), String> {
+        let pinned_ids: std::collections::HashSet<&str> =
+            pinned.iter().map(|(id, _)| id.as_str()).collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM clipboard_history WHERE is_favorite = 1")
+            .map_err(|e| e.to_string())?;
+        let current_favs: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for fav_id in current_favs {
+            if !pinned_ids.contains(fav_id.as_str()) {
+                let _ = self.set_favorite(&fav_id, false);
+            }
+        }
+        for (id, alias) in pinned {
+            let normalized = alias.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let _ = self.conn.execute(
+                "UPDATE clipboard_history SET is_favorite = 1, alias = ?1 WHERE id = ?2",
+                params![normalized, id],
+            );
+        }
         Ok(())
     }
 
@@ -345,6 +438,20 @@ impl ClipboardDb {
     }
 }
 
+fn escape_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
     let kind_str: String = row.get(1)?;
     let files_json: Option<String> = row.get(7)?;
@@ -443,6 +550,71 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().any(|r| r.id == "fav"));
         assert!(rows.iter().any(|r| r.id == "r4"));
+    }
+
+    #[test]
+    fn search_full_db_finds_entries_beyond_600_and_escapes_like_wildcards() {
+        let db = ClipboardDb::open_in_memory().unwrap();
+        let mut old_rec = text_rec(
+            "ancient-1",
+            "100% real_target_value \\ backslash",
+            "h-ancient",
+            100,
+            false,
+        );
+        old_rec.alias = Some("my-secret-alias".into());
+        db.upsert_dedup(&old_rec).unwrap();
+
+        // 再插入 700 条新记录把 ancient-1 挤出最近 600 条窗口
+        for i in 0..700 {
+            db.upsert_dedup(&text_rec(
+                &format!("new-{i}"),
+                &format!("ordinary filler line {i}"),
+                &format!("h-new-{i}"),
+                1_000 + i,
+                false,
+            ))
+            .unwrap();
+        }
+
+        // 1) 按原文与别名全库检索都能命中第 1 条
+        let by_text = db
+            .search_full_db(
+                Some(ClipKind::Text),
+                false,
+                &["100%".into(), "real_target".into()],
+                20,
+            )
+            .unwrap();
+        assert_eq!(by_text.len(), 1);
+        assert_eq!(by_text[0].id, "ancient-1");
+
+        let by_alias = db
+            .search_full_db(None, false, &["my-secret-alias".into()], 20)
+            .unwrap();
+        assert_eq!(by_alias.len(), 1);
+        assert_eq!(by_alias[0].id, "ancient-1");
+
+        // 2) LIKE 通配符 `%` 不得误匹配所有普通记录
+        let pct_only = db
+            .search_full_db(None, false, &["100%".into()], 20)
+            .unwrap();
+        assert_eq!(pct_only.len(), 1);
+        assert_eq!(pct_only[0].id, "ancient-1");
+
+        // 3) update_alias 修改与清空别名即时可检索
+        db.update_alias("ancient-1", Some("  prod-key  ")).unwrap();
+        let renamed = db
+            .search_full_db(None, false, &["prod-key".into()], 20)
+            .unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].alias.as_deref(), Some("prod-key"));
+
+        db.update_alias("ancient-1", Some("   ")).unwrap();
+        let cleared = db
+            .search_full_db(None, false, &["prod-key".into()], 20)
+            .unwrap();
+        assert!(cleared.is_empty());
     }
 
     #[test]
