@@ -8,8 +8,9 @@
 
 use futures::future::BoxFuture;
 use rune::{
-    Align, App, AppHandle, AppSpec, DisplayTarget, OverlayPlacement, PowerEvent, ScreenEdge, Tray,
-    TrayEvent, TrayIcon, TrayItem, TraySpec, WideColorDepth, WindowSpec,
+    Align, App, AppHandle, AppSpec, DisplayTarget, OverlayPlacement, PowerEvent, ScreenEdge,
+    Shortcut, ShortcutError, ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    WideColorDepth, WindowSpec,
 };
 use sakana_core::{
     Core, CoreConfig, CoreEffect, CoreEvent, HostEvent, ModuleRegistry, TaskSpawner,
@@ -39,6 +40,76 @@ const MENU_CLIPBOARD: &str = "sakana-clipboard";
 const MENU_FAVORITES: &str = "sakana-favorites";
 const MENU_SETTINGS: &str = "sakana-settings";
 const MENU_QUIT: &str = "sakana-quit";
+const SHORTCUT_TOGGLE_ID: &str = "sakana.toggle";
+const SHORTCUT_TOGGLE_DESC: &str = "唤起或隐藏 sakana 启动器";
+
+/// 运行时动态全局热键槽位：先注册新热键、成功后再注销旧热键，冲突时零窗口期保留原热键。
+#[derive(Default)]
+struct LiveHotkeyBinding {
+    handle: Option<AppHandle<LauncherState>>,
+    active_id: Option<ShortcutId>,
+    active_hotkey: Option<Hotkey>,
+}
+
+fn apply_live_hotkey(slot: &Arc<Mutex<LiveHotkeyBinding>>, hotkey: &Hotkey) -> Result<(), String> {
+    let accel = hotkey.to_rune_accelerator();
+    let shortcut: Shortcut = accel
+        .parse()
+        .map_err(|e| format!("无效快捷键 {hotkey} ({accel}): {e}"))?;
+    shortcut
+        .require_modifier()
+        .map_err(|_| "全局热键至少需要 ⌘ / ⌃ / ⌥ 修饰键或功能键".to_string())?;
+
+    let (handle, prev_id) = {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active_hotkey.as_ref() == Some(hotkey) && guard.active_id.is_some() {
+            return Ok(());
+        }
+        let Some(handle) = guard.handle.clone() else {
+            return Err("热键服务尚未就绪，请稍后重试".into());
+        };
+        (handle, guard.active_id)
+    };
+
+    // 事务化切换：先注册新热键，成功后再注销旧热键；任何冲突/权限错误均完整保留旧热键。
+    let register_res = handle.register_shortcut_named(
+        shortcut.clone(),
+        SHORTCUT_TOGGLE_ID,
+        SHORTCUT_TOGGLE_DESC,
+        |s, tx| {
+            s.dispatch_core_event(CoreEvent::Host(HostEvent::HotkeyPressed), tx);
+        },
+    );
+    let new_id = match register_res {
+        Ok(id) => id,
+        Err(ShortcutError::Conflict) => {
+            if let Some(owner) = handle.shortcut_owner(&shortcut) {
+                return Err(format!("热键 {hotkey} 已被 {owner} 占用，保留原热键"));
+            }
+            return Err(format!("热键 {hotkey} 已被其他应用占用，保留原热键"));
+        }
+        Err(ShortcutError::PermissionDenied) => {
+            return Err("系统拒绝了全局热键权限请求，保留原热键".into());
+        }
+        Err(err) => {
+            return Err(format!("注册热键 {hotkey} 失败: {err}"));
+        }
+    };
+
+    let old_to_drop = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let old = guard.active_id.replace(new_id);
+        guard.active_hotkey = Some(*hotkey);
+        old.or(prev_id)
+    };
+    if let Some(old_id) = old_to_drop
+        && old_id != new_id
+    {
+        let _ = handle.unregister_shortcut(old_id);
+    }
+    logln!("[hotkey] live bound: {accel}");
+    Ok(())
+}
 
 /// 极轻量双线程异步执行器（零 Tokio / async-std 常驻开销）。
 struct MiniPoolSpawner {
@@ -272,6 +343,14 @@ fn main() -> ExitCode {
         .register(Box::new(ExtModule::new()))
         .expect("register ext module");
 
+    let live_hotkey = Arc::new(Mutex::new(LiveHotkeyBinding::default()));
+    let hotkey_for_core = Arc::clone(&live_hotkey);
+    let apply_hotkey = move |hk: &Hotkey| -> Result<(), String> {
+        if rune::is_headless() {
+            return Ok(());
+        }
+        apply_live_hotkey(&hotkey_for_core, hk)
+    };
     let apply_start_on_boot = |on: bool| -> Result<(), String> {
         rune::login_item::set_enabled(on)
             .map(|_| ())
@@ -284,6 +363,7 @@ fn main() -> ExitCode {
             storage_root: storage_root.clone(),
             usage_file: Some(storage_root.join("usage.tsv")),
             settings_file: Some(storage_root.join("settings.tsv")),
+            apply_hotkey: Some(Box::new(apply_hotkey)),
             apply_start_on_boot: Some(Box::new(apply_start_on_boot)),
             open_path: Some(Box::new(open_path)),
             ..CoreConfig::default()
@@ -316,6 +396,7 @@ fn main() -> ExitCode {
     let core_slot = Mutex::new(Some(core));
     let clip_slot = clipboard_handle.clone();
     let clip_tx_slot = clip_tx.clone();
+    let hotkey_for_run = Arc::clone(&live_hotkey);
 
     rune::run_windows(move |_displays| {
         let launcher_spec = AppSpec::<LauncherState> {
@@ -338,6 +419,19 @@ fn main() -> ExitCode {
         let handle = app.handle();
         let me = handle.clone();
         let me_tray = handle.clone();
+        {
+            let mut guard = hotkey_for_run.lock().unwrap_or_else(|e| e.into_inner());
+            guard.handle = Some(handle.clone());
+        }
+        // 在宿主事件循环就绪后的首个 UI 回调动态注册全局热键，支持设置页零重启实时重绑。
+        if !rune::is_headless() {
+            let boot_slot = Arc::clone(&hotkey_for_run);
+            handle.update(move |_s, _tx| {
+                if let Err(err) = apply_live_hotkey(&boot_slot, &initial_hotkey) {
+                    logln!("[warn] initial global hotkey bind failed: {err}");
+                }
+            });
+        }
         let core_taken = core_slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -407,14 +501,6 @@ fn main() -> ExitCode {
                 }));
                 ui
             })
-            .global_shortcut_named(
-                &accelerator,
-                "sakana.toggle",
-                "唤起或隐藏 sakana 启动器",
-                |s, tx| {
-                    s.dispatch_core_event(CoreEvent::Host(HostEvent::HotkeyPressed), tx);
-                },
-            )
             .on_focus(|s, focused, tx| {
                 let ev = if focused {
                     HostEvent::FocusGained

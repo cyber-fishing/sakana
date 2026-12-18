@@ -7,7 +7,7 @@
 | 能力 | 实现位置 | 说明 |
 | :--- | :--- | :--- |
 | 非抢焦浮窗（`NSPanel`）与磨砂材质 | `sakana-ui`（Rune 原生） | `WindowOptions::launcher_panel()` + `SystemMaterial::Popover` + `WideColorDepth::Compact` |
-| 全局热键 / 菜单栏托盘 / 登录项 / 单实例 | `sakana`（Rune `desktop-shell`） | `global_shortcut_named` / `Tray`（单色模板图标）/ `login_item` / `single_instance` |
+| 全局热键 / 菜单栏托盘 / 登录项 / 单实例 | `sakana`（Rune `desktop-shell`） | `register_shortcut_named` / `unregister_shortcut`（零重启实时重绑与冲突回滚）/ `Tray`（单色模板图标）/ `login_item` / `single_instance` |
 | 唤起强切英文输入法 | `sakana-macos::ime` | Carbon `TISSelectInputSource` 切 ASCII 输入源，隐藏恢复（受 `core.force_english` 控制） |
 | 多模态剪贴板监听与大图直落盘 | `sakana-macos::pasteboard` + `sakana-module-clipboard` | `App::on_clipboard_change` + `NSPasteboard` 隐私过滤 + >256 KiB 直落盘 + 短命子进程缩略图 |
 | 直接粘贴到前一个前台应用 | `sakana-macos::paste` | 关窗退避 45 ms 后发 `CGEvent` `Cmd+V`（`AXIsProcessTrusted` 守卫，无权限优雅退化为仅复制） |

@@ -40,6 +40,12 @@ jobs:
       - name: state-graph SCC verification
         run: cargo run --locked -p sakana -- --verify-state-graph
 
+      - name: macOS bundle packaging & CLI smoke
+        run: |
+          plutil -lint macos/Info.plist
+          SAKANA_PROFILE=debug bash scripts/build-macos.sh
+          python3 scripts/smoke-cli.py dist/sakana.app/Contents/MacOS/sakana
+
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -63,5 +69,7 @@ jobs:
       - name: arch guard
         run: python3 scripts/check-arch.py
 
-      - name: state-graph SCC verification
-        run: cargo run --locked -p sakana -- --verify-state-graph
+      - name: state-graph SCC & CLI smoke
+        run: |
+          cargo build --locked -p sakana
+          python3 scripts/smoke-cli.py target/debug/sakana

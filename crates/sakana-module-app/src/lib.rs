@@ -16,10 +16,13 @@ use sakana_protocol::*;
 use sakana_util_common::{matcher, pinyin_index, url, usage_bonus};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 const SETTING_EXTRA_DIRS: &str = "extra_dirs";
 const ACTION_REVEAL: ActionId = ActionId(1);
 const ACTION_COPY_PATH: ActionId = ActionId(2);
+const ACTION_REFRESH_CATALOG: ActionId = ActionId(3);
+const LAZY_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 struct AppEntry {
@@ -41,31 +44,134 @@ enum AppItemPayload {
     OpenUrl { url: String, domain: String },
 }
 
+struct CatalogState {
+    entries: Option<Arc<Vec<Arc<AppEntry>>>>,
+    roots: Vec<PathBuf>,
+    dir_fp: Vec<(PathBuf, Option<SystemTime>)>,
+    last_checked: Option<Instant>,
+    scanning: bool,
+    logger: Option<ModuleLogger>,
+}
+
 struct CatalogGate {
-    inner: Mutex<Option<Arc<Vec<Arc<AppEntry>>>>>,
+    inner: Mutex<CatalogState>,
     ready: Condvar,
+}
+
+fn dir_fingerprint(roots: &[PathBuf]) -> Vec<(PathBuf, Option<SystemTime>)> {
+    roots
+        .iter()
+        .map(|p| {
+            let mtime = std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+            (p.clone(), mtime)
+        })
+        .collect()
 }
 
 impl CatalogGate {
     fn new() -> Self {
         Self {
-            inner: Mutex::new(None),
+            inner: Mutex::new(CatalogState {
+                entries: None,
+                roots: Vec::new(),
+                dir_fp: Vec::new(),
+                last_checked: None,
+                scanning: false,
+                logger: None,
+            }),
             ready: Condvar::new(),
         }
     }
 
-    fn publish(&self, entries: Vec<Arc<AppEntry>>) {
+    fn configure(
+        &self,
+        roots: Vec<PathBuf>,
+        logger: Option<ModuleLogger>,
+    ) -> Vec<(PathBuf, Option<SystemTime>)> {
+        let fp = dir_fingerprint(&roots);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(Arc::new(entries));
+        guard.roots = roots;
+        guard.dir_fp = fp.clone();
+        guard.last_checked = Some(Instant::now());
+        guard.scanning = true;
+        if let Some(log) = logger {
+            guard.logger = Some(log);
+        }
+        fp
+    }
+
+    fn publish(
+        &self,
+        entries: Vec<Arc<AppEntry>>,
+        fp: Vec<(PathBuf, Option<SystemTime>)>,
+        log_prefix: &str,
+    ) {
+        let count = entries.len();
+        let logger = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entries = Some(Arc::new(entries));
+            guard.dir_fp = fp;
+            guard.last_checked = Some(Instant::now());
+            guard.scanning = false;
+            guard.logger.clone()
+        };
         self.ready.notify_all();
+        if let Some(log) = logger {
+            log.log(LogLevel::Info, &format!("{log_prefix}: {count} apps"));
+        }
     }
 
     fn snapshot_or_wait(&self) -> Arc<Vec<Arc<AppEntry>>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.is_none() {
+        while guard.entries.is_none() {
             guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        Arc::clone(guard.as_ref().expect("catalog published"))
+        Arc::clone(guard.entries.as_ref().expect("catalog published"))
+    }
+
+    /// 零常驻 watcher：每次查询最多每 5 秒比对一次扫描根目录 mtime；
+    /// 若新装/卸载了 `.app`，立即拉起单次短命后台线程增量刷新目录。
+    fn maybe_spawn_lazy_refresh(self: &Arc<Self>) {
+        let roots_to_scan = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.scanning || guard.roots.is_empty() {
+                return;
+            }
+            if guard
+                .last_checked
+                .is_some_and(|t| t.elapsed() < LAZY_REFRESH_MIN_INTERVAL)
+            {
+                return;
+            }
+            guard.last_checked = Some(Instant::now());
+            let cur_fp = dir_fingerprint(&guard.roots);
+            if cur_fp == guard.dir_fp {
+                return;
+            }
+            guard.scanning = true;
+            Some((guard.roots.clone(), cur_fp))
+        };
+        if let Some((roots, fp)) = roots_to_scan {
+            let gate = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name("sakana-app-rescan".into())
+                .spawn(move || {
+                    let discovered = apps::discover_apps(&roots);
+                    gate.publish(build_entries(discovered), fp, "app catalog refreshed");
+                });
+        }
+    }
+
+    /// 显式同步重扫（由工作线程执行，完成后立刻立即可见）。
+    fn rescan_now(&self) {
+        let roots = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.scanning = true;
+            guard.roots.clone()
+        };
+        let fp = dir_fingerprint(&roots);
+        let discovered = apps::discover_apps(&roots);
+        self.publish(build_entries(discovered), fp, "app catalog refreshed");
     }
 }
 
@@ -250,15 +356,13 @@ impl Module for AppModule {
         if let Some(SettingValue::String(extra)) = ctx.settings.get(SETTING_EXTRA_DIRS) {
             roots.extend(parse_extra_dirs(extra));
         }
+        let fp = self.catalog.configure(roots.clone(), Some(ctx.logger));
         let catalog = Arc::clone(&self.catalog);
-        let logger = ctx.logger.clone();
         let _ = std::thread::Builder::new()
             .name("sakana-app-scan".into())
             .spawn(move || {
                 let discovered = apps::discover_apps(&roots);
-                let count = discovered.len();
-                catalog.publish(build_entries(discovered));
-                logger.log(LogLevel::Info, &format!("app catalog ready: {count} apps"));
+                catalog.publish(build_entries(discovered), fp, "app catalog ready");
             });
         Ok(())
     }
@@ -271,14 +375,34 @@ impl Module for AppModule {
         vec![SettingSpec {
             key: SettingKey(Arc::from("module.app.extra_dirs")),
             label: "额外应用扫描目录".into(),
-            description: Some("冒号分隔（如 `~/Tools:/opt/apps`），重启后生效".into()),
+            description: Some("冒号分隔（如 `~/Tools:/opt/apps`），保存后立即重新扫描".into()),
             kind: SettingKind::String,
             default: SettingValue::String(String::new()),
-            apply_policy: ApplyPolicy::RestartApplication,
+            apply_policy: ApplyPolicy::Immediate,
         }]
     }
 
-    fn try_apply_settings(&mut self, _changes: SettingsChangeSet) -> Result<(), ModuleError> {
+    fn try_apply_settings(&mut self, changes: SettingsChangeSet) -> Result<(), ModuleError> {
+        for (k, v) in changes.changes {
+            let short = k.0.strip_prefix("module.app.").unwrap_or(&k.0);
+            if short == SETTING_EXTRA_DIRS
+                && let SettingValue::String(extra) = v
+            {
+                let mut roots = self
+                    .custom_roots
+                    .clone()
+                    .unwrap_or_else(apps::default_app_roots);
+                roots.extend(parse_extra_dirs(&extra));
+                let fp = self.catalog.configure(roots.clone(), None);
+                let catalog = Arc::clone(&self.catalog);
+                let _ = std::thread::Builder::new()
+                    .name("sakana-app-rescan".into())
+                    .spawn(move || {
+                        let discovered = apps::discover_apps(&roots);
+                        catalog.publish(build_entries(discovered), fp, "app catalog refreshed");
+                    });
+            }
+        }
         Ok(())
     }
 }
@@ -292,6 +416,7 @@ impl LauncherModule for AppModule {
         let catalog = Arc::clone(&self.catalog);
         let usage = self.usage.clone();
         Box::pin(async move {
+            catalog.maybe_spawn_lazy_refresh();
             let entries = catalog.snapshot_or_wait();
             let items = search_catalog(&entries, usage.as_ref(), &ctx.query, ctx.result_limit);
             Ok(QueryResponse { items })
@@ -339,6 +464,11 @@ impl LauncherModule for AppModule {
                     label: "复制路径".into(),
                     shortcut: None,
                 },
+                ActionDescriptor {
+                    id: ACTION_REFRESH_CATALOG,
+                    label: "刷新应用列表".into(),
+                    shortcut: None,
+                },
             ],
             Some(AppItemPayload::OpenUrl { .. }) => vec![
                 ActionDescriptor::primary("在默认浏览器打开"),
@@ -354,10 +484,15 @@ impl LauncherModule for AppModule {
 
     fn activate(&mut self, item: &ModuleItem, action: ActionId) -> ActivationFuture {
         let payload = item.downcast_ref::<AppItemPayload>().cloned();
+        let catalog = Arc::clone(&self.catalog);
         Box::pin(async move {
             let Some(payload) = payload else {
                 return ModuleOutcome::failed(ModuleError::InvalidState("无效应用条目".into()));
             };
+            if action == ACTION_REFRESH_CATALOG {
+                catalog.rescan_now();
+                return ModuleOutcome::keep_open_and_refresh();
+            }
             match payload {
                 AppItemPayload::App(entry) => {
                     let res = match action {
@@ -430,5 +565,118 @@ mod tests {
             by_url[0].downcast_ref::<AppItemPayload>(),
             Some(AppItemPayload::OpenUrl { .. })
         ));
+    }
+
+    fn write_stub_app(dir: &std::path::Path, name: &str, bundle_id: &str) {
+        let contents = dir.join(format!("{name}.app/Contents"));
+        std::fs::create_dir_all(&contents).unwrap();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+  <key>CFBundleName</key><string>{name}</string>
+</dict></plist>"#
+        );
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+    }
+
+    fn block_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("expected immediately ready future"),
+        }
+    }
+
+    #[test]
+    fn refresh_catalog_action_and_extra_dirs_pick_up_new_apps() {
+        let root = std::env::temp_dir().join(format!("sakana-app-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir1 = root.join("apps1");
+        let dir2 = root.join("apps2");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        write_stub_app(&dir1, "Alpha", "com.test.alpha");
+
+        struct NoopLog;
+        impl ModuleLog for NoopLog {
+            fn log(&self, _: LogLevel, _: &str) {}
+        }
+        struct NoopEv;
+        impl ModuleEventSend for NoopEv {
+            fn send(&self, _: ModuleEvent) {}
+        }
+        struct NoopUsage;
+        impl UsageRead for NoopUsage {
+            fn stat(&self, _: &str, _: ActionId) -> Option<UsageStat> {
+                None
+            }
+        }
+
+        let mut module = AppModule::with_roots(vec![dir1.clone()]);
+        module
+            .load(ModuleContext {
+                module_id: ModuleId::from_static("app"),
+                storage: ModuleStorage {
+                    data: root.join("data"),
+                    state: root.join("state"),
+                    cache: root.join("cache"),
+                },
+                settings: ModuleSettings::default(),
+                usage: Arc::new(NoopUsage),
+                logger: Arc::new(NoopLog),
+                events: Arc::new(NoopEv),
+            })
+            .unwrap();
+
+        let initial = block_ready(module.query(QueryContext {
+            query: String::new(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(initial.items.len(), 1);
+
+        // 1) 新安装 Beta.app 后通过显式动作“刷新应用列表”立即可见
+        write_stub_app(&dir1, "Beta", "com.test.beta");
+        let outcome = block_ready(module.activate(&initial.items[0], ACTION_REFRESH_CATALOG));
+        assert!(outcome.refresh_query);
+
+        let beta = block_ready(module.query(QueryContext {
+            query: "beta".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(beta.items.len(), 1);
+
+        // 2) 即时修改 module.app.extra_dirs 后立刻扫描第二目录中的 Gamma.app
+        write_stub_app(&dir2, "Gamma", "com.test.gamma");
+        let mut cs = SettingsChangeSet::default();
+        cs.changes.push((
+            SettingKey(Arc::from("module.app.extra_dirs")),
+            SettingValue::String(dir2.to_string_lossy().into_owned()),
+        ));
+        module.try_apply_settings(cs).unwrap();
+        let mut found_gamma = false;
+        for _ in 0..40 {
+            let gamma = block_ready(module.query(QueryContext {
+                query: "gamma".into(),
+                result_limit: 10,
+            }))
+            .unwrap();
+            if gamma.items.len() == 1 {
+                found_gamma = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            found_gamma,
+            "extra_dirs Immediate rescan must discover Gamma.app"
+        );
+
+        module.unload();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
