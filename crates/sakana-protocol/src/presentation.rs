@@ -1,16 +1,21 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Result Presentation。Module 决定展示什么,Core/GPUI 决定怎么画。
+/// Result Presentation：Module 决定展示什么，Core/Rune UI 决定怎么画。
 ///
-/// v0.2:文本统一 `Arc<str>`——`SharedString` 是 GPUI re-export 类型,
-/// 会违反依赖方向;到 GPUI 类型的转换留在 ui crate。
+/// 文本统一 `Arc<str>`，避免绑定任何 UI 框架的字符串类型。
 #[derive(Clone, Debug)]
 pub struct ResultPresentation {
     pub title: Arc<str>,
     pub subtitle: Option<Arc<str>>,
     pub icon: Option<ResultIcon>,
+    /// 当无光栅图标时展示的克制单色符号/字形（如 `⌘`、`★`、`⎘`）。
+    pub glyph: Option<Arc<str>>,
     pub badges: Vec<ResultBadge>,
     pub accessory: Option<ResultAccessory>,
+    /// 可选右侧多模态预览（文本全文、图片缩略图、文件列表）；
+    /// `None` 时 UI 保持极简单列布局。
+    pub preview: Option<ResultPreview>,
 }
 
 impl ResultPresentation {
@@ -19,28 +24,23 @@ impl ResultPresentation {
             title: title.into(),
             subtitle: None,
             icon: None,
+            glyph: None,
             badges: Vec::new(),
             accessory: None,
+            preview: None,
         }
     }
 }
 
-/// ResultIcon —— 协议自有位图,不是 GPUI 类型。
-///
-/// 只有一种形态:模块把图标(或兜底的单色字形,§135)渲染成
-/// 位图再交给 Core——协议不携带"画什么"的语义枚举,UI 也不
-/// 替模块决定字形。
+/// 协议自有位图（RGBA8 straight alpha），不依赖任何 UI 纹理类型。
 #[derive(Clone, Debug)]
 pub enum ResultIcon {
     Raster(IconImage),
 }
 
-/// 像素契约:RGBA8、row-major、sRGB、straight(非预乘)alpha,
-/// `rgba.len() == width * height * 4`。
-/// 若 GPUI 纹理需要预乘 alpha 或其他通道序,由 ui 在上传时转换一次。
+/// 像素契约：RGBA8、row-major、sRGB、straight alpha，`rgba.len() == width * height * 4`。
 ///
-/// 单尺寸 96px,UI 永远降采样到行内槽位;UI 按 Arc 指针缓存纹理,
-/// 因此 Module 对同一张缓存图标必须复用同一个 `Arc<IconImage>` 实例。
+/// UI 按 `Arc` 指针缓存 GPU 纹理，Module 对同一张缓存图标必须复用同一个 `Arc<[u8]>`。
 #[derive(Clone, Debug)]
 pub struct IconImage {
     pub rgba: Arc<[u8]>,
@@ -61,6 +61,29 @@ impl IconImage {
             height,
         }
     }
+}
+
+/// 多模态右侧预览载荷。仅在模块需要展示富信息（如剪贴板/收藏片段）时附带。
+#[derive(Clone, Debug)]
+pub enum ResultPreview {
+    Text {
+        content: Arc<str>,
+        metadata: Vec<(Arc<str>, Arc<str>)>,
+    },
+    Image {
+        /// 磁盘上的低分辨率预览图或原图路径（不强迫常驻内存）。
+        path: PathBuf,
+        /// 已解码好的小尺寸缩略图（如 360px 宽）；为 None 时 UI 按需显示占位元信息。
+        thumbnail: Option<IconImage>,
+        width: u32,
+        height: u32,
+        file_size: u64,
+        metadata: Vec<(Arc<str>, Arc<str>)>,
+    },
+    FileList {
+        paths: Vec<Arc<str>>,
+        metadata: Vec<(Arc<str>, Arc<str>)>,
+    },
 }
 
 #[derive(Clone, Debug)]

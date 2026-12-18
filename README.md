@@ -1,92 +1,69 @@
 <div align="center">
-  <img src="assets/sakana.svg" alt="sakana" width="96" height="96">
+  <img src="assets/sakana.svg" alt="sakana" width="88" height="88">
   <h1>sakana</h1>
-  <p><b>轻量 Windows 启动器</b> —— Alt+Space 唤起,输入即搜,Enter 启动</p>
-  <p>Rust + GPUI + Win32 · 单文件约 12 MB · 常驻内存约 63 MB</p>
+  <p><b>macOS 优先的轻量原生启动器</b> —— 克制、低内存、可扩展</p>
+  <p>Rust + <a href="https://github.com/anomalyco/rune">Rune</a> + SQLite · 原生 <code>NSPanel</code> · 零 Electron / 零 WebView</p>
 </div>
 
-> 原名 CUE,§139 起改名 sakana(旧数据目录与自启项自动迁移)。
+> 旧版 Windows + GPUI 实现（v0.7.3）已完整归档至 [`archive/main-gpui`](https://github.com/cyber-fishing/sakana/tree/archive/main-gpui) 分支。`main` 分支从 `v0.8.0` 起全面转向 **Rune GPU UI + macOS 优先架构**。
 
-## 功能
+## 核心功能（只保留必要项）
 
-- **应用搜索**:开始菜单 + 商店应用(UWP/MSIX)全量索引;中文应用按拼音全拼 / 首字母搜(`yx` → 邮箱)
-- **书签搜索**:`b` + 空格进入书签模式(词边界触发,输 `baidu` 不会误入),搜 Edge / Chrome 书签——含 Chrome **账号同步书签**;行内标注来源浏览器,回车**在哪个浏览器收藏,就在哪个浏览器打开**
-- **文件搜索**:`/` 进入文件模式,内置索引零依赖(覆盖用户目录 + 桌面/文档/下载,目录变更秒级自动更新);默认排除系统目录与"工具内脏"(Windows、Program Files、ProgramData、任意用户的 AppData、node_modules、.git、包缓存等)——结果里只有你的工作文件;名单是 `%LOCALAPPDATA%\sakana\modules\file\data\excluded-paths.toml`(TOML 数组,每行一个片段),设置页选中「排除名单文件」回车即用默认编辑器打开,保存后下一次查询生效,「排除噪声路径」总开关可一键整体关停过滤;输入含 `\` 的显式路径时不过滤
-- **真实文件图标**:文件结果按内容取图标——exe / lnk 等取文件内嵌图标(每个文件一枚),其余按扩展名共享类型图标;后台线程异步提取,就绪后自动重画,不阻塞输入;文件夹与无扩展名文件用通用图标
-- **系统动作**:`>` 进入系统动作——锁屏 / 睡眠 / 休眠 / 注销 / 重启 / 关机 / 清空回收站,拼音、首字母、英文都能搜(`gj` → 关机);重启 / 关机给 30 秒原生倒计时(`shutdown /a` 可取消,应用可拒绝),其余立即执行;机器未启用休眠时"休眠"自动隐藏
-- **动作菜单**:结果上按 `Tab` 展开次级动作——应用:以管理员身份运行 / 打开所在位置;文件:打开所在文件夹 / 复制路径;书签:复制链接(`↑↓` 选择,`Enter` 执行,`Esc` 返回)
-- **越用越顺手**:空输入显示最常用的应用与书签;频率 + 最近使用加权排序
-- **不打扰**:平时只有托盘图标;单实例;失焦自动隐藏;**免打扰模式**——前台全屏(游戏、全屏视频)时热键静默失效,不打断沉浸(可在设置中关闭);托盘图标即状态灯:红 = 热键可用,灰 = 免打扰生效
-- **可设置**(托盘右键 → 设置):唤起热键、失焦隐藏、开机自启、免打扰模式、**各模块触发词**(`b`/`/`/`>` 可改成你喜欢的词)——事务式生效,改失败不留半成品
+- **打开应用（默认无前缀）**：扫描 macOS `.app` bundle（解析 `Info.plist` 与简中本地化名），支持英文 / 拼音全拼 / 首字母模糊搜索与 `usage` 频次近因排序；64px 磁盘缓存 + 96 槽有界内存 LRU 异步图标；输入或粘贴 URL 自动置顶「打开链接」行。
+- **长时间多模态剪贴板（`c` / `cb`）**：参考 Wox 剪贴板持久化思路并去除重型膨胀项——SQLite 单文件存储（`cache_size=-512`、`mmap_size=0`），支持文本 / 链接（`@link`） / 图片（`@img`，大图捕获直落盘 + 短命子进程缩略图） / 文件（`@file`），收藏项永久免疫过期；支持直接粘贴到前一个前台应用、右侧多模态预览与隐私标记过滤（`org.nspasteboard.ConcealedType` / `TransientType`）。
+- **统一收藏夹（`f` / `b`）**：一个入口聚合三类常用物——① 剪贴板置顶项与常用片段（`favorites/pinned.toml`）、② 用户自定义快捷收藏（`favorites/custom.toml`，支持 URL / 本地路径 / 文本片段）、③ macOS 浏览器书签（Chrome / Arc / Edge / Brave / Safari，mtime 按需增量刷新，零常驻 watcher）。
+- **克制且可扩展**：
+  - **唤起强切英文输入法**：macOS 下通过 Carbon `TISSelectInputSource` 唤起切至英文输入源、隐藏恢复，同时允许唤起后手动切回中文；
+  - **L0 零常驻扩展（`x`）**：扫描 `extensions/*.toml`（URL 模板 / 文本片段 / 无 shell 参数数组短命脚本），休眠期 **0 线程、0 VM、0 内存**；
+  - **Wake Info 槽位（预留）**：`sakana-protocol` 已预留空输入态 `WakeWidgetProvider` 接口，后续可零侵入挂接 To Do / 日程卡片。
 
-## 安装
+## 快捷键与使用
 
-从 [Releases](https://github.com/shihuaidexianyu/cue/releases) 下载 `sakana-setup-x.y.z.exe`,双击安装:每用户安装、**免管理员**、简体中文向导,卸载走系统"应用和功能"(设置与使用统计 `%LOCALAPPDATA%\sakana\` 默认保留)。
+| 操作 | 按键 / 输入 |
+| :--- | :--- |
+| 唤起 / 隐藏 | `Option + Space`（可在设置中修改，支持 `SAKANA_HOTKEY` 环境变量覆盖） |
+| 打开应用 | 直接输入英文、中文或拼音首字母（如 `bwl` → 备忘录） |
+| 剪贴板历史 | `c` / `cb` + 空格（支持 `@text` / `@link` / `@img` / `@file` 过滤） |
+| 统一收藏夹 | `f` / `b` + 空格 |
+| L0 扩展命令 | `x` + 空格 |
+| 次级动作菜单 | `Tab`（在 Finder 显示 / 仅复制 / 收藏到统一收藏夹 / 删除等） |
+| 打开设置 | `⌘ ,` 或菜单栏图标 → 设置 |
+| 清空 / 关闭 | `Esc` |
 
-### 从源码构建
+## 架构与内存设计
 
-```powershell
-cargo build --release          # 产出 target\release\sakana.exe
-scripts\package.ps1            # 编译安装包 dist\sakana-setup-x.y.z.exe(需 Inno Setup 6)
-```
-
-## 使用
-
-| 操作 | 按键 |
-|---|---|
-| 唤起 / 隐藏 | `Alt + Space`(可在设置中修改) |
-| 搜应用 | 直接输入(英文 / 拼音) |
-| 搜书签 | `b` + 空格,再输入关键词 |
-| 搜文件 | `/`,再输入关键词 |
-| 系统动作 | `>`,再输入动作名(拼音 / 英文) |
-| 选择 | `↑` `↓` |
-| 启动(主动作) | `Enter` |
-| 动作菜单(次级动作) | `Tab` 打开,`↑↓` 选择,`Enter` 执行,`Esc`/`Tab` 返回 |
-| 隐藏 | `Esc` |
-| 显示 / 设置 / 退出 | 托盘图标右键 |
-
-设置与使用统计保存在 `%LOCALAPPDATA%\sakana\`(`settings.tsv` / `usage.tsv`),卸载时默认保留。
-
-## 性能
-
-Release 构建,Windows 11 实测(架构规格 §114):
-
-| 指标 | 预算 | 实测 |
-|---|---|---|
-| 冷启动(进程入口 → 热键可用) | < 500 ms | 113–125 ms |
-| 唤起延迟(热键 → 可输入) | < 100 ms | 92–98 ms(E2E 含注入开销);渲染预热后首唤 22 ms、稳态 15 ms |
-| 应用搜索(输入 → 结果) | P50 < 5 ms / P95 < 15 ms | P50 0.38 ms / P95 0.52 ms |
-| 常驻内存(空闲 60 s) | < 100 MB | 63.1 MB |
-
-## 架构
-
-一条铁律:**Core 管功能怎么跑,Module 管功能怎么干**。Core 是薄宿主(会话、输入路由、查询生命周期、设置、usage),不含任何业务语义;应用、书签等业务全在模块里,经 owned opaque `ModuleItem` 交给 Core,互不感知。
+借鉴 [Retty](https://github.com/cyber-fishing/retty)（Sans-IO 纯状态机、单写者、影响半径契约）与 [Pica](https://github.com/cyber-fishing/pica)（Rune 内存治理、休眠零开销插件、机械架构守卫），同时拒绝过度拆分：
 
 ```text
 crates/
-├── sakana                    编排器:host/UI 事件 → Core 状态 → 平台效果
-├── sakana-core               宿主运行时(无平台代码,无业务语义)
-├── sakana-protocol           模块协议(ModuleItem / 结果展示 / 激活结果)
-├── sakana-ui                 GPUI 界面
-├── sakana-windows            Win32 宿主(热键 / 托盘 / 单实例 / 窗口)
-├── sakana-util-win            模块共享 Win32 助手(COM / 图标 / ShellExecute / 剪贴板)
-├── sakana-util-common         模块共享平台中立助手(usage 排序公式,§145)
-├── sakana-module-app         应用搜索(默认模块,无触发词)
-├── sakana-module-bookmark    书签搜索(触发词 b)
-├── sakana-module-file        文件搜索(触发词 /,内置索引 §138)
-├── sakana-module-system      系统动作(触发词 >,固定枚举)
-└── sakana-module-web         网页搜索(触发词 g,§143)
+├── sakana                   唯一 composition root（Rune 窗口 / 托盘 / 剪贴板与内存钩子）
+├── sakana-protocol          平台中立协议（ModuleItem / 多模态 ResultPreview / WakeWidget）
+├── sakana-core              纯同步零 I/O 状态机（Session / 模态路由 / Ticket / Settings / Usage）
+├── sakana-ui                Rune GPU 界面（SystemMaterial::Popover / 浅深色 / 无头回归测试）
+├── sakana-macos             极薄 macOS 桥接（Carbon TIS / NSPasteboard / CGEvent / .app / .icns）
+├── sakana-util-common       平台中立共享助手（usage / 模糊匹配 / 拼音 / URL / 收藏夹单写者）
+├── sakana-module-app        应用搜索与启动（默认模态）
+├── sakana-module-clipboard  长时间多模态剪贴板历史（c / cb）
+├── sakana-module-favorites  统一收藏夹（f / b）
+└── sakana-module-ext        L0 零常驻扩展（x）
 ```
 
-完整产品 & 架构规格见 [architecture.md](architecture.md)(中文,正文 § 编号为权威引用)。
+低内存红线：
+- Rune 采用 `default-features = false`（零音视频 / 拼写 / WebView / 编辑器组件）+ `GpuMemoryPolicy::MemoryUsage` + `WideColorDepth::Compact` + macOS `MallocLargeCache=0`；
+- 窗口隐藏、空闲休眠（2s `rest_after`）或系统内存告警时自动清空 GPU 图标缓存、剪贴板缩略图 LRU 与 SQLite 页缓存；
+- 剪贴板大截图在捕获期直接落盘，超过 1M 像素通过短命子进程 `--helper-image-thumb` 生成缩略图后立即退出，堆内存实时归还系统。
 
-## 开发
+## 构建与验证
 
-```powershell
-cargo test                             # 全部测试
-cargo test -p sakana-module-app        # 单个 crate
-cargo clippy --all-targets             # lint
-scripts\icon.ps1                       # 重生成品牌图标(assets/sakana.svg → sakana.ico)
+```sh
+# 完整检查（格式化 / Lint / 全工作区测试含 Rune 无头 UI 回归 / 架构边界守卫）
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+python3 scripts/check-arch.py
+
+# macOS 打包为菜单栏常驻 .app（dist/sakana.app，内置 LSUIElement 与 MallocLargeCache=0）
+./scripts/build-macos.sh
 ```
 
-注意:运行中的 `sakana.exe` 会锁定二进制,重新构建前先 `Stop-Process -Name sakana`。
+架构演进记录见 [architecture.md](architecture.md) 与 [§154 Rune + macOS 架构转型记录](architecture/records/154-rune-macos-pivot.md)。

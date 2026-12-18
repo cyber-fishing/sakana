@@ -157,7 +157,36 @@ impl Key {
     }
 }
 
-/// 规范形式:"ctrl+alt+space"(修饰键固定 ctrl/alt/shift/win 序,
+impl Hotkey {
+    /// 转为 Rune `App::global_shortcut` 接受的 accelerator 字符串（如 `alt+space`、`cmd+space`）。
+    pub fn to_rune_accelerator(&self) -> String {
+        let m = &self.modifiers;
+        let mut parts: Vec<&str> = Vec::new();
+        if m.ctrl {
+            parts.push("ctrl");
+        }
+        if m.alt {
+            parts.push("alt");
+        }
+        if m.shift {
+            parts.push("shift");
+        }
+        if m.super_key {
+            parts.push("cmd");
+        }
+        let key_name = match self.key {
+            Key::Escape => "escape".into(),
+            other => other.name(),
+        };
+        if parts.is_empty() {
+            key_name
+        } else {
+            format!("{}+{key_name}", parts.join("+"))
+        }
+    }
+}
+
+/// 规范形式:"ctrl+alt+space"(修饰键固定 ctrl/alt/shift/cmd 序,
 /// 键名小写)。设置文件与 `SAKANA_HOTKEY` 环境变量共用此格式。
 impl std::fmt::Display for Hotkey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -173,7 +202,7 @@ impl std::fmt::Display for Hotkey {
             parts.push("shift");
         }
         if m.super_key {
-            parts.push("win");
+            parts.push("cmd");
         }
         write!(
             f,
@@ -203,10 +232,10 @@ impl std::str::FromStr for Hotkey {
         let mut key = None;
         for token in raw.split('+').map(|t| t.trim().to_ascii_lowercase()) {
             match token.as_str() {
-                "alt" => modifiers.alt = true,
-                "ctrl" => modifiers.ctrl = true,
+                "alt" | "opt" | "option" => modifiers.alt = true,
+                "ctrl" | "control" => modifiers.ctrl = true,
                 "shift" => modifiers.shift = true,
-                "win" | "super" => modifiers.super_key = true,
+                "win" | "super" | "cmd" | "command" | "meta" => modifiers.super_key = true,
                 t => {
                     if key.is_some() {
                         return Err(HotkeyParseError(format!("multiple keys in hotkey: {raw}")));

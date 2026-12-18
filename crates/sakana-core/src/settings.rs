@@ -40,6 +40,7 @@ pub type NotifyDndMode = Box<dyn FnMut(bool)>;
 const HEADER: &str = "cue-settings-v1";
 
 pub const KEY_HOTKEY: &str = "core.hotkey";
+pub const KEY_FORCE_ENGLISH: &str = "core.force_english";
 pub const KEY_HIDE_ON_FOCUS_LOSS: &str = "core.hide_on_focus_loss";
 pub const KEY_START_ON_BOOT: &str = "core.start_on_boot";
 pub const KEY_DND_MODE: &str = "core.dnd_mode";
@@ -200,6 +201,13 @@ impl SettingsHost {
 
     pub fn hide_on_focus_loss(&self) -> bool {
         match self.values.get(KEY_HIDE_ON_FOCUS_LOSS) {
+            Some(SettingValue::Bool(b)) => *b,
+            _ => true,
+        }
+    }
+
+    pub fn force_english(&self) -> bool {
+        match self.values.get(KEY_FORCE_ENGLISH) {
             Some(SettingValue::Bool(b)) => *b,
             _ => true,
         }
@@ -385,15 +393,26 @@ fn core_specs(log_path: PathBuf) -> Vec<SettingSpec> {
         SettingSpec {
             key: SettingKey(Arc::from(KEY_HOTKEY)),
             label: "全局热键".into(),
-            description: Some("唤起 / 隐藏 Launcher(toggle 语义固定)".into()),
+            description: Some("唤起 / 隐藏 Launcher（默认 Option+Space，支持实时生效）".into()),
             kind: SettingKind::Hotkey,
             default: SettingValue::Hotkey(Hotkey::default()),
             apply_policy: ApplyPolicy::Immediate,
         },
         SettingSpec {
+            key: SettingKey(Arc::from(KEY_FORCE_ENGLISH)),
+            label: "唤起时强制切换英文输入法".into(),
+            description: Some(
+                "唤起时自动切到英文输入源（拼音/首字母与触发词直输），隐藏时恢复原输入法；唤起后仍可手动切中文"
+                    .into(),
+            ),
+            kind: SettingKind::Bool,
+            default: SettingValue::Bool(true),
+            apply_policy: ApplyPolicy::Immediate,
+        },
+        SettingSpec {
             key: SettingKey(Arc::from(KEY_HIDE_ON_FOCUS_LOSS)),
             label: "失焦隐藏".into(),
-            description: Some("前台焦点离开时自动隐藏窗口;关闭后失焦仅退出聚焦态".into()),
+            description: Some("前台焦点离开时自动隐藏窗口；关闭后失焦仅退出聚焦态".into()),
             kind: SettingKind::Bool,
             default: SettingValue::Bool(true),
             apply_policy: ApplyPolicy::Immediate,
@@ -401,7 +420,7 @@ fn core_specs(log_path: PathBuf) -> Vec<SettingSpec> {
         SettingSpec {
             key: SettingKey(Arc::from(KEY_START_ON_BOOT)),
             label: "开机自启".into(),
-            description: Some("登录 Windows 时自动启动 sakana(写入当前用户的 Run 注册表项)".into()),
+            description: Some("登录系统时自动启动 sakana（macOS 登录项）".into()),
             kind: SettingKind::Bool,
             default: SettingValue::Bool(false),
             apply_policy: ApplyPolicy::Immediate,

@@ -1,0 +1,282 @@
+//! 统一收藏夹的共享持久化存储（Single-Writer 原子写盘）。
+//!
+//! 两类文件位于 `<storage_root>/favorites/`：
+//! - `pinned.toml`：从剪贴板或快捷操作置顶的条目（文本/链接/图片/文件），永不过期；
+//! - `custom.toml`：用户手编的快捷收藏（URL / 本地路径 / 常用片段），首次运行自动播种模板。
+//!
+//! 所有写操作通过同目录 `.tmp` + `rename` 原子替换，绝不损坏用户原文件。
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 进程内 Single-Writer 互斥锁，杜绝 Clipboard 与 Favorites 并发改写 `pinned.toml` 导致丢更新。
+static PINNED_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub const PINNED_FILE: &str = "pinned.toml";
+pub const CUSTOM_FILE: &str = "custom.toml";
+pub const MEDIA_DIR: &str = "media";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FavoriteKind {
+    Url,
+    Path,
+    Snippet,
+    Image,
+    Files,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedFavorite {
+    pub id: String,
+    pub kind: FavoriteKind,
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub file_paths: Vec<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub image_width: Option<u32>,
+    #[serde(default)]
+    pub image_height: Option<u32>,
+    #[serde(default)]
+    pub image_size: Option<u64>,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub pinned_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PinnedFileDoc {
+    #[serde(default)]
+    items: Vec<PinnedFavorite>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomFavorite {
+    pub title: String,
+    pub kind: FavoriteKind,
+    pub target: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub browser: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CustomFileDoc {
+    #[serde(default)]
+    favorites: Vec<CustomFavorite>,
+}
+
+/// 解析 `<storage_root>/favorites` 目录（模块存储根位于 `<storage_root>/modules/<id>/data`，
+/// 本助手统一回退到共享 `<storage_root>/favorites`）。
+pub fn favorites_dir(storage_root: &Path) -> PathBuf {
+    storage_root.join("favorites")
+}
+
+/// 从任意模块的 `storage.data` (`<root>/modules/<id>/data`) 推导出共享 `<root>/favorites`。
+pub fn favorites_dir_from_module_data(module_data_dir: &Path) -> PathBuf {
+    module_data_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(favorites_dir)
+        .unwrap_or_else(|| module_data_dir.join("favorites"))
+}
+
+pub fn pinned_path(fav_dir: &Path) -> PathBuf {
+    fav_dir.join(PINNED_FILE)
+}
+
+pub fn custom_path(fav_dir: &Path) -> PathBuf {
+    fav_dir.join(CUSTOM_FILE)
+}
+
+pub fn media_dir(fav_dir: &Path) -> PathBuf {
+    fav_dir.join(MEDIA_DIR)
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 为剪贴板内容生成稳定短 ID（用于去重与双向收藏同步）。
+pub fn stable_content_id(prefix: &str, payload: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{hex}")
+}
+
+pub fn load_pinned(fav_dir: &Path) -> Vec<PinnedFavorite> {
+    let path = pinned_path(fav_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    toml::from_str::<PinnedFileDoc>(&raw)
+        .map(|d| d.items)
+        .unwrap_or_default()
+}
+
+pub fn save_pinned(fav_dir: &Path, items: &[PinnedFavorite]) -> std::io::Result<()> {
+    std::fs::create_dir_all(fav_dir)?;
+    let doc = PinnedFileDoc {
+        items: items.to_vec(),
+    };
+    let text = toml::to_string_pretty(&doc).map_err(std::io::Error::other)?;
+    atomic_write(&pinned_path(fav_dir), text.as_bytes())
+}
+
+/// 置顶或更新一条收藏项；若已存在同 `id` 则更新并移到顶部（Single-Writer 串行化）。
+pub fn upsert_pinned(fav_dir: &Path, item: PinnedFavorite) -> std::io::Result<()> {
+    let _guard = PINNED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut items = load_pinned(fav_dir);
+    items.retain(|existing| existing.id != item.id);
+    items.insert(0, item);
+    save_pinned(fav_dir, &items)
+}
+
+/// 移除一条置顶收藏项；返回是否命中移除（Single-Writer 串行化）。
+pub fn remove_pinned(fav_dir: &Path, id: &str) -> std::io::Result<bool> {
+    let _guard = PINNED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut items = load_pinned(fav_dir);
+    let before = items.len();
+    items.retain(|existing| existing.id != id);
+    if items.len() == before {
+        return Ok(false);
+    }
+    save_pinned(fav_dir, &items)?;
+    Ok(true)
+}
+
+/// 将图片副本保留到 `<fav_dir>/media/<id>.png`，避免剪贴板过期清理删掉收藏图片。
+pub fn retain_favorite_image(fav_dir: &Path, id: &str, src: &Path) -> std::io::Result<PathBuf> {
+    let dir = media_dir(fav_dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_id.is_empty() {
+        safe_id = stable_content_id("img", id.as_bytes());
+    }
+    let dst = dir.join(format!("{safe_id}.png"));
+    if src != dst {
+        std::fs::copy(src, &dst)?;
+    }
+    Ok(dst)
+}
+
+const CUSTOM_SEED: &str = r#"# sakana 统一收藏夹（自定义条目）
+# 保存后下一次搜索立即生效，无需重启。
+# 支持类型：kind = "url" | "path" | "snippet"
+#
+# 示例：
+# [[favorites]]
+# title = "GitHub"
+# kind = "url"
+# target = "https://github.com"
+# alias = "gh"
+#
+# [[favorites]]
+# title = "项目目录"
+# kind = "path"
+# target = "~/Projects"
+# alias = "proj"
+#
+# [[favorites]]
+# title = "常用邮箱"
+# kind = "snippet"
+# target = "you@example.com"
+# alias = "mail"
+
+favorites = []
+"#;
+
+pub fn ensure_custom_seeded(fav_dir: &Path) -> PathBuf {
+    let path = custom_path(fav_dir);
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(fav_dir);
+        let _ = atomic_write(&path, CUSTOM_SEED.as_bytes());
+    }
+    path
+}
+
+pub fn load_custom(fav_dir: &Path) -> Vec<CustomFavorite> {
+    let path = custom_path(fav_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    toml::from_str::<CustomFileDoc>(&raw)
+        .map(|d| d.favorites)
+        .unwrap_or_default()
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_upsert_and_remove_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("sakana-fav-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let item = PinnedFavorite {
+            id: stable_content_id("text", b"hello sakana"),
+            kind: FavoriteKind::Snippet,
+            title: "hello sakana".into(),
+            content: "hello sakana".into(),
+            file_paths: Vec::new(),
+            image_path: None,
+            image_width: None,
+            image_height: None,
+            image_size: None,
+            alias: Some("hi".into()),
+            pinned_at: 12345,
+        };
+        upsert_pinned(&dir, item.clone()).unwrap();
+        let loaded = load_pinned(&dir);
+        assert_eq!(loaded, vec![item.clone()]);
+
+        assert!(remove_pinned(&dir, &item.id).unwrap());
+        assert!(load_pinned(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_seed_parses_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("sakana-fav-custom-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = ensure_custom_seeded(&dir);
+        assert!(path.exists());
+        assert!(load_custom(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

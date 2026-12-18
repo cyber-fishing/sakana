@@ -62,13 +62,25 @@ impl ModuleRegistry {
             return Err(RegistryError::DuplicateModule(id));
         }
         let launcher = module.launcher_descriptor();
-        if let Some(trigger) = &launcher.trigger {
+        let all_triggers: Vec<&str> = launcher
+            .trigger
+            .iter()
+            .chain(launcher.aliases.iter())
+            .map(String::as_str)
+            .collect();
+        for &trigger in &all_triggers {
             if trigger.is_empty() {
                 return Err(RegistryError::EmptyTrigger(id));
             }
             for other in self.modules.values() {
-                if other.module.launcher_descriptor().trigger.as_ref() == Some(trigger) {
-                    return Err(RegistryError::DuplicateTrigger(trigger.clone()));
+                let od = other.module.launcher_descriptor();
+                let conflict = od
+                    .trigger
+                    .iter()
+                    .chain(od.aliases.iter())
+                    .any(|t| t == trigger);
+                if conflict {
+                    return Err(RegistryError::DuplicateTrigger(trigger.to_string()));
                 }
             }
         }

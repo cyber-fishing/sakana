@@ -1,0 +1,863 @@
+//! `LauncherState` —— 持有 Core 状态机与 Rune 视图渲染快照。
+//!
+//! 严格遵循「绝不在 `poll()` 内同步唤醒 Waker」原则：后台转发线程把
+//! `CoreEvent` 推入有界同步队列后仅从后台唤醒 UI 线程，`drain_events()` 非阻塞消费。
+
+use crate::icon_cache::PixelCache;
+use futures::StreamExt;
+use rune::{Ime, Key, KeyEvent, Mods, Pixels, TextEdit, Tx, Waker};
+use sakana_core::{
+    ActionMenuModel, Core, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, KEY_HOTKEY, SettingsModel,
+};
+use sakana_protocol::{
+    Hotkey, IconImage, Key as ProtoKey, Modifiers as ProtoModifiers, ModuleId, ResultPresentation,
+    SettingKind, SettingValue, WakeWidget,
+};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+pub const VISIBLE_ROWS: usize = 6;
+pub const WINDOW_WIDTH: f32 = 680.0;
+pub const WINDOW_HEIGHT: f32 = 440.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct EffectContext {
+    pub force_english: bool,
+}
+
+pub type EffectHandler = Box<dyn FnMut(CoreEffect, EffectContext, &mut Tx)>;
+
+pub struct LauncherState {
+    pub core: Core,
+    pub query: TextEdit,
+    pub rows: Vec<ResultPresentation>,
+    rows_module: Option<ModuleId>,
+    pub selected: Option<usize>,
+    pub scroll_offset: usize,
+    pub modal_badge: Option<Arc<str>>,
+    pub wake_widgets: Vec<WakeWidget>,
+    pub error: Option<String>,
+    pub capturing_hotkey: bool,
+    pub editing_setting: Option<(String, TextEdit)>,
+    inline_edit_fallback: TextEdit,
+    pub g3_ime: G3Node,
+    pub preedit: String,
+    pub icon_cache: PixelCache,
+    pending_events: Arc<Mutex<VecDeque<CoreEvent>>>,
+    waker_slot: Arc<Mutex<Option<Waker>>>,
+    effect_handler: Option<EffectHandler>,
+    clipboard_hook: Option<Box<dyn Fn()>>,
+    trim_hook: Option<Box<dyn Fn()>>,
+    pump_started: bool,
+}
+
+impl LauncherState {
+    pub fn new(core: Core) -> Self {
+        let mut query = TextEdit::new("");
+        query.focused = core.is_visible() && !core.in_settings() && !core.in_action_menu();
+        let g3_ime = if !core.is_visible() {
+            G3Node::Restored
+        } else if core.force_english() {
+            G3Node::ForcedEnglish
+        } else {
+            G3Node::UserSwitchedIme
+        };
+        Self {
+            core,
+            query,
+            rows: Vec::new(),
+            rows_module: None,
+            selected: None,
+            scroll_offset: 0,
+            modal_badge: None,
+            wake_widgets: Vec::new(),
+            error: None,
+            capturing_hotkey: false,
+            editing_setting: None,
+            inline_edit_fallback: TextEdit::new(""),
+            g3_ime,
+            preedit: String::new(),
+            icon_cache: PixelCache::default(),
+            pending_events: Arc::new(Mutex::new(VecDeque::new())),
+            waker_slot: Arc::new(Mutex::new(None)),
+            effect_handler: None,
+            clipboard_hook: None,
+            trim_hook: None,
+            pump_started: false,
+        }
+    }
+
+    pub fn set_effect_handler(&mut self, handler: EffectHandler) {
+        self.effect_handler = Some(handler);
+    }
+
+    pub fn set_clipboard_hook(&mut self, hook: Box<dyn Fn()>) {
+        self.clipboard_hook = Some(hook);
+    }
+
+    pub fn set_trim_hook(&mut self, hook: Box<dyn Fn()>) {
+        self.trim_hook = Some(hook);
+    }
+
+    pub fn notify_clipboard_changed(&self) {
+        if let Some(cb) = self.clipboard_hook.as_ref() {
+            cb();
+        }
+    }
+
+    pub fn force_english(&self) -> bool {
+        self.core.force_english()
+    }
+
+    /// 供设置页行内输入框 `on_edit` 使用的无 panic 访问器：
+    /// 若在同帧失焦/提交已清掉 `editing_setting`，安全回退到空缓冲，永不 panic。
+    pub fn inline_edit_mut(&mut self) -> &mut TextEdit {
+        if let Some((_, edit)) = self.editing_setting.as_mut() {
+            edit
+        } else {
+            self.inline_edit_fallback.clear();
+            &mut self.inline_edit_fallback
+        }
+    }
+
+    /// 当前 `G1` 表面与模态节点（委托给 Core 单一真相）。
+    pub fn g1_node(&self) -> G1Node {
+        self.core.g1_node()
+    }
+
+    /// 当前 `G2` 浮层与焦点仲裁节点（唯一真相，覆盖 Core 与 UI 瞬态浮层）。
+    pub fn g2_node(&self) -> G2Node {
+        if !self.core.is_visible() {
+            G2Node::Inactive
+        } else if self.core.in_settings() {
+            if self.capturing_hotkey {
+                G2Node::HotkeyCapture
+            } else if self.editing_setting.is_some() {
+                G2Node::SettingsTextEdit
+            } else {
+                G2Node::SettingsNav
+            }
+        } else if self.core.in_action_menu() {
+            G2Node::ActionMenuOverlay
+        } else if self.core.session().is_some() {
+            G2Node::SearchInput
+        } else {
+            G2Node::Inactive
+        }
+    }
+
+    /// 当前 `G3` IME 强切英文与僵尸提交状态节点（与 Rune `TextEdit::is_composing()` 统一）。
+    pub fn g3_node(&self) -> G3Node {
+        if !self.core.is_visible() {
+            G3Node::Restored
+        } else if self.query.is_composing() || !self.preedit.is_empty() {
+            G3Node::ImeComposing
+        } else {
+            self.g3_ime
+        }
+    }
+
+    /// 实时预编辑文本（优先读取 Rune 聚焦 `TextEdit` 的组合串）。
+    pub fn active_preedit(&self) -> &str {
+        if let Some((text, _)) = self.query.preedit() {
+            text
+        } else {
+            &self.preedit
+        }
+    }
+
+    /// 内部主动取消进行中的 IME 组合并进入 `ImeCancelledDrain` 吞噬滞后僵尸提交。
+    pub fn cancel_ime_for_transition(&mut self) {
+        if self.query.is_composing() || !self.preedit.is_empty() {
+            self.query.cancel_composition();
+            self.preedit.clear();
+            if self.core.is_visible() {
+                self.g3_ime = G3Node::ImeCancelledDrain;
+            }
+        }
+    }
+
+    /// 按当前 `G1` / `G2` 节点同步 `TextEdit` 焦点与 IME OnExit 清理不变量。
+    fn sync_focus_and_ime(&mut self) {
+        let search_focused = self.g1_node().is_search() && self.g2_node() == G2Node::SearchInput;
+        if !search_focused {
+            if self.query.is_composing() || !self.preedit.is_empty() {
+                self.query.cancel_composition();
+                self.preedit.clear();
+                if self.core.is_visible() {
+                    self.g3_ime = G3Node::ImeCancelledDrain;
+                }
+            }
+            self.query.focused = false;
+        } else {
+            self.query.focused = true;
+        }
+        if !self.core.is_visible() {
+            self.query.cancel_composition();
+            self.query.focused = false;
+            self.preedit.clear();
+            self.g3_ime = G3Node::Restored;
+            self.capturing_hotkey = false;
+            self.editing_setting = None;
+        } else if self.g3_ime == G3Node::Restored {
+            self.g3_ime = if self.core.force_english() {
+                G3Node::ForcedEnglish
+            } else {
+                G3Node::UserSwitchedIme
+            };
+        }
+    }
+
+    /// 处理系统 IME 事件（受 `G2` 焦点范围与 `G3` 僵尸提交防线门控）。
+    pub fn handle_ime(&mut self, ime: &Ime, tx: &mut Tx) -> bool {
+        match ime {
+            Ime::Enabled | Ime::Select(_) => false,
+            Ime::Disabled => {
+                if self.g3_ime == G3Node::ImeComposing {
+                    self.preedit.clear();
+                    self.g3_ime = if self.core.is_visible() {
+                        G3Node::ImeCancelledDrain
+                    } else {
+                        G3Node::Restored
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            Ime::Preedit(text, _, _) => {
+                if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
+                    // 阻断非搜索态的预编辑穿透
+                    self.preedit.clear();
+                    return true;
+                }
+                if text.is_empty() {
+                    self.preedit.clear();
+                    if self.g3_ime == G3Node::ImeComposing {
+                        self.g3_ime = G3Node::UserSwitchedIme;
+                    }
+                } else {
+                    self.preedit = text.clone();
+                    self.g3_ime = G3Node::ImeComposing;
+                }
+                true
+            }
+            Ime::Commit(text) => {
+                if self.g3_ime == G3Node::ImeCancelledDrain {
+                    // 吞噬取消/失焦后的平台滞后僵尸提交，不污染搜索输入
+                    self.preedit.clear();
+                    self.g3_ime = if self.core.is_visible() {
+                        G3Node::UserSwitchedIme
+                    } else {
+                        G3Node::Restored
+                    };
+                    return true;
+                }
+                if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
+                    self.preedit.clear();
+                    return true;
+                }
+                self.preedit.clear();
+                self.g3_ime = G3Node::UserSwitchedIme;
+                if !text.is_empty() {
+                    self.query.text.push_str(text);
+                    self.on_query_text_changed(tx);
+                }
+                true
+            }
+        }
+    }
+
+    /// 启动后台事件转发线程（将 Core 异步事件泵入队列并唤醒 Rune UI 线程）。
+    pub fn attach_waker(&mut self, waker: Waker) {
+        *self.waker_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
+        if self.pump_started {
+            return;
+        }
+        self.pump_started = true;
+        let mut rx = self.core.take_event_receiver();
+        let queue = Arc::clone(&self.pending_events);
+        let waker_slot = Arc::clone(&self.waker_slot);
+        let _ = std::thread::Builder::new()
+            .name("sakana-core-pump".into())
+            .spawn(move || {
+                futures::executor::block_on(async move {
+                    while let Some(ev) = rx.next().await {
+                        queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(ev);
+                        if let Some(w) = waker_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                        {
+                            w();
+                        }
+                    }
+                });
+            });
+    }
+
+    /// 供 `AppSpec::poll` 与无头测试非阻塞消费队列中的 CoreEvent。
+    pub fn drain_core_events(&mut self, tx: &mut Tx) -> bool {
+        let drained: Vec<CoreEvent> = {
+            let mut q = self
+                .pending_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        if drained.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        for ev in drained {
+            if self.core.handle_event(ev) {
+                any_changed = true;
+            }
+        }
+        self.after_core_change(any_changed, tx);
+        any_changed
+    }
+
+    /// 直接把单个 CoreEvent 送入 Core（供宿主回调或无头测试同步驱动）。
+    pub fn dispatch_core_event(&mut self, ev: CoreEvent, tx: &mut Tx) {
+        let changed = self.core.handle_event(ev);
+        self.after_core_change(changed, tx);
+    }
+
+    pub fn after_core_change(&mut self, changed: bool, tx: &mut Tx) {
+        if changed {
+            self.refresh_snapshot();
+        }
+        let effects = self.core.take_effects();
+        let eff_ctx = EffectContext {
+            force_english: self.core.force_english(),
+        };
+        for effect in effects {
+            if effect == CoreEffect::ShowLauncher {
+                self.preedit.clear();
+                self.g3_ime = if eff_ctx.force_english {
+                    G3Node::ForcedEnglish
+                } else {
+                    G3Node::UserSwitchedIme
+                };
+            }
+            if effect == CoreEffect::FocusInput {
+                self.query.focused = true;
+            }
+            if effect == CoreEffect::HideLauncher {
+                self.g3_ime = G3Node::Restored;
+                self.preedit.clear();
+                self.capturing_hotkey = false;
+                self.editing_setting = None;
+                self.trim_memory();
+            }
+            if let Some(handler) = self.effect_handler.as_mut() {
+                handler(effect, eff_ctx, tx);
+            }
+        }
+        // OnExit 清理不变量：任何时候脱离对应状态节点，瞬态状态与焦点必须严格对齐。
+        if !self.core.in_settings() {
+            self.capturing_hotkey = false;
+            self.editing_setting = None;
+        }
+        self.sync_focus_and_ime();
+    }
+
+    /// 同步 Core 状态到 UI 渲染快照（含防频闪保护与滚动视窗计算）。
+    pub fn refresh_snapshot(&mut self) {
+        let Some(session) = self.core.session() else {
+            self.query.clear();
+            self.rows.clear();
+            self.rows_module = None;
+            self.selected = None;
+            self.scroll_offset = 0;
+            self.modal_badge = None;
+            self.wake_widgets.clear();
+            self.error = None;
+            self.sync_focus_and_ime();
+            return;
+        };
+
+        if self.query.text != session.raw_input {
+            self.query = TextEdit::new(&session.raw_input);
+        }
+        self.modal_badge = self.core.active_modal_badge();
+        self.wake_widgets = self.core.wake_widgets();
+        self.error = session.error.as_ref().map(ToString::to_string);
+
+        // 跨模态切换立即清空上一模态的旧行，避免剪贴板徽章下短闪应用列表；
+        // 仅在同一模态内部键入时保留上一批渲染行做防频闪保护。
+        let same_module = self.rows_module.as_ref() == Some(&session.active_module);
+        if session.results.is_empty() && session.results_pending && !self.rows.is_empty() {
+            if same_module {
+                self.sync_focus_and_ime();
+                return;
+            }
+            self.rows.clear();
+            self.rows_module = Some(session.active_module.clone());
+            self.selected = None;
+            self.scroll_offset = 0;
+            self.sync_focus_and_ime();
+            return;
+        }
+
+        let selected = session.selected;
+        let active_module = session.active_module.clone();
+        let items = session.results.clone();
+        self.rows = items
+            .iter()
+            .filter_map(|item| self.core.present(item))
+            .collect();
+        self.rows_module = Some(active_module);
+        self.selected = selected.filter(|&i| i < self.rows.len());
+
+        // 预上传可见行图标和选中项预览缩略图，避免 view() 需要可变借用。
+        match self.selected {
+            None => self.scroll_offset = 0,
+            Some(sel) => {
+                if sel < self.scroll_offset {
+                    self.scroll_offset = sel;
+                } else if sel >= self.scroll_offset + VISIBLE_ROWS {
+                    self.scroll_offset = sel + 1 - VISIBLE_ROWS;
+                }
+            }
+        }
+        let end = (self.scroll_offset + VISIBLE_ROWS).min(self.rows.len());
+        let icons_to_upload: Vec<IconImage> = self.rows[self.scroll_offset..end]
+            .iter()
+            .filter_map(|r| {
+                r.icon
+                    .as_ref()
+                    .map(|sakana_protocol::ResultIcon::Raster(img)| img.clone())
+            })
+            .collect();
+        for img in &icons_to_upload {
+            let _ = self.icon_cache.get_or_upload(img);
+        }
+        if let Some(sel) = self.selected
+            && let Some(sakana_protocol::ResultPreview::Image {
+                thumbnail: Some(thumb),
+                ..
+            }) = self.rows.get(sel).and_then(|r| r.preview.as_ref())
+        {
+            let thumb_clone = thumb.clone();
+            let _ = self.icon_cache.get_or_upload(&thumb_clone);
+        }
+    }
+
+    pub fn lookup_pixels(&self, icon: &IconImage) -> Option<Pixels> {
+        self.icon_cache.get(icon)
+    }
+
+    pub fn on_query_text_changed(&mut self, tx: &mut Tx) {
+        if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
+            if let Some(sess) = self.core.session() {
+                self.query = TextEdit::new(&sess.raw_input);
+            } else {
+                self.query.clear();
+            }
+            self.sync_focus_and_ime();
+            return;
+        }
+        // G3::ImeCancelledDrain：平台滞后 Ime::Commit 绕过 KeyEvent 直接改动 TextEdit，
+        // 在此立即回滚并吞噬僵尸文本，绝不写入 S1Session。
+        if self.g3_ime == G3Node::ImeCancelledDrain {
+            let clean = self
+                .core
+                .session()
+                .map(|s| s.raw_input.clone())
+                .unwrap_or_default();
+            self.query = TextEdit::new(&clean);
+            self.query.focused = true;
+            self.g3_ime = G3Node::UserSwitchedIme;
+            return;
+        }
+        let text = self.query.text.clone();
+        self.core.input_changed(text);
+        self.after_core_change(true, tx);
+    }
+
+    pub fn handle_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        // HotkeyCapture 最高优先级：允许录制 Cmd+, 等快捷键而不被设置快捷键劫持
+        if self.g2_node() == G2Node::HotkeyCapture {
+            return self.handle_settings_key(ev, tx);
+        }
+
+        // Cmd+, / Ctrl+, 直达设置页（隐藏态不消费）
+        if self.core.is_visible()
+            && (ev.is_command(',')
+                || ((ev.mods.cmd || ev.mods.ctrl)
+                    && matches!(ev.key, Key::Text(ref t) if t == ",")))
+        {
+            tx.motion(rune::tok::motion::SNAPPY);
+            self.core.open_settings();
+            self.after_core_change(true, tx);
+            return true;
+        }
+
+        if self.core.in_settings() {
+            return self.handle_settings_key(ev, tx);
+        }
+
+        if self.core.in_action_menu() {
+            return match ev.key {
+                Key::Down => {
+                    tx.motion(rune::tok::motion::SNAPPY);
+                    self.core.action_menu_select_next();
+                    self.after_core_change(true, tx);
+                    true
+                }
+                Key::Up => {
+                    tx.motion(rune::tok::motion::SNAPPY);
+                    self.core.action_menu_select_prev();
+                    self.after_core_change(true, tx);
+                    true
+                }
+                Key::Enter => {
+                    self.core.activate_action_menu_selection();
+                    self.after_core_change(true, tx);
+                    true
+                }
+                Key::Escape | Key::Tab => {
+                    tx.motion(rune::tok::motion::SNAPPY);
+                    self.core.close_action_menu();
+                    self.after_core_change(true, tx);
+                    true
+                }
+                _ => true,
+            };
+        }
+
+        if !self.g1_node().is_search() {
+            return false;
+        }
+
+        // IME 组合输入态：Esc 优先取消预编辑并进入僵尸提交吞噬态，不误关窗口
+        if (self.query.is_composing() || self.g3_ime == G3Node::ImeComposing)
+            && ev.key == Key::Escape
+        {
+            self.query.cancel_composition();
+            self.preedit.clear();
+            self.g3_ime = G3Node::ImeCancelledDrain;
+            return true;
+        }
+        if self.g3_ime == G3Node::ImeCancelledDrain {
+            self.g3_ime = G3Node::UserSwitchedIme;
+        }
+
+        match &ev.key {
+            Key::Down => {
+                tx.motion(rune::tok::motion::SNAPPY);
+                self.core.select_next();
+                self.after_core_change(true, tx);
+                true
+            }
+            Key::Up => {
+                tx.motion(rune::tok::motion::SNAPPY);
+                self.core.select_prev();
+                self.after_core_change(true, tx);
+                true
+            }
+            Key::Tab => {
+                tx.motion(rune::tok::motion::SNAPPY);
+                self.core.open_action_menu();
+                self.after_core_change(true, tx);
+                true
+            }
+            Key::Escape => {
+                if !self.query.text.is_empty() {
+                    self.query.clear();
+                    self.core.input_changed(String::new());
+                    self.after_core_change(true, tx);
+                } else {
+                    self.core.close_session();
+                    self.after_core_change(true, tx);
+                }
+                true
+            }
+            // 若用户拖动标题栏或点击空白处导致 Rune text_input 临时失焦，
+            // 任何文本输入立即自动恢复搜索框聚焦并录入，保证键盘流绝不断档。
+            Key::Text(t)
+                if !self.query.focused && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt =>
+            {
+                self.query.focused = true;
+                self.query.text.push_str(t);
+                self.on_query_text_changed(tx);
+                true
+            }
+            Key::Backspace if !self.query.focused => {
+                self.query.focused = true;
+                self.query.text.pop();
+                self.on_query_text_changed(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn on_submit(&mut self, tx: &mut Tx) {
+        if self.core.in_settings() {
+            self.activate_selected_setting(tx);
+        } else if self.core.in_action_menu() {
+            self.core.activate_action_menu_selection();
+            self.after_core_change(true, tx);
+        } else {
+            self.core.activate_selected();
+            self.after_core_change(true, tx);
+        }
+    }
+
+    pub fn select_and_activate_row(&mut self, index: usize, tx: &mut Tx) {
+        if !self.g2_node().allows_result_row_press() {
+            return;
+        }
+        if let Some(s) = self.core.session()
+            && index < s.results.len()
+        {
+            // 先把选中项移动到点击行再激活
+            let current = s.selected.unwrap_or(0);
+            if index > current {
+                for _ in 0..(index - current) {
+                    self.core.select_next();
+                }
+            } else {
+                for _ in 0..(current - index) {
+                    self.core.select_prev();
+                }
+            }
+            self.core.activate_selected();
+            self.after_core_change(true, tx);
+        }
+    }
+
+    pub fn select_and_activate_action_menu(&mut self, index: usize, tx: &mut Tx) {
+        if let Some(model) = self.core.action_menu_model()
+            && index < model.rows.len()
+        {
+            let cur = model.selected;
+            if index > cur {
+                for _ in 0..(index - cur) {
+                    self.core.action_menu_select_next();
+                }
+            } else {
+                for _ in 0..(cur - index) {
+                    self.core.action_menu_select_prev();
+                }
+            }
+            self.core.activate_action_menu_selection();
+            self.after_core_change(true, tx);
+        }
+    }
+
+    fn handle_settings_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.capturing_hotkey {
+            if ev.key == Key::Escape {
+                self.capturing_hotkey = false;
+                return true;
+            }
+            if let Some(hk) = key_event_to_hotkey(ev) {
+                self.capturing_hotkey = false;
+                let _ = self
+                    .core
+                    .apply_setting_from_ui(KEY_HOTKEY, SettingValue::Hotkey(hk));
+                self.after_core_change(true, tx);
+            }
+            return true;
+        }
+
+        if let Some((key, edit)) = self.editing_setting.take() {
+            match ev.key {
+                Key::Escape => return true,
+                Key::Enter => {
+                    let _ = self.core.apply_setting_text_from_ui(&key, &edit.text);
+                    self.after_core_change(true, tx);
+                    return true;
+                }
+                _ => {
+                    self.editing_setting = Some((key, edit));
+                    return false;
+                }
+            }
+        }
+
+        match ev.key {
+            Key::Escape => {
+                self.core.dismiss_settings();
+                self.after_core_change(true, tx);
+                true
+            }
+            Key::Down => {
+                self.core.settings_select_next();
+                self.after_core_change(true, tx);
+                true
+            }
+            Key::Up => {
+                self.core.settings_select_prev();
+                self.after_core_change(true, tx);
+                true
+            }
+            Key::Enter => {
+                self.activate_selected_setting(tx);
+                true
+            }
+            Key::Left | Key::Right => {
+                self.cycle_enum_setting(ev.key == Key::Right, tx);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    pub fn activate_selected_setting(&mut self, tx: &mut Tx) {
+        let Some(model) = self.core.settings_model() else {
+            return;
+        };
+        let Some(row) = model.rows.get(model.selected) else {
+            return;
+        };
+        match row.kind {
+            SettingKind::Bool => {
+                if let SettingValue::Bool(cur) = row.value {
+                    tx.motion(rune::tok::motion::SNAPPY);
+                    let _ = self
+                        .core
+                        .apply_setting_from_ui(row.key.as_ref(), SettingValue::Bool(!cur));
+                    self.after_core_change(true, tx);
+                }
+            }
+            SettingKind::Hotkey => {
+                self.capturing_hotkey = true;
+            }
+            SettingKind::Path => {
+                let _ = self.core.open_setting_path_from_ui(row.key.as_ref());
+                self.after_core_change(true, tx);
+            }
+            SettingKind::String => {
+                let initial = match &row.value {
+                    SettingValue::String(s) => s.as_str(),
+                    _ => "",
+                };
+                let mut te = TextEdit::new(initial);
+                te.focused = true;
+                self.editing_setting = Some((row.key.to_string(), te));
+            }
+            SettingKind::Integer { .. } => {
+                let initial = match row.value {
+                    SettingValue::Integer(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                let mut te = TextEdit::new(&initial);
+                te.focused = true;
+                self.editing_setting = Some((row.key.to_string(), te));
+            }
+            SettingKind::Enum(_) => {
+                self.cycle_enum_setting(true, tx);
+            }
+        }
+    }
+
+    fn cycle_enum_setting(&mut self, forward: bool, tx: &mut Tx) {
+        let Some(model) = self.core.settings_model() else {
+            return;
+        };
+        let Some(row) = model.rows.get(model.selected) else {
+            return;
+        };
+        let SettingKind::Enum(options) = row.kind else {
+            return;
+        };
+        if options.is_empty() {
+            return;
+        }
+        let cur_idx = match &row.value {
+            SettingValue::Enum(v) => options.iter().position(|o| o.value == v).unwrap_or(0),
+            _ => 0,
+        };
+        let next_idx = if forward {
+            (cur_idx + 1) % options.len()
+        } else {
+            (cur_idx + options.len() - 1) % options.len()
+        };
+        let _ = self.core.apply_setting_from_ui(
+            row.key.as_ref(),
+            SettingValue::Enum(options[next_idx].value.to_string()),
+        );
+        self.after_core_change(true, tx);
+    }
+
+    pub fn settings_model(&self) -> Option<SettingsModel> {
+        self.core.settings_model()
+    }
+
+    pub fn action_menu_model(&self) -> Option<ActionMenuModel> {
+        self.core.action_menu_model()
+    }
+
+    pub fn trim_memory(&mut self) {
+        self.icon_cache.clear();
+        if let Some(cb) = self.trim_hook.as_ref() {
+            cb();
+        }
+    }
+}
+
+fn key_event_to_hotkey(ev: &KeyEvent) -> Option<Hotkey> {
+    let key = match &ev.key {
+        Key::Text(t) if t == " " => ProtoKey::Space,
+        Key::Command(' ') => ProtoKey::Space,
+        Key::Command(ch) if ch.is_ascii_graphic() => ProtoKey::Char(ch.to_ascii_lowercase()),
+        Key::Tab => ProtoKey::Tab,
+        Key::Enter => ProtoKey::Enter,
+        Key::Backspace => ProtoKey::Backspace,
+        Key::Delete => ProtoKey::Delete,
+        Key::Up => ProtoKey::Up,
+        Key::Down => ProtoKey::Down,
+        Key::Left => ProtoKey::Left,
+        Key::Right => ProtoKey::Right,
+        Key::Home => ProtoKey::Home,
+        Key::End => ProtoKey::End,
+        Key::PageUp => ProtoKey::PageUp,
+        Key::PageDown => ProtoKey::PageDown,
+        Key::Function(1) => ProtoKey::F1,
+        Key::Function(2) => ProtoKey::F2,
+        Key::Function(3) => ProtoKey::F3,
+        Key::Function(4) => ProtoKey::F4,
+        Key::Function(5) => ProtoKey::F5,
+        Key::Function(6) => ProtoKey::F6,
+        Key::Function(7) => ProtoKey::F7,
+        Key::Function(8) => ProtoKey::F8,
+        Key::Function(9) => ProtoKey::F9,
+        Key::Function(10) => ProtoKey::F10,
+        Key::Function(11) => ProtoKey::F11,
+        Key::Function(12) => ProtoKey::F12,
+        Key::Text(t) if t.chars().count() == 1 => {
+            let ch = t.chars().next()?;
+            if ch.is_ascii_graphic() {
+                ProtoKey::Char(ch.to_ascii_lowercase())
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let Mods {
+        ctrl,
+        alt,
+        shift,
+        cmd,
+        logo,
+    } = ev.mods;
+    let modifiers = ProtoModifiers {
+        ctrl,
+        alt,
+        shift,
+        super_key: cmd || logo,
+    };
+    if modifiers.is_empty() {
+        return None;
+    }
+    Some(Hotkey { modifiers, key })
+}

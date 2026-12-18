@@ -1,64 +1,103 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/sakana",
     "crates/sakana-core",
+    "crates/sakana-macos",
     "crates/sakana-module-app",
-    "crates/sakana-module-bookmark",
-    "crates/sakana-module-file",
-    "crates/sakana-module-system",
-    "crates/sakana-module-web",
+    "crates/sakana-module-clipboard",
+    "crates/sakana-module-ext",
+    "crates/sakana-module-favorites",
     "crates/sakana-protocol",
     "crates/sakana-ui",
     "crates/sakana-util-common",
-    "crates/sakana-util-win",
-    "crates/sakana-windows",
 ]
 
 [workspace.package]
 edition = "2024"
-# 版本单点递进：发布时只改这一行（binary 与 lib 同步走）。
-version = "0.7.3"
+version = "0.8.0"
 
-# crate 统一 sakana- 前缀。`sakana` 为 binary(composition root)。
 [workspace.dependencies]
 sakana-protocol = { path = "crates/sakana-protocol" }
 sakana-core = { path = "crates/sakana-core" }
 sakana-ui = { path = "crates/sakana-ui" }
-sakana-windows = { path = "crates/sakana-windows" }
-sakana-module-app = { path = "crates/sakana-module-app" }
-sakana-module-bookmark = { path = "crates/sakana-module-bookmark" }
-sakana-module-file = { path = "crates/sakana-module-file" }
-sakana-module-system = { path = "crates/sakana-module-system" }
-sakana-module-web = { path = "crates/sakana-module-web" }
+sakana-macos = { path = "crates/sakana-macos" }
 sakana-util-common = { path = "crates/sakana-util-common" }
-sakana-util-win = { path = "crates/sakana-util-win" }
+sakana-module-app = { path = "crates/sakana-module-app" }
+sakana-module-clipboard = { path = "crates/sakana-module-clipboard" }
+sakana-module-favorites = { path = "crates/sakana-module-favorites" }
+sakana-module-ext = { path = "crates/sakana-module-ext" }
 
+# Rune UI host (lean feature set: zero media/audio/hunspell/studio/webview bloat).
+rune = { git = "https://github.com/anomalyco/rune", rev = "959f2f0f07448ce17909e0764108e4d03262babb", default-features = false, features = [
+    "accessibility",
+    "bmp",
+    "cpu-boot",
+    "dbus",
+    "desktop-shell",
+    "embedded-sans",
+    "full-runtime",
+    "gif",
+    "headless",
+    "jpeg",
+    "layer-effects",
+    "metal-backend",
+    "metal-wgsl-compiler",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "uber-shaders",
+    "webp",
+    "wgsl-compiler",
+    "x11",
+] }
+
+cc = "1"
+dirs = "6"
 futures = "0.3"
-gpui = { version = "0.2", default-features = false, features = ["windows-manifest"] }
-toml = "1"
-windows = "0.62"
-windows-future = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 pinyin = "0.10"
+plist = "1"
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+toml = "1"
 
-# 日常开发只保留文件/行号信息，减少 PDB 生成、链接时间和 target 占用。
+# Tiered dev compilation (learned from Pica / Rune): line tables shrink debug linker RAM,
+# while optimized Rune leaf crates keep local interaction smooth.
+# Never use opt-level = 1 for dependencies (rustc aarch64 PartialEq codegen bug).
 [profile.dev]
 debug = "line-tables-only"
 
-# 第三方依赖通常不需要调试符号；工作区 crate 仍保留行号回溯。
 [profile.dev.package."*"]
+opt-level = 2
 debug = false
 
-# 需要变量级调试时使用：cargo build --profile debugging
-[profile.debugging]
-inherits = "dev"
-debug = "full"
+[profile.dev.package.rune]
+opt-level = 3
+[profile.dev.package.rune-paint]
+opt-level = 3
+[profile.dev.package.rune-text]
+opt-level = 3
+[profile.dev.package.rune-render-core]
+opt-level = 3
+[profile.dev.package.rune-gpu]
+opt-level = 3
 
-# 发行构建:调试符号不进 exe(分发从来不带 PDB);thin LTO + 单
-# 代码生成单元,换链接时间要小二进制与更少的跨 crate 边界——
-# 加载、Defender 扫描、启动路径都受益。
 [profile.release]
-strip = "symbols"
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "warn"

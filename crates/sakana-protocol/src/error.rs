@@ -8,6 +8,7 @@ pub enum ModuleError {
     Unavailable(String),
     QueryFailed(String),
     ActivationFailed(String),
+    Io(String),
     InvalidState(String),
     Internal(String),
 }
@@ -18,6 +19,7 @@ impl fmt::Display for ModuleError {
             Self::Unavailable(m) => write!(f, "module unavailable: {m}"),
             Self::QueryFailed(m) => write!(f, "query failed: {m}"),
             Self::ActivationFailed(m) => write!(f, "activation failed: {m}"),
+            Self::Io(m) => write!(f, "io error: {m}"),
             Self::InvalidState(m) => write!(f, "invalid state: {m}"),
             Self::Internal(m) => write!(f, "internal error: {m}"),
         }

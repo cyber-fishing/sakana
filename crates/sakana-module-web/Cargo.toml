@@ -1,9 +1,0 @@
-[package]
-name = "sakana-module-web"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-sakana-protocol.workspace = true
-sakana-util-common.workspace = true
-sakana-util-win.workspace = true

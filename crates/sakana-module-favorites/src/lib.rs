@@ -1,0 +1,682 @@
+//! sakana-module-favorites —— 统一收藏夹（方案 A，触发词 `f` / `b`）。
+//!
+//! 聚合三类高频常用物（均按 mtime 懒刷新，零常驻 watcher）：
+//! 1. 剪贴板置顶收藏项（`favorites/pinned.toml`：文本片段 / 链接 / 图片 / 文件）
+//! 2. 自定义快捷收藏（`favorites/custom.toml`：URL / 本地路径 / 文本片段）
+//! 3. macOS 浏览器书签（Chrome / Arc / Edge / Brave / Safari）
+
+mod browsers;
+
+use sakana_macos::{launch, pasteboard};
+use sakana_protocol::*;
+use sakana_util_common::favorites_store::{
+    self, FavoriteKind, PinnedFavorite, custom_path, ensure_custom_seeded,
+    favorites_dir_from_module_data, pinned_path,
+};
+use sakana_util_common::{matcher, pinyin_index, url, usage_bonus};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+const ACTION_SECONDARY: ActionId = ActionId(1);
+const ACTION_UNPIN: ActionId = ActionId(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FavSource {
+    Pinned,
+    Custom,
+    Browser(&'static str),
+}
+
+impl FavSource {
+    fn badge_label(self) -> &'static str {
+        match self {
+            Self::Pinned => "置顶",
+            Self::Custom => "收藏",
+            Self::Browser(name) => name,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FavoriteEntry {
+    id: u64,
+    item_key: String,
+    pinned_id: Option<String>,
+    source: FavSource,
+    kind: FavoriteKind,
+    title: Arc<str>,
+    subtitle: Arc<str>,
+    target: String,
+    file_paths: Vec<String>,
+    image_path: Option<String>,
+    image_dims: Option<(u32, u32, u64)>,
+    browser_app: Option<String>,
+    alias: Option<String>,
+    domain: String,
+    pinyin_full: String,
+    pinyin_initials: String,
+}
+
+#[derive(Default)]
+struct CacheSnapshot {
+    fav_dir: PathBuf,
+    home_dir: Option<PathBuf>,
+    custom_file_path: PathBuf,
+    pinned_mtime: Option<SystemTime>,
+    custom_mtime: Option<SystemTime>,
+    browser_fp: Vec<(PathBuf, Option<SystemTime>)>,
+    entries: Arc<Vec<Arc<FavoriteEntry>>>,
+}
+
+impl CacheSnapshot {
+    fn refresh_if_needed(&mut self) -> Arc<Vec<Arc<FavoriteEntry>>> {
+        let p_mtime = file_mtime(&pinned_path(&self.fav_dir));
+        let c_mtime = file_mtime(&custom_path(&self.fav_dir));
+        let b_paths: Vec<PathBuf> = self.browser_fp.iter().map(|(p, _)| p.clone()).collect();
+        let b_changed =
+            self.entries.is_empty() || browsers::fingerprint(&b_paths) != self.browser_fp;
+
+        if !b_changed && p_mtime == self.pinned_mtime && c_mtime == self.custom_mtime {
+            return Arc::clone(&self.entries);
+        }
+
+        let mut list: Vec<Arc<FavoriteEntry>> = Vec::new();
+        let mut next_id = 1u64;
+
+        // 1. 剪贴板置顶收藏项
+        for pin in favorites_store::load_pinned(&self.fav_dir) {
+            list.push(Arc::new(entry_from_pinned(next_id, pin)));
+            next_id += 1;
+        }
+
+        // 2. 用户自定义快捷收藏（favorites/custom.toml）
+        for custom in favorites_store::load_custom(&self.fav_dir) {
+            let expanded = expand_tilde(&custom.target, self.home_dir.as_deref());
+            let domain = if custom.kind == FavoriteKind::Url {
+                url::extract_domain(&expanded)
+            } else {
+                String::new()
+            };
+            let (py_full, py_init) = pinyin_index::keys(&custom.title);
+            let item_key = format!("custom:{}:{expanded}", custom.title);
+            list.push(Arc::new(FavoriteEntry {
+                id: next_id,
+                item_key,
+                pinned_id: None,
+                source: FavSource::Custom,
+                kind: custom.kind,
+                title: Arc::from(custom.title),
+                subtitle: Arc::from(if domain.is_empty() {
+                    expanded.as_str()
+                } else {
+                    domain.as_str()
+                }),
+                target: expanded,
+                file_paths: Vec::new(),
+                image_path: None,
+                image_dims: None,
+                browser_app: custom.browser,
+                alias: custom.alias,
+                domain,
+                pinyin_full: py_full,
+                pinyin_initials: py_init,
+            }));
+            next_id += 1;
+        }
+
+        // 3. 浏览器书签（macOS Chrome / Arc / Edge / Brave / Safari）
+        if let Some(home) = &self.home_dir {
+            let (bookmarks, fp) = browsers::load_all_bookmarks(home);
+            self.browser_fp = fp;
+            for bm in bookmarks {
+                let domain = url::extract_domain(&bm.url);
+                let (py_full, py_init) = pinyin_index::keys(&bm.title);
+                let item_key = format!("bm:{}:{}", bm.browser_name, bm.url);
+                list.push(Arc::new(FavoriteEntry {
+                    id: next_id,
+                    item_key,
+                    pinned_id: None,
+                    source: FavSource::Browser(bm.browser_name),
+                    kind: FavoriteKind::Url,
+                    title: Arc::from(bm.title),
+                    subtitle: Arc::from(domain.as_str()),
+                    target: bm.url,
+                    file_paths: Vec::new(),
+                    image_path: None,
+                    image_dims: None,
+                    browser_app: Some(bm.browser_app.to_string()),
+                    alias: None,
+                    domain,
+                    pinyin_full: py_full,
+                    pinyin_initials: py_init,
+                }));
+                next_id += 1;
+            }
+        }
+
+        self.pinned_mtime = p_mtime;
+        self.custom_mtime = c_mtime;
+        self.entries = Arc::new(list);
+        Arc::clone(&self.entries)
+    }
+}
+
+fn entry_from_pinned(id: u64, pin: PinnedFavorite) -> FavoriteEntry {
+    let (py_full, py_init) = pinyin_index::keys(&pin.title);
+    let domain = if pin.kind == FavoriteKind::Url {
+        url::extract_domain(&pin.content)
+    } else {
+        String::new()
+    };
+    let subtitle = match pin.kind {
+        FavoriteKind::Url => domain.clone(),
+        FavoriteKind::Image => format!(
+            "图片 {}×{}",
+            pin.image_width.unwrap_or(0),
+            pin.image_height.unwrap_or(0)
+        ),
+        FavoriteKind::Files => pin
+            .file_paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "已收藏文件".into()),
+        FavoriteKind::Path | FavoriteKind::Snippet => {
+            format!("{} 字符", pin.content.chars().count())
+        }
+    };
+    FavoriteEntry {
+        id,
+        item_key: format!("pin:{}", pin.id),
+        pinned_id: Some(pin.id),
+        source: FavSource::Pinned,
+        kind: pin.kind,
+        title: Arc::from(pin.title),
+        subtitle: Arc::from(subtitle),
+        target: pin.content,
+        file_paths: pin.file_paths,
+        image_path: pin.image_path,
+        image_dims: pin
+            .image_width
+            .zip(pin.image_height)
+            .map(|(w, h)| (w, h, pin.image_size.unwrap_or(0))),
+        browser_app: None,
+        alias: pin.alias,
+        domain,
+        pinyin_full: py_full,
+        pinyin_initials: py_init,
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn expand_tilde(raw: &str, home: Option<&Path>) -> String {
+    if let (Some(rest), Some(h)) = (raw.strip_prefix("~/"), home) {
+        return h.join(rest).to_string_lossy().into_owned();
+    }
+    raw.to_string()
+}
+
+pub struct FavoritesModule {
+    descriptor: ModuleDescriptor,
+    cache: Arc<Mutex<CacheSnapshot>>,
+    usage: Option<UsageReader>,
+    custom_home_override: Option<PathBuf>,
+}
+
+impl FavoritesModule {
+    pub fn new() -> Self {
+        Self {
+            descriptor: ModuleDescriptor {
+                id: ModuleId::from_static("favorites"),
+                name: "收藏夹",
+                version: "0.8.0",
+            },
+            cache: Arc::new(Mutex::new(CacheSnapshot::default())),
+            usage: None,
+            custom_home_override: None,
+        }
+    }
+
+    /// 测试用：覆盖浏览器书签扫描的 home 目录。
+    pub fn with_home(home: PathBuf) -> Self {
+        let mut m = Self::new();
+        m.custom_home_override = Some(home);
+        m
+    }
+}
+
+impl Default for FavoritesModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn search_favorites(
+    entries: &[Arc<FavoriteEntry>],
+    usage: Option<&UsageReader>,
+    query: &str,
+    limit: usize,
+) -> Vec<ModuleItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        // 空输入优先展示：置顶收藏 & 自定义收藏 > 高频使用书签
+        let mut ranked: Vec<(i32, &Arc<FavoriteEntry>)> = entries
+            .iter()
+            .map(|e| {
+                let tier = match e.source {
+                    FavSource::Pinned => 200,
+                    FavSource::Custom => 160,
+                    FavSource::Browser(_) => 0,
+                };
+                (tier + usage_bonus(usage, &e.item_key), e)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        ranked.truncate(limit);
+        return ranked
+            .into_iter()
+            .map(|(_, e)| ModuleItem::new(ItemId(e.id), Arc::clone(e)))
+            .collect();
+    }
+
+    let q_lower = trimmed.to_lowercase();
+    let mut scored: Vec<(i32, &Arc<FavoriteEntry>)> = entries
+        .iter()
+        .filter_map(|e| {
+            let mut keys: Vec<&str> = vec![&e.title];
+            if !e.pinyin_full.is_empty() {
+                keys.push(&e.pinyin_full);
+            }
+            if !e.pinyin_initials.is_empty() {
+                keys.push(&e.pinyin_initials);
+            }
+            if !e.domain.is_empty() {
+                keys.push(&e.domain);
+            }
+            if let Some(alias) = &e.alias {
+                keys.push(alias);
+            }
+            if matches!(
+                e.kind,
+                FavoriteKind::Url | FavoriteKind::Snippet | FavoriteKind::Path
+            ) && !e.target.is_empty()
+            {
+                keys.push(&e.target);
+            }
+            let base = matcher::multi_token_score(&q_lower, &keys)?;
+            let pin_boost = match e.source {
+                FavSource::Pinned | FavSource::Custom => 8,
+                FavSource::Browser(_) => 0,
+            };
+            Some((base + pin_boost + usage_bonus(usage, &e.item_key), e))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored.truncate(limit);
+    scored
+        .into_iter()
+        .map(|(_, e)| ModuleItem::new(ItemId(e.id), Arc::clone(e)))
+        .collect()
+}
+
+impl Module for FavoritesModule {
+    fn descriptor(&self) -> &ModuleDescriptor {
+        &self.descriptor
+    }
+
+    fn load(&mut self, ctx: ModuleContext) -> Result<(), ModuleError> {
+        self.usage = Some(ctx.usage.clone());
+        let fav_dir = favorites_dir_from_module_data(&ctx.storage.data);
+        let custom_file_path = ensure_custom_seeded(&fav_dir);
+        let home_dir = self
+            .custom_home_override
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.fav_dir = fav_dir;
+        guard.home_dir = home_dir;
+        guard.custom_file_path = custom_file_path;
+        Ok(())
+    }
+
+    fn unload(&mut self) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries = Arc::new(Vec::new());
+    }
+
+    fn settings_schema(&self) -> SettingsSchema {
+        let custom_file = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .custom_file_path
+            .clone();
+        vec![SettingSpec {
+            key: SettingKey(Arc::from("module.favorites.custom_file")),
+            label: "收藏夹 · 自定义收藏文件".into(),
+            description: Some("回车在默认编辑器中打开 `favorites/custom.toml`，保存即生效".into()),
+            kind: SettingKind::Path,
+            default: SettingValue::Path(custom_file),
+            apply_policy: ApplyPolicy::Immediate,
+        }]
+    }
+
+    fn try_apply_settings(&mut self, _changes: SettingsChangeSet) -> Result<(), ModuleError> {
+        Ok(())
+    }
+}
+
+impl LauncherModule for FavoritesModule {
+    fn launcher_descriptor(&self) -> LauncherDescriptor {
+        LauncherDescriptor::triggered("f", &["b"])
+    }
+
+    fn query(&mut self, ctx: QueryContext) -> QueryFuture {
+        let cache = Arc::clone(&self.cache);
+        let usage = self.usage.clone();
+        Box::pin(async move {
+            let entries = {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.refresh_if_needed()
+            };
+            let items = search_favorites(&entries, usage.as_ref(), &ctx.query, ctx.result_limit);
+            Ok(QueryResponse { items })
+        })
+    }
+
+    fn present(&self, item: &ModuleItem) -> ResultPresentation {
+        let Some(entry) = item.downcast_ref::<Arc<FavoriteEntry>>() else {
+            return ResultPresentation::new("(无效收藏项)");
+        };
+        let mut pres = ResultPresentation::new(Arc::clone(&entry.title));
+        pres.subtitle = Some(Arc::clone(&entry.subtitle));
+        pres.glyph = Some(Arc::from(match entry.kind {
+            FavoriteKind::Url => "★",
+            FavoriteKind::Path => "▤",
+            FavoriteKind::Snippet => "⎘",
+            FavoriteKind::Image => "▣",
+            FavoriteKind::Files => "▤",
+        }));
+        pres.badges.push(ResultBadge {
+            text: Arc::from(entry.source.badge_label()),
+        });
+        if let Some(alias) = &entry.alias {
+            pres.accessory = Some(ResultAccessory::Shortcut(Arc::from(alias.as_str())));
+        }
+
+        // 仅片段/图片/文件类收藏附带多模态右侧预览，普通网页书签保持极简。
+        pres.preview = match entry.kind {
+            FavoriteKind::Snippet => Some(ResultPreview::Text {
+                content: Arc::from(entry.target.as_str()),
+                metadata: vec![
+                    (Arc::from("来源"), Arc::from(entry.source.badge_label())),
+                    (Arc::from("类型"), Arc::from("常用片段")),
+                ],
+            }),
+            FavoriteKind::Image => {
+                let (w, h, sz) = entry.image_dims.unwrap_or((0, 0, 0));
+                let thumb = entry.image_path.as_deref().and_then(|p| {
+                    let bytes = std::fs::read(p).ok()?;
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    let scaled = img.resize(360, 360, image::imageops::FilterType::Triangle);
+                    let rgba = scaled.to_rgba8();
+                    let (tw, th) = rgba.dimensions();
+                    Some(IconImage::new(Arc::from(rgba.into_raw()), tw, th))
+                });
+                Some(ResultPreview::Image {
+                    path: entry
+                        .image_path
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_default(),
+                    thumbnail: thumb,
+                    width: w,
+                    height: h,
+                    file_size: sz,
+                    metadata: vec![
+                        (Arc::from("来源"), Arc::from("置顶图片")),
+                        (Arc::from("尺寸"), Arc::from(format!("{w}×{h}"))),
+                    ],
+                })
+            }
+            FavoriteKind::Files => Some(ResultPreview::FileList {
+                paths: entry
+                    .file_paths
+                    .iter()
+                    .map(|p| Arc::from(p.as_str()))
+                    .collect(),
+                metadata: vec![(Arc::from("来源"), Arc::from("置顶文件"))],
+            }),
+            FavoriteKind::Url | FavoriteKind::Path => None,
+        };
+        pres
+    }
+
+    fn actions(&self, item: &ModuleItem) -> Vec<ActionDescriptor> {
+        let Some(entry) = item.downcast_ref::<Arc<FavoriteEntry>>() else {
+            return Vec::new();
+        };
+        let mut actions = match entry.kind {
+            FavoriteKind::Url => vec![
+                ActionDescriptor::primary("打开链接"),
+                ActionDescriptor {
+                    id: ACTION_SECONDARY,
+                    label: "复制链接".into(),
+                    shortcut: None,
+                },
+            ],
+            FavoriteKind::Path => vec![
+                ActionDescriptor::primary("打开路径"),
+                ActionDescriptor {
+                    id: ACTION_SECONDARY,
+                    label: "在 Finder 中显示".into(),
+                    shortcut: None,
+                },
+            ],
+            FavoriteKind::Snippet | FavoriteKind::Image | FavoriteKind::Files => vec![
+                ActionDescriptor::primary("粘贴到当前应用"),
+                ActionDescriptor {
+                    id: ACTION_SECONDARY,
+                    label: "仅复制到剪贴板".into(),
+                    shortcut: None,
+                },
+            ],
+        };
+        if entry.pinned_id.is_some() {
+            actions.push(ActionDescriptor {
+                id: ACTION_UNPIN,
+                label: "移出收藏夹".into(),
+                shortcut: None,
+            });
+        }
+        actions
+    }
+
+    fn activate(&mut self, item: &ModuleItem, action: ActionId) -> ActivationFuture {
+        let entry = item.downcast_ref::<Arc<FavoriteEntry>>().cloned();
+        let fav_dir = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fav_dir
+            .clone();
+        Box::pin(async move {
+            let Some(entry) = entry else {
+                return ModuleOutcome::failed(ModuleError::InvalidState("无效收藏项".into()));
+            };
+            if action == ACTION_UNPIN {
+                if let Some(pin_id) = &entry.pinned_id {
+                    match favorites_store::remove_pinned(&fav_dir, pin_id) {
+                        Ok(_) => return ModuleOutcome::keep_open_and_refresh(),
+                        Err(e) => return ModuleOutcome::failed(ModuleError::Io(e.to_string())),
+                    }
+                }
+                return ModuleOutcome::failed(ModuleError::InvalidState(
+                    "非置顶项无法一键移除".into(),
+                ));
+            }
+
+            let usage = Some(UsageRecordRequest {
+                item_key: entry.item_key.clone(),
+                action_id: action,
+            });
+            match entry.kind {
+                FavoriteKind::Url => {
+                    let res = match action {
+                        ActionId::PRIMARY => {
+                            launch::open_url(&entry.target, entry.browser_app.as_deref())
+                        }
+                        ACTION_SECONDARY => pasteboard::write_text(&entry.target),
+                        _ => Err("不支持的动作".into()),
+                    };
+                    match res {
+                        Ok(()) => ModuleOutcome::success(SessionDisposition::Close, usage),
+                        Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
+                    }
+                }
+                FavoriteKind::Path => {
+                    let p = Path::new(&entry.target);
+                    let res = match action {
+                        ActionId::PRIMARY => launch::open_path(p),
+                        ACTION_SECONDARY => launch::reveal_in_finder(p),
+                        _ => Err("不支持的动作".into()),
+                    };
+                    match res {
+                        Ok(()) => ModuleOutcome::success(SessionDisposition::Close, usage),
+                        Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
+                    }
+                }
+                FavoriteKind::Snippet | FavoriteKind::Image | FavoriteKind::Files => {
+                    let write_res = match entry.kind {
+                        FavoriteKind::Snippet => pasteboard::write_text(&entry.target),
+                        FavoriteKind::Files => pasteboard::write_files(&entry.file_paths),
+                        FavoriteKind::Image => match &entry.image_path {
+                            Some(p) => pasteboard::write_image_png_file(Path::new(p)),
+                            None => Err("收藏图片缺失".into()),
+                        },
+                        _ => Ok(()),
+                    };
+                    match write_res {
+                        Ok(()) if action == ActionId::PRIMARY => {
+                            ModuleOutcome::close_and_paste(usage)
+                        }
+                        Ok(()) => ModuleOutcome::success(SessionDisposition::Close, usage),
+                        Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
+                    }
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_favorites_aggregates_pinned_custom_and_browser_bookmarks() {
+        let root = std::env::temp_dir().join(format!("sakana-fav-mod-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mod_data = root.join("modules/favorites/data");
+        std::fs::create_dir_all(&mod_data).unwrap();
+
+        let fav_dir = root.join("favorites");
+        favorites_store::upsert_pinned(
+            &fav_dir,
+            PinnedFavorite {
+                id: "pin-1".into(),
+                kind: FavoriteKind::Snippet,
+                title: "常用邮箱地址".into(),
+                content: "dev@sakana.app".into(),
+                file_paths: Vec::new(),
+                image_path: None,
+                image_width: None,
+                image_height: None,
+                image_size: None,
+                alias: Some("mail".into()),
+                pinned_at: 1,
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            fav_dir.join("custom.toml"),
+            r#"
+[[favorites]]
+title = "文档目录"
+kind = "path"
+target = "~/Documents"
+alias = "doc"
+"#,
+        )
+        .unwrap();
+
+        let fake_home = root.join("fake-home");
+        let chrome_dir = fake_home.join("Library/Application Support/Google/Chrome/Default");
+        std::fs::create_dir_all(&chrome_dir).unwrap();
+        std::fs::write(
+            chrome_dir.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","children":[{"type":"url","name":"Cyber Fishing","url":"https://github.com/cyber-fishing"}]}}}"#,
+        )
+        .unwrap();
+
+        struct NoopLog;
+        impl ModuleLog for NoopLog {
+            fn log(&self, _: LogLevel, _: &str) {}
+        }
+        struct NoopEv;
+        impl ModuleEventSend for NoopEv {
+            fn send(&self, _: ModuleEvent) {}
+        }
+        struct NoopUsage;
+        impl UsageRead for NoopUsage {
+            fn stat(&self, _: &str, _: ActionId) -> Option<UsageStat> {
+                None
+            }
+        }
+
+        let mut module = FavoritesModule::with_home(fake_home);
+        module
+            .load(ModuleContext {
+                module_id: ModuleId::from_static("favorites"),
+                storage: ModuleStorage {
+                    data: mod_data,
+                    state: root.join("modules/favorites/state"),
+                    cache: root.join("modules/favorites/cache"),
+                },
+                settings: ModuleSettings::default(),
+                usage: Arc::new(NoopUsage),
+                logger: Arc::new(NoopLog),
+                events: Arc::new(NoopEv),
+            })
+            .unwrap();
+
+        let all = futures::executor::block_on(module.query(QueryContext {
+            query: String::new(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(all.items.len(), 3);
+
+        // 按别名搜索置顶片段
+        let mail = futures::executor::block_on(module.query(QueryContext {
+            query: "mail".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(mail.items.len(), 1);
+        assert!(module.present(&mail.items[0]).preview.is_some());
+
+        // 按域名搜索浏览器书签
+        let gh = futures::executor::block_on(module.query(QueryContext {
+            query: "cyber-fishing".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(gh.items.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
