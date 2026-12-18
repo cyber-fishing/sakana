@@ -513,25 +513,61 @@ impl LauncherModule for ClipboardModule {
                 TypeFilter::Image => Some(ClipKind::Image),
                 TypeFilter::File => Some(ClipKind::File),
             };
-            // 有关键词时扫描最近 600 条做模糊/拼音过滤，空查询只读前 result_limit 条。
+            // 1) 优先扫描最近 600 条做拼音 + 模糊排序（空查询仅读 result_limit 条）；
+            // 2) 若带关键词（或 @link）且结果尚未填满预算，自动回退 SQLite 全库 LIKE 检索，
+            //    确保 600–3000+ 条长期历史与早期收藏都能被准确搜到。
             let scan_limit = if q_lower.is_empty() && filter != TypeFilter::Link {
                 ctx.result_limit
             } else {
                 600
             };
-            let rows = {
+            let tokens: Vec<String> = q_lower.split_whitespace().map(str::to_owned).collect();
+            let (recent_rows, full_db_rows) = {
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(db) = guard.db.as_ref() else {
                     return Ok(QueryResponse { items: Vec::new() });
                 };
-                db.list_recent(db_kind, scan_limit)
+                let recent = db
+                    .list_recent(db_kind, scan_limit)
+                    .map_err(ModuleError::Io)?;
+                let need_full = !tokens.is_empty() || filter == TypeFilter::Link;
+                let extra = if need_full {
+                    db.search_full_db(
+                        db_kind,
+                        filter == TypeFilter::Link,
+                        &tokens,
+                        ctx.result_limit.saturating_mul(2).max(20),
+                    )
                     .map_err(ModuleError::Io)?
+                } else {
+                    Vec::new()
+                };
+                (recent, extra)
             };
-            let items: Vec<ModuleItem> = rows
+
+            let mut seen_ids = std::collections::HashSet::with_capacity(ctx.result_limit);
+            let mut matched: Vec<ClipRecord> = Vec::with_capacity(ctx.result_limit);
+            for r in recent_rows {
+                if matched.len() >= ctx.result_limit {
+                    break;
+                }
+                if record_matches_filter(&r, filter)
+                    && record_matches_query(&r, &q_lower)
+                    && seen_ids.insert(r.id.clone())
+                {
+                    matched.push(r);
+                }
+            }
+            for r in full_db_rows {
+                if matched.len() >= ctx.result_limit {
+                    break;
+                }
+                if record_matches_filter(&r, filter) && seen_ids.insert(r.id.clone()) {
+                    matched.push(r);
+                }
+            }
+            let items: Vec<ModuleItem> = matched
                 .into_iter()
-                .filter(|r| record_matches_filter(r, filter))
-                .filter(|r| record_matches_query(r, &q_lower))
-                .take(ctx.result_limit)
                 .map(|r| ModuleItem::new(ItemId(hash_str_id(&r.id)), Arc::new(r)))
                 .collect();
             Ok(QueryResponse { items })
