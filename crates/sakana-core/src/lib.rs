@@ -20,9 +20,9 @@ pub use event::{ActivationTicket, CoreEvent, HostEvent, QueryTicket};
 pub use registry::{ModuleRegistry, RegistryError};
 pub use session::{ActionMenuState, ActivationOrigin, InlinePromptState, SessionId, SessionState};
 pub use settings::{
-    ApplyHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HIDE_ON_FOCUS_LOSS,
-    KEY_HOTKEY, KEY_LOG_FILE, KEY_ONBOARDING_COMPLETED, KEY_START_ON_BOOT, NotifyDndMode, OpenPath,
-    SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
+    ApplyHotkey, ApplyModuleHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_FORCE_ENGLISH,
+    KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY, KEY_LOG_FILE, KEY_ONBOARDING_COMPLETED, KEY_START_ON_BOOT,
+    NotifyDndMode, OpenPath, SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
 };
 pub use spawner::TaskSpawner;
 pub use state_graph::{
@@ -53,6 +53,9 @@ pub struct CoreConfig {
     /// core.hotkey 的同步 try-apply 回调。
     /// None(测试)时热键 try-apply 视为通过。
     pub apply_hotkey: Option<ApplyHotkey>,
+    /// 模块独立全局热键（如 `module.clipboard.hotkey` / `module.favorites.hotkey`）的
+    /// 同步 try-apply 回调；None(测试)时视为通过。
+    pub apply_module_hotkey: Option<ApplyModuleHotkey>,
     /// core.start_on_boot 的同步 try-apply 回调(写登录启动项,同模式)。
     /// None(测试)时 try-apply 视为通过。
     pub apply_start_on_boot: Option<ApplyStartOnBoot>,
@@ -77,6 +80,7 @@ impl Default for CoreConfig {
             settings_file: None,
             result_limit: 20,
             apply_hotkey: None,
+            apply_module_hotkey: None,
             apply_start_on_boot: None,
             open_path: None,
             fullscreen_probe: None,
@@ -574,6 +578,11 @@ impl Core {
         self.settings.hotkey()
     }
 
+    /// 读取指定模块独立全局热键（如 `module.clipboard.hotkey`）。
+    pub fn module_hotkey(&self, key: &str) -> Option<Hotkey> {
+        self.settings.module_hotkey(key)
+    }
+
     /// UI 侧设置写入门控：必须在 `G1 == Settings` 状态下才允许写 `S2Settings`。
     pub fn apply_setting_from_ui(
         &mut self,
@@ -746,6 +755,11 @@ impl Core {
                 } else if self.trigger_keys.contains(key) {
                     // 触发词归 Core 路由:校验已在上方完成,无宿主副作用。
                 } else if key.starts_with("module.") {
+                    if let SettingValue::Hotkey(h) = &candidate
+                        && let Some(cb) = self.config.apply_module_hotkey.as_mut()
+                    {
+                        cb(key, h)?;
+                    }
                     let mut cs = SettingsChangeSet::default();
                     cs.changes
                         .push((SettingKey(Arc::from(key)), candidate.clone()));
@@ -804,6 +818,9 @@ impl Core {
             // 输入变化立即清空——stale 结果永不可激活;
             // 动作菜单与行内输入浮层引用旧选中项的快照,一并关闭。
             s.generation += 1;
+            s.query_participants.clear();
+            s.pending_query_modules.clear();
+            s.merged_batches.clear();
             s.results.clear();
             s.selected = None;
             s.error = None;
@@ -927,6 +944,76 @@ impl Core {
         );
     }
 
+    /// 直接跳转到指定结果下标（供 UI 首尾循环翻页、鼠标单击预览与 `⌘1–⌘9` 直达复用）。
+    pub fn select_index(&mut self, index: usize) {
+        let ctx = self.core_scope_ctx();
+        if state_graph::check_search_mutation(
+            ctx,
+            "user",
+            "select_index",
+            Some(&mut self.graph_trace),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.results.is_empty() {
+            s.selected = None;
+            return;
+        }
+        s.selected = Some(index.min(s.results.len() - 1));
+        self.record_g2(
+            "user",
+            G2Node::SearchInput,
+            "type_or_nav",
+            G2Node::SearchInput,
+            vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+        );
+    }
+
+    /// 读取当前选中项的可用动作列表（支持全局混搜时按条目真实归属模块查询）。
+    pub fn selected_actions(&self) -> Vec<ActionDescriptor> {
+        let Some(s) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let Some(item) = s.selected_item() else {
+            return Vec::new();
+        };
+        let owner = item.owner().unwrap_or(&s.active_module);
+        self.registry
+            .module(owner)
+            .map(|m| m.actions(item))
+            .unwrap_or_default()
+    }
+
+    /// 若当前选中项存在匹配 `shortcut` 的动作，直接执行该动作并返回 true（免进 Tab 二级菜单）。
+    pub fn activate_selected_shortcut(&mut self, shortcut: Shortcut) -> bool {
+        let ctx = self.core_scope_ctx();
+        if state_graph::check_search_mutation(
+            ctx,
+            "user",
+            "activate_shortcut",
+            Some(&mut self.graph_trace),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let action_id = self
+            .selected_actions()
+            .into_iter()
+            .find(|a| a.shortcut == Some(shortcut))
+            .map(|a| a.id);
+        let Some(id) = action_id else {
+            return false;
+        };
+        self.activate_with(id, ActivationOrigin::SearchInput);
+        true
+    }
+
     // ------------------------------------------------------------------
     // 次级动作菜单(Tab 打开):状态在 session 上,键盘路由由
     // UI 按 in_action_menu() 决定(同设置页模式)。
@@ -942,11 +1029,14 @@ impl Core {
         if opened {
             return;
         }
-        let Some((module_id, item)) = self
-            .session
-            .as_ref()
-            .and_then(|s| Some((s.active_module.clone(), s.selected_item()?.clone())))
-        else {
+        let Some((module_id, item)) = self.session.as_ref().and_then(|s| {
+            let item = s.selected_item()?.clone();
+            let owner = item
+                .owner()
+                .cloned()
+                .unwrap_or_else(|| s.active_module.clone());
+            Some((owner, item))
+        }) else {
             return;
         };
         let Some(module) = self.registry.module(&module_id) else {
@@ -1035,15 +1125,7 @@ impl Core {
                 .iter()
                 .map(|a| ActionMenuRow {
                     label: a.label.clone(),
-                    // Shortcut 与 Hotkey 同形(protocol 注释:刻意不共类型);
-                    // 显示格式复用 Hotkey 的 Display。
-                    shortcut: a.shortcut.map(|s| {
-                        Hotkey {
-                            modifiers: s.modifiers,
-                            key: s.key,
-                        }
-                        .to_string()
-                    }),
+                    shortcut: a.shortcut.map(Shortcut::display_keycap),
                 })
                 .collect(),
             selected: menu.selected,
@@ -1096,10 +1178,15 @@ impl Core {
         let Some(prompt) = s.inline_prompt.take() else {
             return;
         };
+        let owner_id = prompt
+            .item
+            .owner()
+            .cloned()
+            .unwrap_or_else(|| s.active_module.clone());
         let ticket = ActivationTicket {
             session_id: s.id,
-            module_id: s.active_module.clone(),
-            module_epoch: self.registry.epoch(&s.active_module).unwrap_or(0),
+            module_id: owner_id.clone(),
+            module_epoch: self.registry.epoch(&owner_id).unwrap_or(0),
         };
         let Some(module) = self.registry.module_mut(&ticket.module_id) else {
             return;
@@ -1220,42 +1307,60 @@ impl Core {
     }
 
     fn run_query_with(&mut self, module_id: ModuleId, query: String) {
-        let Some(s) = self.session.as_ref() else {
+        let Some((session_id, generation)) = self.session.as_ref().map(|s| (s.id, s.generation))
+        else {
             return;
         };
-        let ticket = QueryTicket {
-            session_id: s.id,
-            module_id: module_id.clone(),
-            // query 在那个模块实例上发起,epoch 取发起时的当前值。
-            module_epoch: self.registry.epoch(&module_id).unwrap_or(0),
-            generation: s.generation,
-        };
-        // 提交到达前的在途标记:视图据此保持绘制而非闪空态。
-        self.session
-            .as_mut()
-            .expect("session checked above")
-            .results_pending = true;
-        let ctx = QueryContext {
-            query,
-            result_limit: self.config.result_limit,
-        };
-        let Some(module) = self.registry.module_mut(&module_id) else {
-            return;
-        };
-        // 创建 Future 必须 < 1 ms、不得触碰 IO;真正的执行在 executor 上。
-        let fut = module.query(ctx);
-        self.record_g5(
-            &format!("module:{}", ticket.module_id),
-            G5Node::Dormant,
-            "dispatch_query",
-            G5Node::QueryPending,
-            vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
-        );
-        let tx = self.event_tx.clone();
-        self.spawner.spawn(Box::pin(async move {
-            let result = fut.await;
-            let _ = tx.unbounded_send(CoreEvent::QueryCompleted { ticket, result });
-        }));
+        let is_default_route = self.registry.default_module() == Some(&module_id);
+        let mut participants = vec![module_id.clone()];
+        // 非空默认无前缀查询自动并发纳入声明了 `participate_in_global_search` 的模块（如 Chrome 书签/收藏夹）。
+        if is_default_route && !query.trim().is_empty() {
+            for (id, desc) in self.registry.launcher_descriptors() {
+                if *id != module_id && desc.participate_in_global_search {
+                    participants.push(id.clone());
+                }
+            }
+        }
+        {
+            let s = self.session.as_mut().expect("session checked above");
+            s.query_participants = participants.clone();
+            s.pending_query_modules = participants.iter().cloned().collect();
+            s.merged_batches.clear();
+            s.results_pending = true;
+        }
+        for target_id in participants {
+            let ticket = QueryTicket {
+                session_id,
+                module_id: target_id.clone(),
+                module_epoch: self.registry.epoch(&target_id).unwrap_or(0),
+                generation,
+            };
+            let ctx = QueryContext {
+                query: query.clone(),
+                result_limit: self.config.result_limit,
+            };
+            let Some(module) = self.registry.module_mut(&target_id) else {
+                if let Some(s) = self.session.as_mut() {
+                    s.pending_query_modules.remove(&target_id);
+                    s.results_pending = !s.pending_query_modules.is_empty();
+                }
+                continue;
+            };
+            // 创建 Future 必须 < 1 ms、不得触碰 IO;真正的执行在 executor 上。
+            let fut = module.query(ctx);
+            self.record_g5(
+                &format!("module:{}", ticket.module_id),
+                G5Node::Dormant,
+                "dispatch_query",
+                G5Node::QueryPending,
+                vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+            );
+            let tx = self.event_tx.clone();
+            self.spawner.spawn(Box::pin(async move {
+                let result = fut.await;
+                let _ = tx.unbounded_send(CoreEvent::QueryCompleted { ticket, result });
+            }));
+        }
     }
 
     pub fn activate_selected(&mut self) {
@@ -1298,10 +1403,14 @@ impl Core {
         let Some(item) = s.selected_item().cloned() else {
             return;
         };
+        let owner_id = item
+            .owner()
+            .cloned()
+            .unwrap_or_else(|| s.active_module.clone());
         let ticket = ActivationTicket {
             session_id: s.id,
-            module_id: s.active_module.clone(),
-            module_epoch: self.registry.epoch(&s.active_module).unwrap_or(0),
+            module_id: owner_id.clone(),
+            module_epoch: self.registry.epoch(&owner_id).unwrap_or(0),
         };
         // 先取模块再置 flag:查找失败提前返回时不会有 completion
         // 事件来复位,flag 会卡死本 session 的 Enter(今天不可达,
@@ -1372,11 +1481,13 @@ impl Core {
             );
             return false;
         };
-        // 四项全部匹配才接受。epoch 与 registry 当前值比较——
+        // 四项全部匹配才接受。epoch 与对应模块当前值比较——
         // reload 之后旧实例的结果必死。
-        let current_epoch = self.registry.epoch(&s.active_module).unwrap_or(u64::MAX);
+        let current_epoch = self.registry.epoch(&ticket.module_id).unwrap_or(u64::MAX);
+        let is_participant =
+            s.query_participants.contains(&ticket.module_id) || ticket.module_id == s.active_module;
         if ticket.session_id != s.id
-            || ticket.module_id != s.active_module
+            || !is_participant
             || ticket.module_epoch != current_epoch
             || ticket.generation != s.generation
         {
@@ -1396,34 +1507,77 @@ impl Core {
             );
             return false;
         }
+        s.pending_query_modules.remove(&ticket.module_id);
+        let multi = s.query_participants.len() > 1;
         match result {
             Ok(resp) => {
-                let mut items = resp.items;
-                items.truncate(self.config.result_limit);
-                // 非空默认选中第 0 项。
-                s.selected = if items.is_empty() { None } else { Some(0) };
-                s.results = items;
-                s.error = None;
+                let owned: Vec<ModuleItem> = resp
+                    .items
+                    .into_iter()
+                    .map(|it| it.with_owner(ticket.module_id.clone()))
+                    .collect();
+                s.merged_batches.insert(ticket.module_id.clone(), owned);
+                if ticket.module_id == s.active_module {
+                    s.error = None;
+                }
+                let mut combined: Vec<ModuleItem> = if !multi {
+                    s.merged_batches
+                        .get(&ticket.module_id)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    let mut tagged: Vec<(i32, bool, usize, ModuleItem)> = Vec::new();
+                    let mut seq = 0usize;
+                    for pid in &s.query_participants {
+                        let is_primary = *pid == s.active_module;
+                        if let Some(batch) = s.merged_batches.get(pid) {
+                            for it in batch {
+                                tagged.push((it.score(), is_primary, seq, it.clone()));
+                                seq += 1;
+                            }
+                        }
+                    }
+                    // 仅当全部混搜模块都没有正向命中时才保留负分兜底项（如默认浏览器搜索）
+                    let has_real_match = tagged.iter().any(|(score, _, _, _)| *score >= 0);
+                    if has_real_match {
+                        tagged.retain(|(score, _, _, _)| *score >= 0);
+                    }
+                    tagged.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    tagged.into_iter().map(|(_, _, _, it)| it).collect()
+                };
+                combined.truncate(self.config.result_limit);
+                s.selected = if combined.is_empty() { None } else { Some(0) };
+                s.results = combined;
             }
             Err(e) => {
-                s.results.clear();
-                s.selected = None;
-                s.error = Some(e);
+                if !multi || ticket.module_id == s.active_module {
+                    s.merged_batches.remove(&ticket.module_id);
+                    if !multi {
+                        s.results.clear();
+                        s.selected = None;
+                    }
+                    s.error = Some(e);
+                }
             }
         }
-        // 无论结果空满、成功失败,这都是一次"提交":视图的保持
-        // 绘制到此为止,换画新状态。
-        s.results_pending = false;
-        // 结果集在菜单/行内输入打开期间被替换:旧快照作废——关掉。
+        // 所有参与模块都返回后彻底清除 pending 态。
+        s.results_pending = !s.pending_query_modules.is_empty();
+        // 结果集在动作菜单打开期间被替换时旧菜单快照作废——关掉；
+        // 但 `inline_prompt` 自身已持有 `item: ModuleItem` 不可变快照，后台刷新回执绝不得强杀用户正在输入的行内弹窗。
         s.action_menu = None;
-        s.inline_prompt = None;
-        self.record_g5(
-            &actor,
-            G5Node::QueryPending,
-            "commit_fresh_query",
-            G5Node::Dormant,
-            vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
-        );
+        if !s.results_pending {
+            self.record_g5(
+                &actor,
+                G5Node::QueryPending,
+                "commit_fresh_query",
+                G5Node::Dormant,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+            );
+        }
         true
     }
 
@@ -1713,7 +1867,9 @@ impl Core {
         // epoch 与 registry 当前值比较,旧实例事件一律丢弃;
         // 非 active module 同样丢弃。
         let current_epoch = self.registry.epoch(module_id).unwrap_or(u64::MAX);
-        if *module_id != s.active_module || module_epoch != current_epoch {
+        let active_or_participant =
+            *module_id == s.active_module || s.query_participants.contains(module_id);
+        if !active_or_participant || module_epoch != current_epoch {
             return false;
         }
         match event {
@@ -1879,12 +2035,11 @@ impl Core {
         self.session.as_ref()
     }
 
-    /// 对当前 active module 执行 present()。UI 只对可见行调用(< 1 ms)。
+    /// 对条目归属模块（全局混搜时取 `item.owner()`，否则取 `active_module`）执行 present()。
     pub fn present(&self, item: &ModuleItem) -> Option<ResultPresentation> {
         let s = self.session.as_ref()?;
-        self.registry
-            .module(&s.active_module)
-            .map(|m| m.present(item))
+        let owner = item.owner().unwrap_or(&s.active_module);
+        self.registry.module(owner).map(|m| m.present(item))
     }
 
     /// 取走待执行的 CoreEffect,由编排层执行。

@@ -1,3 +1,4 @@
+use crate::module::ModuleId;
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
@@ -16,6 +17,8 @@ pub struct ItemId(pub u64);
 #[derive(Clone)]
 pub struct ModuleItem {
     id: ItemId,
+    score: i32,
+    owner: Option<ModuleId>,
     payload: Arc<dyn Any + Send + Sync>,
 }
 
@@ -26,8 +29,30 @@ impl ModuleItem {
     {
         Self {
             id,
+            score: 0,
+            owner: None,
             payload: Arc::new(payload),
         }
+    }
+
+    /// 附带归一化相关度得分（用于跨模块全局混搜时的确定性合并排序）。
+    pub fn with_score(mut self, score: i32) -> Self {
+        self.score = score;
+        self
+    }
+
+    pub fn score(&self) -> i32 {
+        self.score
+    }
+
+    /// 由 Core 在接收 `QueryCompleted` 时标记该条目的真实归属模块（用于全局混搜时的路由）。
+    pub fn with_owner(mut self, owner: ModuleId) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    pub fn owner(&self) -> Option<&ModuleId> {
+        self.owner.as_ref()
     }
 
     pub fn id(&self) -> ItemId {
@@ -42,6 +67,10 @@ impl ModuleItem {
 
 impl fmt::Debug for ModuleItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModuleItem").field("id", &self.id).finish()
+        f.debug_struct("ModuleItem")
+            .field("id", &self.id)
+            .field("score", &self.score)
+            .field("owner", &self.owner)
+            .finish()
     }
 }

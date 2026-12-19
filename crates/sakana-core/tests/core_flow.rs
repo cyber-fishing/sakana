@@ -212,6 +212,7 @@ impl LauncherModule for FakeModule {
             trigger: self.trigger.clone(),
             aliases: Vec::new(),
             is_default: self.is_default,
+            participate_in_global_search: false,
         }
     }
 
@@ -1620,4 +1621,169 @@ fn settings_view_lifecycle_and_effects() {
     core.take_effects();
     core.focus_lost(); // 关闭后:失焦不隐藏
     assert!(core.is_visible());
+}
+
+struct GlobalParticipantModule {
+    id: &'static str,
+    trigger: Option<&'static str>,
+    global: bool,
+    score: i32,
+    activations: Arc<Mutex<Vec<(String, ActionId)>>>,
+}
+
+impl Module for GlobalParticipantModule {
+    fn descriptor(&self) -> &ModuleDescriptor {
+        Box::leak(Box::new(ModuleDescriptor {
+            id: ModuleId::from_static(self.id),
+            name: self.id,
+            version: "0.1.0",
+        }))
+    }
+    fn load(&mut self, _: ModuleContext) -> Result<(), ModuleError> {
+        Ok(())
+    }
+    fn unload(&mut self) {}
+    fn settings_schema(&self) -> SettingsSchema {
+        if self.trigger.is_some() {
+            vec![SettingSpec {
+                key: SettingKey(Arc::from(format!("module.{}.hotkey", self.id))),
+                label: "独立热键".into(),
+                description: None,
+                kind: SettingKind::Hotkey,
+                default: SettingValue::Hotkey("alt+shift+f".parse().unwrap()),
+                apply_policy: ApplyPolicy::Immediate,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+    fn try_apply_settings(&mut self, _: SettingsChangeSet) -> Result<(), ModuleError> {
+        Ok(())
+    }
+}
+
+impl LauncherModule for GlobalParticipantModule {
+    fn launcher_descriptor(&self) -> LauncherDescriptor {
+        match self.trigger {
+            None => LauncherDescriptor::default_module(),
+            Some(t) => {
+                let d = LauncherDescriptor::triggered(t, &[]);
+                if self.global {
+                    d.with_global_search()
+                } else {
+                    d
+                }
+            }
+        }
+    }
+    fn query(&mut self, ctx: QueryContext) -> QueryFuture {
+        let id = self.id.to_string();
+        let score = self.score;
+        let q = ctx.query;
+        Box::pin(async move {
+            let item = ModuleItem::new(ItemId(if score < 0 { 99 } else { 1 }), format!("{id}:{q}"))
+                .with_score(score);
+            Ok(QueryResponse { items: vec![item] })
+        })
+    }
+    fn present(&self, item: &ModuleItem) -> ResultPresentation {
+        let title = item.downcast_ref::<String>().cloned().unwrap_or_default();
+        ResultPresentation::new(title)
+    }
+    fn actions(&self, _: &ModuleItem) -> Vec<ActionDescriptor> {
+        vec![
+            ActionDescriptor::primary("打开"),
+            ActionDescriptor {
+                id: ActionId(7),
+                label: "复制".into(),
+                shortcut: Some(Shortcut::cmd(Key::Char('c'))),
+            },
+        ]
+    }
+    fn activate(&mut self, item: &ModuleItem, action: ActionId) -> ActivationFuture {
+        let title = item.downcast_ref::<String>().cloned().unwrap_or_default();
+        let log = Arc::clone(&self.activations);
+        Box::pin(async move {
+            log.lock().unwrap().push((title, action));
+            ModuleOutcome::success(SessionDisposition::Close, None)
+        })
+    }
+}
+
+#[test]
+fn global_mixed_search_merges_scores_suppresses_fallback_and_routes_shortcuts_and_module_hotkeys() {
+    let spawner = ManualSpawner::new();
+    let app_acts = Arc::new(Mutex::new(Vec::new()));
+    let fav_acts = Arc::new(Mutex::new(Vec::new()));
+
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(GlobalParticipantModule {
+        id: "app",
+        trigger: None,
+        global: false,
+        score: -1000, // 模拟兜底搜索项：有正向书签命中时应被抑制
+        activations: Arc::clone(&app_acts),
+    }))
+    .unwrap();
+    reg.register(Box::new(GlobalParticipantModule {
+        id: "favorites",
+        trigger: Some("f"),
+        global: true,
+        score: 90,
+        activations: Arc::clone(&fav_acts),
+    }))
+    .unwrap();
+
+    let applied_mod_hk: Arc<Mutex<Vec<(String, Hotkey)>>> = Arc::new(Mutex::new(Vec::new()));
+    let applied_clone = Arc::clone(&applied_mod_hk);
+    let mut core = Core::new(
+        CoreConfig {
+            apply_module_hotkey: Some(Box::new(move |key, hk| {
+                applied_clone.lock().unwrap().push((key.to_string(), *hk));
+                Ok(())
+            })),
+            ..CoreConfig::default()
+        },
+        reg,
+        spawner.clone(),
+    )
+    .unwrap();
+    let mut rx = core.take_event_receiver();
+
+    // 1. 模块独立热键读取与事务应用
+    assert_eq!(
+        core.module_hotkey("module.favorites.hotkey"),
+        Some("alt+shift+f".parse().unwrap())
+    );
+    let new_hk: Hotkey = "ctrl+shift+b".parse().unwrap();
+    core.apply_setting("module.favorites.hotkey", SettingValue::Hotkey(new_hk))
+        .unwrap();
+    assert_eq!(applied_mod_hk.lock().unwrap().len(), 1);
+    assert_eq!(core.module_hotkey("module.favorites.hotkey"), Some(new_hk));
+
+    // 2. 非空无前缀搜索触发全局混搜，正向书签胜出并抑制负分兜底项
+    core.open_session();
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(core.session().unwrap().results.len(), 1); // 空输入只查默认模块
+
+    core.input_changed("rust".into());
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    let results = &core.session().unwrap().results;
+    assert_eq!(results.len(), 1);
+    let pres = core.present(&results[0]).unwrap();
+    assert_eq!(pres.title.as_ref(), "favorites:rust");
+    assert_eq!(core.selected_actions().len(), 2);
+
+    // 3. select_index + activate_selected_shortcut 直接路由到真实归属模块 favorites
+    core.select_index(0);
+    assert!(core.activate_selected_shortcut(Shortcut::cmd(Key::Char('c'))));
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(
+        fav_acts.lock().unwrap().as_slice(),
+        &[("favorites:rust".to_string(), ActionId(7))]
+    );
+    assert!(app_acts.lock().unwrap().is_empty());
 }

@@ -41,6 +41,8 @@ pub struct LauncherDescriptor {
     /// 附加触发别名（例如剪贴板主触发 `c`，别名 `cb`；收藏夹主触发 `f`，别名 `b`）。
     pub aliases: Vec<String>,
     pub is_default: bool,
+    /// 为 true 时，无触发词的非空默认搜索也会并发查询本模块并按 `ModuleItem::score()` 与默认模块混排。
+    pub participate_in_global_search: bool,
 }
 
 impl LauncherDescriptor {
@@ -49,6 +51,7 @@ impl LauncherDescriptor {
             trigger: None,
             aliases: Vec::new(),
             is_default: true,
+            participate_in_global_search: false,
         }
     }
 
@@ -57,7 +60,14 @@ impl LauncherDescriptor {
             trigger: Some(trigger.into()),
             aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
             is_default: false,
+            participate_in_global_search: false,
         }
+    }
+
+    /// 声明该触发式模块同时参与无前缀全局混搜（如统一收藏夹与 Chrome 书签）。
+    pub fn with_global_search(mut self) -> Self {
+        self.participate_in_global_search = true;
+        self
     }
 }
 

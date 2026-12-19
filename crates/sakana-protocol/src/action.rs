@@ -33,3 +33,56 @@ pub struct Shortcut {
     pub modifiers: Modifiers,
     pub key: Key,
 }
+
+impl Shortcut {
+    pub const fn cmd(key: Key) -> Self {
+        Self {
+            modifiers: Modifiers {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                super_key: true,
+            },
+            key,
+        }
+    }
+
+    pub const fn cmd_shift(key: Key) -> Self {
+        Self {
+            modifiers: Modifiers {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                super_key: true,
+            },
+            key,
+        }
+    }
+
+    /// 用于 UI 动作菜单与底栏的紧凑键帽符号（如 `⌘P`、`⌘⌫`、`⌘⇧↵`）。
+    pub fn display_keycap(self) -> String {
+        let mut s = String::new();
+        if self.modifiers.ctrl {
+            s.push('⌃');
+        }
+        if self.modifiers.alt {
+            s.push('⌥');
+        }
+        if self.modifiers.shift {
+            s.push('⇧');
+        }
+        if self.modifiers.super_key {
+            s.push('⌘');
+        }
+        match self.key {
+            Key::Char(c) => s.push(c.to_ascii_uppercase()),
+            Key::Enter => s.push('↵'),
+            Key::Backspace => s.push('⌫'),
+            Key::Delete => s.push('⌦'),
+            Key::Tab => s.push('⇥'),
+            Key::Space => s.push_str("Space"),
+            other => s.push_str(&format!("{other:?}")),
+        }
+        s
+    }
+}
