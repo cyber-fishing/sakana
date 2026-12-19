@@ -1,3 +1,14 @@
 [target.x86_64-pc-windows-msvc]
 # 使用 rustup 工具链自带的 LLD，避免依赖系统安装的 lld-link.exe。
 linker = ".cargo/lld-link.cmd"
+
+[target.'cfg(target_os = "macos")']
+# Cargo 不会把依赖 crate 的 rustc-link-arg 传播给 workspace 内每个最终测试
+# 二进制。统一使用相对 @loader_path，覆盖普通 bin、deps 与新版 build/out 布局；
+# scripts/build-macos.sh 打包时删除这三条开发路径，只保留 app 内 Frameworks。
+rustflags = [
+  "-C", "link-arg=-Wl,-rpath,@loader_path/../sparkle/2.11.0",
+  "-C", "link-arg=-Wl,-rpath,@loader_path/../../sparkle/2.11.0",
+  "-C", "link-arg=-Wl,-rpath,@loader_path/../../../../../sparkle/2.11.0",
+  "-C", "link-arg=-Wl,-rpath,@executable_path/../Frameworks",
+]

@@ -31,10 +31,15 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Conte
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/sakana"
 cp "$ROOT/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
 ditto "$SPARKLE_DIR/Sparkle.framework" "$APP_DIR/Contents/Frameworks/Sparkle.framework"
-# 开发二进制可链接 target/sparkle；正式 bundle 只保留相对 @rpath。
-if otool -l "$APP_DIR/Contents/MacOS/sakana" | grep -A2 LC_RPATH | grep -q "path $SPARKLE_DIR"; then
-  install_name_tool -delete_rpath "$SPARKLE_DIR" "$APP_DIR/Contents/MacOS/sakana"
-fi
+# 测试二进制需要 target/sparkle 的相对开发路径；正式 bundle 只保留 app 内路径。
+for DEV_RPATH in \
+  '@loader_path/../sparkle/2.11.0' \
+  '@loader_path/../../sparkle/2.11.0' \
+  '@loader_path/../../../../../sparkle/2.11.0'; do
+  if otool -l "$APP_DIR/Contents/MacOS/sakana" | grep -A2 LC_RPATH | grep -Fq "path $DEV_RPATH"; then
+    install_name_tool -delete_rpath "$DEV_RPATH" "$APP_DIR/Contents/MacOS/sakana"
+  fi
+done
 if command -v iconutil >/dev/null 2>&1; then
   # 在 macOS 上用 Apple 官方 iconutil 编译标准 .icns（含完整 TOC 与多倍图，确保 Finder/Spotlight/IconServices 100% 识别）
   ICONSET_TMP="$(mktemp -d "${TMPDIR:-/tmp}/sakana-iconset.XXXXXX")"

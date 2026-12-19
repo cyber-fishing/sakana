@@ -41,9 +41,6 @@ fn main() {
             sparkle_dir.display()
         );
         println!("cargo:rustc-link-lib=framework=Sparkle");
-        // 开发期从 target/sparkle 加载；正式 app 从 Contents/Frameworks 加载。
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", sparkle_dir.display());
-        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
 
         for fw in [
             "AppKit",
