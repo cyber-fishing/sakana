@@ -369,7 +369,7 @@ fn result_row_view(
                 .font(FONT_SUB)
                 .color(p.text_secondary)
                 .single_line()
-                .elide_middle(),
+                .truncate_middle(),
         );
     }
 
@@ -518,7 +518,7 @@ fn preview_pane_view(s: &LauncherState, preview: &ResultPreview, p: &Palette) ->
                             .font(FONT_SUB)
                             .color(p.text)
                             .single_line()
-                            .elide_middle(),
+                            .truncate_middle(),
                     ),
                 );
             }
@@ -598,7 +598,7 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
                 .font(FONT_SUB)
                 .color(p.text_muted)
                 .single_line()
-                .elide_middle(),
+                .truncate_middle(),
         )
         .child(hairline(p))
         .child(rows_col);
@@ -662,7 +662,7 @@ fn inline_prompt_overlay(s: &LauncherState, prompt: &InlinePromptModel, p: &Pale
                         .font(FONT_SUB)
                         .color(p.text_muted)
                         .single_line()
-                        .elide_middle(),
+                        .truncate_middle(),
                 ),
         )
         .child(input_box)
@@ -738,7 +738,7 @@ fn settings_view(s: &LauncherState, model: &SettingsModel, p: &Palette) -> El {
             .font(FONT_SUB)
             .color(p.text_muted)
             .single_line()
-            .elide_middle(),
+            .truncate_middle(),
     );
 
     col()
@@ -793,7 +793,7 @@ fn settings_row_view(
                     .font(FONT_SUB)
                     .color(p.accent)
                     .single_line()
-                    .elide_middle()
+                    .truncate_middle()
                     .max_w(260.0)
                     .shrink_by(0.0)
             }
@@ -838,7 +838,8 @@ fn footer_bar(s: &LauncherState, p: &Palette) -> El {
             text(err.as_str())
                 .font(FONT_META)
                 .color(p.error_text)
-                .single_line(),
+                .single_line()
+                .truncate(),
         )
     } else {
         let count_hint = if s.rows.is_empty() {
@@ -849,7 +850,11 @@ fn footer_bar(s: &LauncherState, p: &Palette) -> El {
         } else {
             format!("{} 项", s.rows.len())
         };
-        text(count_hint).font(FONT_META).color(p.text_muted)
+        text(count_hint)
+            .font(FONT_META)
+            .color(p.text_muted)
+            .single_line()
+            .truncate()
     };
 
     let settings_btn = keycap("⌘, 设置", p).key("footer-settings-btn").on_press(

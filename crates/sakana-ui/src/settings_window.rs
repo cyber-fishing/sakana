@@ -14,8 +14,9 @@ use rune::{
     el, row, spacer, text, text_input,
 };
 use sakana_core::{
-    KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY, KEY_LOG_FILE,
-    KEY_START_ON_BOOT, SettingsModel, SettingsRow,
+    KEY_AUTO_UPDATE_CHECK, KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY,
+    KEY_LOG_FILE, KEY_QUERY_DEBOUNCE_MS, KEY_RESULT_LIMIT, KEY_START_ON_BOOT, SettingsModel,
+    SettingsRow,
 };
 use sakana_protocol::{Hotkey, SettingKind, SettingValue};
 use std::rc::Rc;
@@ -83,7 +84,7 @@ impl SettingsTab {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "全局唤起热键、输入法行为与 macOS 隐私授权",
+            Self::General => "全局热键、搜索响应、输入法行为与 macOS 隐私授权",
             Self::Apps => "应用扫描目录、拼音检索与索引刷新",
             Self::Clipboard => "长时间多模态历史存储与自动粘贴策略",
             Self::Favorites => "Chrome 与主流浏览器书签、自定义快捷项及置顶片段",
@@ -233,6 +234,7 @@ pub enum SettingsAction {
     },
     OpenAccessibilitySettings,
     OpenFullDiskAccessSettings,
+    CheckForUpdates,
     RefreshDiagnostics,
     RescanApps,
     RescanFavorites,
@@ -1168,10 +1170,24 @@ fn tab_general_view(s: &SettingsWindowState, p: &Palette) -> El {
     .map(|r| setting_control_row(s, r, p))
     .collect();
 
+    let search_rows: Vec<El> = [KEY_QUERY_DEBOUNCE_MS, KEY_RESULT_LIMIT]
+        .into_iter()
+        .filter_map(|key| s.find_row(key))
+        .map(|r| setting_control_row(s, r, p))
+        .collect();
+
     let diag_rows: Vec<El> = s
         .find_row(KEY_LOG_FILE)
         .into_iter()
         .map(|r| setting_control_row(s, r, p))
+        .collect();
+
+    let update_rows: Vec<El> = std::iter::once(update_action_row(p))
+        .chain(
+            s.find_row(KEY_AUTO_UPDATE_CHECK)
+                .into_iter()
+                .map(|r| setting_control_row(s, r, p)),
+        )
         .collect();
 
     col()
@@ -1179,7 +1195,45 @@ fn tab_general_view(s: &SettingsWindowState, p: &Palette) -> El {
         .gap(12.0)
         .child(permissions_card(s, p))
         .child(grouped_section_card("快捷键与启动器行为", core_rows, p))
+        .child(grouped_section_card("搜索与结果", search_rows, p))
+        .child(grouped_section_card("软件更新", update_rows, p))
         .child(grouped_section_card("诊断与日志", diag_rows, p))
+}
+
+fn update_action_row(p: &Palette) -> El {
+    row()
+        .key("sw-update-row")
+        .w_full()
+        .min_h(64.0)
+        .center_y()
+        .gap(12.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(format!("当前版本 v{}", env!("CARGO_PKG_VERSION")))
+                        .font(FONT_BODY)
+                        .color(p.text)
+                        .single_line()
+                        .truncate_middle(),
+                )
+                .child(
+                    text("检查更新、下载校验与安装重启均由 Sparkle 原生界面完成")
+                        .font(FONT_SUB)
+                        .color(p.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(subtle_button(
+            "sw-check-updates",
+            "立即检查更新",
+            p,
+            |st, _tx| {
+                let _ = st.dispatch(SettingsAction::CheckForUpdates);
+            },
+        ))
 }
 
 fn tab_apps_view(s: &SettingsWindowState, p: &Palette) -> El {
@@ -1993,7 +2047,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                                 .font(FONT_SUB)
                                 .color(p.text_secondary)
                                 .single_line()
-                                .elide_middle(),
+                                .truncate_middle(),
                         ),
                     )
                     .child(subtle_button(
@@ -2341,7 +2395,7 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                             .font(FONT_SUB)
                             .color(p.text_muted)
                             .single_line()
-                            .elide_middle()
+                            .truncate_middle()
                             .max_w(220.0),
                     )
                     .child(subtle_button(
@@ -2353,19 +2407,59 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                         },
                     ))
             }
-            (SettingKind::Integer { .. }, SettingValue::Integer(n)) => {
-                let k = key_str.clone();
-                let cur = n.to_string();
+            (
+                SettingKind::Integer {
+                    min,
+                    max,
+                    step,
+                    unit,
+                },
+                SettingValue::Integer(n),
+            ) => {
+                let current = *n;
+                let down = current.saturating_sub((*step).max(1)).clamp(*min, *max);
+                let up = current.saturating_add((*step).max(1)).clamp(*min, *max);
+                let down_key = key_str.clone();
+                let up_key = key_str.clone();
+                let edit_key = key_str.clone();
+                let cur = current.to_string();
+                let shown = if unit.is_empty() {
+                    cur.clone()
+                } else {
+                    format!("{cur} {unit}")
+                };
                 row()
-                    .gap(8.0)
+                    .gap(5.0)
                     .center_y()
                     .shrink_by(0.0)
-                    .child(badge_pill(&cur, p.badge_bg, p.text))
+                    .child(subtle_button(
+                        format!("sw-step-down-{key_str}"),
+                        "−",
+                        p,
+                        move |st, _tx| {
+                            let _ = st.dispatch(SettingsAction::ApplySetting {
+                                key: down_key.clone(),
+                                value: SettingValue::Integer(down),
+                            });
+                        },
+                    ))
+                    .child(badge_pill(&shown, p.badge_bg, p.text))
+                    .child(subtle_button(
+                        format!("sw-step-up-{key_str}"),
+                        "+",
+                        p,
+                        move |st, _tx| {
+                            let _ = st.dispatch(SettingsAction::ApplySetting {
+                                key: up_key.clone(),
+                                value: SettingValue::Integer(up),
+                            });
+                        },
+                    ))
                     .child(subtle_button(
                         format!("sw-setting-{key_str}"),
-                        "修改",
+                        "输入",
                         p,
-                        move |st, tx| st.begin_inline_edit(&k, &cur, tx),
+                        move |st, tx| st.begin_inline_edit(&edit_key, &cur, tx),
                     ))
             }
             (SettingKind::String, SettingValue::String(v)) => {
@@ -2389,7 +2483,7 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                                 .font(FONT_META)
                                 .color(p.accent)
                                 .single_line()
-                                .elide_middle(),
+                                .truncate_middle(),
                         )
                 };
                 row()
@@ -2415,6 +2509,26 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
         .child(text(r.label.as_ref()).font(FONT_LABEL).color(p.text));
     if let Some(desc) = r.description.as_deref() {
         label_col = label_col.child(text(desc).font(FONT_SUB).color(p.text_secondary).wrap());
+    }
+    if let SettingKind::Integer {
+        min,
+        max,
+        step,
+        unit,
+    } = r.kind
+    {
+        let suffix = if unit.is_empty() {
+            String::new()
+        } else {
+            format!(" {unit}")
+        };
+        label_col = label_col.child(
+            text(format!("范围 {min}–{max}{suffix} · 步进 {step}{suffix}"))
+                .font(FONT_META)
+                .color(p.text_muted)
+                .single_line()
+                .truncate_fade(),
+        );
     }
 
     row()

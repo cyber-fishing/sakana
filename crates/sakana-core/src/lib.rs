@@ -22,9 +22,11 @@ pub use hotkey_controller::{HotkeyBackend, HotkeyBindError, HotkeyController};
 pub use registry::{ModuleRegistry, RegistryError};
 pub use session::{ActionMenuState, ActivationOrigin, InlinePromptState, SessionId, SessionState};
 pub use settings::{
-    ApplyHotkey, ApplyModuleHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_FORCE_ENGLISH,
-    KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY, KEY_LOG_FILE, KEY_ONBOARDING_COMPLETED, KEY_START_ON_BOOT,
-    NotifyDndMode, OpenPath, SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
+    ApplyHotkey, ApplyModuleHotkey, ApplyStartOnBoot, DEFAULT_QUERY_DEBOUNCE_MS,
+    DEFAULT_RESULT_LIMIT, KEY_AUTO_UPDATE_CHECK, KEY_DND_MODE, KEY_FORCE_ENGLISH,
+    KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY, KEY_LOG_FILE, KEY_ONBOARDING_COMPLETED,
+    KEY_QUERY_DEBOUNCE_MS, KEY_RESULT_LIMIT, KEY_START_ON_BOOT, NotifyDndMode, OpenPath,
+    SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
 };
 pub use spawner::TaskSpawner;
 pub use state_graph::{
@@ -50,7 +52,7 @@ pub struct CoreConfig {
     pub usage_file: Option<PathBuf>,
     /// 设置持久化文件;None = 纯内存(测试)。
     pub settings_file: Option<PathBuf>,
-    /// Core/UI 请求预算。V1 为固定值,不来自任何 `module.*` 设置。
+    /// Core/UI 请求预算的代码级默认值；`core.result_limit` 持久化值优先。
     pub result_limit: usize,
     /// core.hotkey 的同步 try-apply 回调。
     /// None(测试)时热键 try-apply 视为通过。
@@ -80,7 +82,7 @@ impl Default for CoreConfig {
             storage_root: PathBuf::from("sakana-data"),
             usage_file: None,
             settings_file: None,
-            result_limit: 20,
+            result_limit: DEFAULT_RESULT_LIMIT,
             apply_hotkey: None,
             apply_module_hotkey: None,
             apply_start_on_boot: None,
@@ -128,12 +130,14 @@ impl Core {
         let usage = UsageStore::new(config.usage_file.clone());
         // Settings Host 必须先于 load_modules:ModuleContext 的设置快照
         // 依赖它(设置只存在这里)。apply_* 回调的所有权移交 host。
-        let settings = SettingsHost::new(
+        let settings = SettingsHost::with_result_limit_default(
             config.settings_file.clone(),
             config.apply_hotkey.take(),
             config.apply_start_on_boot.take(),
             config.open_path.take(),
+            config.result_limit,
         );
+        config.result_limit = settings.result_limit();
         let mut core = Self {
             settings,
             config,
@@ -355,6 +359,21 @@ impl Core {
         self.settings.force_english()
     }
 
+    /// 是否每天自动检查更新；实际检查与安装由 macOS Sparkle 宿主承担。
+    pub fn auto_update_check(&self) -> bool {
+        self.settings.auto_update_check()
+    }
+
+    /// 当前查询防抖窗口；0 表示输入后立即分发。
+    pub fn query_debounce_ms(&self) -> u64 {
+        self.settings.query_debounce_ms()
+    }
+
+    /// 当前每次查询的结果预算。
+    pub fn result_limit(&self) -> usize {
+        self.config.result_limit
+    }
+
     /// 当前活跃模块名称（供 UI 展示克制的模态徽章；默认模块返回 None）。
     pub fn active_modal_badge(&self) -> Option<Arc<str>> {
         let s = self.session.as_ref()?;
@@ -367,6 +386,7 @@ impl Core {
     }
 
     /// 打开并预填指定前缀（如托盘直达剪贴板 `"c "` 或收藏夹 `"f "`）。
+    /// 非默认模态只把查询留在输入框；触发前缀不属于用户查询。
     pub fn open_with_input(&mut self, prefix: String) {
         let from = self.g1_node();
         let from_g2 = self.g2_core_node();
@@ -379,14 +399,19 @@ impl Core {
         } else {
             self.route(&prefix)
         };
+        let input = if self.registry.default_module() == Some(&target_module) {
+            prefix
+        } else {
+            query.clone()
+        };
 
         self.settings_view = None;
         if let Some(s) = self.session.as_mut() {
             self.visible = true;
             self.focused = true;
             self.effects.push(CoreEffect::FocusInput);
-            if s.raw_input != prefix || s.active_module != target_module {
-                s.raw_input = prefix;
+            if s.raw_input != input || s.active_module != target_module {
+                s.raw_input = input;
                 s.active_module = target_module.clone();
                 s.generation += 1;
                 s.results.clear();
@@ -399,7 +424,7 @@ impl Core {
             let id = SessionId(self.next_session_id);
             self.next_session_id += 1;
             let mut sess = SessionState::new(id, target_module.clone());
-            sess.raw_input = prefix;
+            sess.raw_input = input;
             self.session = Some(sess);
             self.visible = true;
             self.focused = true;
@@ -776,6 +801,9 @@ impl Core {
                 }
                 // 第三、四步:commit + persist(host 内为原子的一对)。
                 self.settings.commit(key, candidate);
+                if key == KEY_RESULT_LIMIT {
+                    self.config.result_limit = self.settings.result_limit();
+                }
                 // core.dnd_mode commit 后通知 host(托盘状态图标,§127)。
                 if key == KEY_DND_MODE
                     && let Some(notify) = self.config.notify_dnd_mode.as_mut()
@@ -799,27 +827,105 @@ impl Core {
     // 输入与选择
     // ------------------------------------------------------------------
 
+    /// 更新当前模态的查询并立即分发。只有默认模态识别触发前缀；非默认模态
+    /// 一旦进入，后续文本（包括其他触发词与空白）全部属于当前模块。
     pub fn input_changed(&mut self, input: String) {
-        if self.session.is_none() {
+        self.change_input(input, false);
+    }
+
+    /// 更新可见输入与模态，但把查询分发留给 UI 的短防抖窗口。
+    /// 每次输入仍推进 generation，因此在途旧结果不能提交或激活。
+    pub fn input_changed_debounced(&mut self, input: String) {
+        self.change_input(input, true);
+    }
+
+    fn change_input(&mut self, input: String, defer_query: bool) {
+        let Some((current_input, active_module)) = self
+            .session
+            .as_ref()
+            .map(|s| (s.raw_input.clone(), s.active_module.clone()))
+        else {
             return;
-        }
-        // 输入未变(空输入上的 Backspace、粘贴相同内容)不视为变化:
-        // 不 bump generation、不重查、不把选择重置回第 0 行。
-        if self.session.as_ref().is_some_and(|s| s.raw_input == input) {
-            return;
-        }
-        // route 读 settings(生效触发词,§128),先算再借 session。
-        let from_g1 = self.g1_node();
-        let (module_id, query) = self.route(&input);
-        {
-            let s = self.session.as_mut().expect("checked above");
-            s.raw_input = input;
-            if module_id != s.active_module {
-                s.active_module = module_id.clone();
+        };
+        let default_module = self
+            .registry
+            .default_module()
+            .cloned()
+            .expect("registry has no default module");
+        let (module_id, visible_input, query) = if active_module == default_module {
+            let (routed_module, query) = self.route(&input);
+            if routed_module == default_module {
+                (default_module, input, query)
+            } else {
+                // 触发词及边界空白被消费，不再靠保留前缀维持模态。
+                (routed_module, query.clone(), query)
             }
+        } else {
+            (active_module.clone(), input.clone(), input)
+        };
+        // 输入与模态均未变(空输入上的 Backspace、粘贴相同内容)不视为变化:
+        // 不 bump generation、不重查、不把选择重置回第 0 行。
+        if current_input == visible_input && active_module == module_id {
+            return;
+        }
+        self.apply_input(visible_input, module_id, query, defer_query);
+    }
+
+    /// 发射当前最新查询；没有延迟中的查询时返回 false。
+    pub fn flush_deferred_query(&mut self) -> bool {
+        let Some((module_id, query, deferred)) = self.session.as_ref().map(|s| {
+            (
+                s.active_module.clone(),
+                s.raw_input.clone(),
+                s.query_deferred,
+            )
+        }) else {
+            return false;
+        };
+        if !deferred {
+            return false;
+        }
+        self.run_query_with(module_id, query);
+        true
+    }
+
+    pub fn has_deferred_query(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.query_deferred)
+    }
+
+    /// 显式离开非默认模态并回到空查询的默认模态。
+    /// 返回是否发生了模态退出；默认模态返回 false。
+    pub fn exit_modality(&mut self) -> bool {
+        let Some(default_module) = self.registry.default_module().cloned() else {
+            return false;
+        };
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.active_module == default_module)
+        {
+            return false;
+        }
+        self.apply_input(String::new(), default_module, String::new(), false);
+        true
+    }
+
+    fn apply_input(
+        &mut self,
+        input: String,
+        module_id: ModuleId,
+        query: String,
+        defer_query: bool,
+    ) {
+        let from_g1 = self.g1_node();
+        {
+            let s = self.session.as_mut().expect("session checked above");
+            s.raw_input = input;
+            s.active_module = module_id.clone();
             // 输入变化立即清空——stale 结果永不可激活;
             // 动作菜单与行内输入浮层引用旧选中项的快照,一并关闭。
             s.generation += 1;
+            s.query_deferred = defer_query;
             s.query_participants.clear();
             s.pending_query_modules.clear();
             s.merged_batches.clear();
@@ -828,6 +934,8 @@ impl Core {
             s.error = None;
             s.action_menu = None;
             s.inline_prompt = None;
+            // 视图在防抖及后续查询期间保留同模态旧行，避免逐键闪空。
+            s.results_pending = true;
         }
         let to_g1 = self.g1_node();
         let g1_action = g1_transition_action(from_g1, to_g1);
@@ -845,7 +953,9 @@ impl Core {
             G2Node::SearchInput,
             vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
         );
-        self.run_query_with(module_id, query);
+        if !defer_query {
+            self.run_query_with(module_id, query);
+        }
     }
 
     pub fn push_text(&mut self, text: &str) {
@@ -1301,10 +1411,13 @@ impl Core {
     }
 
     fn run_query(&mut self) {
-        let Some(raw) = self.session.as_ref().map(|s| s.raw_input.clone()) else {
+        let Some((module_id, query)) = self
+            .session
+            .as_ref()
+            .map(|s| (s.active_module.clone(), s.raw_input.clone()))
+        else {
             return;
         };
-        let (module_id, query) = self.route(&raw);
         self.run_query_with(module_id, query);
     }
 
@@ -1325,6 +1438,7 @@ impl Core {
         }
         {
             let s = self.session.as_mut().expect("session checked above");
+            s.query_deferred = false;
             s.query_participants = participants.clone();
             s.pending_query_modules = participants.iter().cloned().collect();
             s.merged_batches.clear();
@@ -2105,19 +2219,19 @@ fn g1_activate_close_action(from: G1Node) -> &'static str {
     }
 }
 
-/// 触发词匹配规则:以字母/数字结尾的触发词(`b`、`ext`)要求
-/// 词边界——trigger 之后必须是空白或输入结束,否则 `baidu` 会被 `b`
-/// 吞掉;边界空白不进查询(`b  github` 的查询是 `github`)。以标点
-/// 结尾的触发词(`/`)逐字前缀匹配,查询原样传递。
+/// 触发词匹配规则:以字母/数字结尾的触发词(`b`、`ext`)必须由
+/// 空白边界显式确认,否则 `baidu` 或裸 `b` 会被误当成模态切换;
+/// 边界与其后的前导空白不进查询(`b  github` 的查询是 `github`)。
+/// 以标点结尾的触发词(`/`)逐字前缀匹配,查询原样传递。
 fn match_trigger(input: &str, trigger: &str) -> Option<String> {
     let rest = input.strip_prefix(trigger)?;
     let wordy = trigger.chars().last().is_some_and(char::is_alphanumeric);
     if wordy {
-        match rest.chars().next() {
-            None => return Some(String::new()),
-            Some(c) if c.is_whitespace() => return Some(rest.trim_start().to_string()),
-            Some(_) => return None,
-        }
+        return rest
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+            .then(|| rest.trim_start().to_string());
     }
     Some(rest.to_string())
 }
@@ -2185,9 +2299,9 @@ mod tests {
     use super::match_trigger;
 
     #[test]
-    fn wordy_trigger_requires_boundary() {
-        // 词边界命中:EOI 与空白
-        assert_eq!(match_trigger("b", "b"), Some(String::new()));
+    fn wordy_trigger_requires_whitespace_confirmation() {
+        // 裸触发词仍是普通查询,空白才确认模态
+        assert_eq!(match_trigger("b", "b"), None);
         assert_eq!(match_trigger("b github", "b"), Some("github".to_string()));
         // 边界空白 trim,不进查询
         assert_eq!(match_trigger("b   github", "b"), Some("github".to_string()));

@@ -1151,6 +1151,56 @@ mod tests {
     }
 
     #[test]
+    fn lazy_refresh_checks_fingerprint_and_publishes_discovered_apps() {
+        let root = std::env::temp_dir().join(format!("sakana-app-lazy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps_dir = root.join("Apps");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        write_stub_app(&apps_dir, "LazyApp", "com.test.lazy");
+
+        let gate = Arc::new(CatalogGate::new());
+        gate.maybe_spawn_lazy_refresh(); // 无扫描根目录：保持零后台线程。
+        let (scan_gen, fp) = gate.configure(vec![apps_dir], None);
+        gate.maybe_spawn_lazy_refresh(); // 初始扫描仍在进行：不得重复启动。
+        assert!(gate.publish(scan_gen, Vec::new(), fp.clone(), "initial"));
+        gate.maybe_spawn_lazy_refresh(); // 五秒节流窗口内不重复 stat。
+
+        {
+            let mut guard = gate.inner.lock().unwrap();
+            guard.last_checked = None;
+        }
+        gate.maybe_spawn_lazy_refresh(); // fingerprint 未变：只更新检查时间。
+        assert!(!gate.inner.lock().unwrap().scanning);
+
+        {
+            let mut guard = gate.inner.lock().unwrap();
+            guard.last_checked = None;
+            guard.dir_fp.clear();
+        }
+        gate.maybe_spawn_lazy_refresh(); // fingerprint 改变：启动一次短命重扫。
+
+        let mut published = false;
+        for _ in 0..80 {
+            {
+                let guard = gate.inner.lock().unwrap();
+                published = !guard.scanning
+                    && guard.entries.as_ref().is_some_and(|entries| {
+                        entries.len() == 1 && entries[0].display_name.as_ref() == "LazyApp"
+                    });
+            }
+            if published {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            published,
+            "lazy rescan must publish the newly discovered app"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn trim_handle_reports_count_and_rescans_new_apps() {
         let root = std::env::temp_dir().join(format!("sakana-app-rescan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

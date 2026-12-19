@@ -5,7 +5,7 @@
 
 use crate::icon_cache::PixelCache;
 use futures::StreamExt;
-use rune::{Ime, Key, KeyEvent, Mods, PhysicalKeyCode, Pixels, TextEdit, Tx, Waker};
+use rune::{Ime, Key, KeyEvent, Mods, PhysicalKeyCode, Pixels, TextEdit, Tx, WakeKey, Waker};
 use sakana_core::{
     ActionMenuModel, Core, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, InlinePromptModel,
     KEY_HOTKEY, SettingsModel, StoreAccess, StoreId, StoreOp, SubgraphId, TransitionEntry,
@@ -17,10 +17,14 @@ use sakana_protocol::{
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const VISIBLE_ROWS: usize = 6;
 pub const WINDOW_WIDTH: f32 = 680.0;
 pub const WINDOW_HEIGHT: f32 = 440.0;
+/// 默认查询防抖；实际窗口由 `core.query_debounce_ms` 设置决定。
+pub const QUERY_DEBOUNCE: Duration = Duration::from_millis(sakana_core::DEFAULT_QUERY_DEBOUNCE_MS);
+const QUERY_WAKE_KEY: WakeKey = WakeKey::new(0x5341_4b41_4e41_5155);
 
 #[derive(Clone, Copy, Debug)]
 pub struct EffectContext {
@@ -58,6 +62,7 @@ pub struct LauncherState {
     dynamic_resize: bool,
     last_window_height: f32,
     wheel_accum: f32,
+    query_debounce_deadline: Option<f64>,
     pump_started: bool,
 }
 
@@ -104,6 +109,7 @@ impl LauncherState {
             dynamic_resize: false,
             last_window_height: WINDOW_HEIGHT,
             wheel_accum: 0.0,
+            query_debounce_deadline: None,
             pump_started: false,
         }
     }
@@ -552,6 +558,31 @@ impl LauncherState {
             });
     }
 
+    /// Rune poll：先到期的防抖查询只发射最后一次，再非阻塞消费异步回执。
+    pub fn poll_ui(&mut self, tx: &mut Tx) -> bool {
+        let flushed = if self
+            .query_debounce_deadline
+            .is_some_and(|deadline| tx.clock() + f64::EPSILON >= deadline)
+        {
+            self.flush_query_now(tx)
+        } else {
+            false
+        };
+        let drained = self.drain_core_events(tx);
+        flushed || drained
+    }
+
+    /// Enter、点击激活等不能等待防抖窗口的路径立即发射最新查询。
+    pub fn flush_query_now(&mut self, tx: &mut Tx) -> bool {
+        self.query_debounce_deadline = None;
+        tx.cancel_wake(QUERY_WAKE_KEY);
+        let flushed = self.core.flush_deferred_query();
+        if flushed {
+            self.after_core_change(true, tx);
+        }
+        flushed
+    }
+
     /// 供 `AppSpec::poll` 与无头测试非阻塞消费队列中的 CoreEvent。
     pub fn drain_core_events(&mut self, tx: &mut Tx) -> bool {
         let drained: Vec<CoreEvent> = {
@@ -581,6 +612,10 @@ impl LauncherState {
     }
 
     pub fn after_core_change(&mut self, changed: bool, tx: &mut Tx) {
+        if !self.core.has_deferred_query() {
+            self.query_debounce_deadline = None;
+            tx.cancel_wake(QUERY_WAKE_KEY);
+        }
         let prev_scroll = self.scroll_offset;
         if changed {
             self.refresh_snapshot();
@@ -803,7 +838,17 @@ impl LauncherState {
             return;
         }
         let text = self.query.text.clone();
-        self.core.input_changed(text);
+        let debounce_ms = self.core.query_debounce_ms();
+        if debounce_ms == 0 {
+            self.query_debounce_deadline = None;
+            self.core.input_changed(text);
+            self.after_core_change(true, tx);
+            return;
+        }
+        self.core.input_changed_debounced(text);
+        let deadline = tx.clock() + Duration::from_millis(debounce_ms).as_secs_f64();
+        self.query_debounce_deadline = Some(deadline);
+        tx.wake_at_key(QUERY_WAKE_KEY, deadline);
         self.after_core_change(true, tx);
     }
 
@@ -925,6 +970,7 @@ impl LauncherState {
 
         // ⌘1–⌘9 / ⌥1–⌥9 一键直达当前可视列表对应行
         if let Some(slot) = quick_digit_slot(ev) {
+            self.flush_query_now(tx);
             let target = self.scroll_offset + slot;
             if target < self.rows.len() {
                 self.core.select_index(target);
@@ -954,9 +1000,12 @@ impl LauncherState {
         if let Some(sc) = key_event_to_action_shortcut(ev) {
             let is_copy_with_text_sel = sc == ProtoShortcut::cmd(ProtoKey::Char('c'))
                 && self.query.anchor != self.query.focus;
-            if !is_copy_with_text_sel && self.core.activate_selected_shortcut(sc) {
-                self.after_core_change(true, tx);
-                return true;
+            if !is_copy_with_text_sel {
+                self.flush_query_now(tx);
+                if self.core.activate_selected_shortcut(sc) {
+                    self.after_core_change(true, tx);
+                    return true;
+                }
             }
         }
 
@@ -971,12 +1020,16 @@ impl LauncherState {
             }
             Key::Tab => {
                 tx.motion(rune::tok::motion::SNAPPY);
+                self.flush_query_now(tx);
                 self.core.open_action_menu();
                 self.after_core_change(true, tx);
                 true
             }
             Key::Escape => {
-                if !self.query.text.is_empty() {
+                if self.core.exit_modality() {
+                    // 非默认模态由 Esc 显式退出；删除查询文本不会隐式退出。
+                    self.after_core_change(true, tx);
+                } else if !self.query.text.is_empty() {
                     self.query.clear();
                     self.core.input_changed(String::new());
                     self.after_core_change(true, tx);
@@ -1071,6 +1124,7 @@ impl LauncherState {
         if index >= self.rows.len() {
             return;
         }
+        self.flush_query_now(tx);
         if self.selected == Some(index) {
             self.core.activate_selected();
             self.after_core_change(true, tx);
@@ -1095,6 +1149,7 @@ impl LauncherState {
             self.core.activate_action_menu_selection();
             self.after_core_change(true, tx);
         } else {
+            self.flush_query_now(tx);
             self.core.activate_selected();
             self.after_core_change(true, tx);
         }
@@ -1104,6 +1159,7 @@ impl LauncherState {
         if !self.g2_node().allows_result_row_press() {
             return;
         }
+        self.flush_query_now(tx);
         if let Some(s) = self.core.session()
             && index < s.results.len()
         {

@@ -47,7 +47,7 @@ use sakana_ui::{
     OnboardingStep, SETTINGS_TITLEBAR_HEIGHT, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH,
     SettingsAction, SettingsActionOutcome, SettingsDiagnostics, SettingsRefreshPayload,
     SettingsTab, SettingsWindowMode, SettingsWindowState, WINDOW_HEIGHT, WINDOW_WIDTH,
-    launcher_view, settings_window_titlebar, settings_window_view,
+    launcher_view, layout_audit::layout_violations, settings_window_titlebar, settings_window_view,
 };
 use sakana_util_common::favorites_store::{self, CustomFavorite, FavoriteKind};
 use std::cell::RefCell;
@@ -359,6 +359,10 @@ struct ShadowModel {
     last_g1: Option<G1Node>,
     last_g2: Option<G2Node>,
     zombie_commits_blocked: usize,
+    modal_entries: usize,
+    modal_lock_checks: usize,
+    modal_empty_deletes: usize,
+    result_oracles: usize,
     overlay_paste_probes: usize,
     overlay_row_click_probes: usize,
     out_of_order_pumps: usize,
@@ -368,7 +372,7 @@ struct ShadowModel {
     overlap_checks: usize,
 }
 
-/// 封闭、可序列化的 45 种聪明猴子操作字母表。
+/// 封闭、可序列化的 46 种聪明猴子操作字母表。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MonkeyOp {
     // G1 表面与模态切换
@@ -384,6 +388,7 @@ enum MonkeyOp {
     // 输入、导航与快捷键
     SetQuery(u8),
     TypeChar(u8),
+    TypeTrigger(u8),
     Backspace,
     KeyDown,
     KeyUp,
@@ -426,7 +431,7 @@ enum MonkeyOp {
     RecoverToSafeBase,
 }
 
-const ALL_MONKEY_OPS: [MonkeyOp; 45] = [
+const ALL_MONKEY_OPS: [MonkeyOp; 46] = [
     MonkeyOp::OpenSession,
     MonkeyOp::OpenWithClipboard,
     MonkeyOp::OpenWithFavorites,
@@ -438,6 +443,7 @@ const ALL_MONKEY_OPS: [MonkeyOp; 45] = [
     MonkeyOp::CloseSession,
     MonkeyOp::SetQuery(0),
     MonkeyOp::TypeChar(0),
+    MonkeyOp::TypeTrigger(0),
     MonkeyOp::Backspace,
     MonkeyOp::KeyDown,
     MonkeyOp::KeyUp,
@@ -474,10 +480,81 @@ const ALL_MONKEY_OPS: [MonkeyOp; 45] = [
     MonkeyOp::RecoverToSafeBase,
 ];
 
+fn monkey_query(variant: u8) -> String {
+    match variant % 16 {
+        0 => "",
+        1 => "notes",
+        2 => "备忘",
+        3 => "bwl",
+        4 => "c ",
+        5 => "cb @img",
+        6 => "c @link",
+        7 => "c @file",
+        8 => "c '; DROP TABLE clipboard_items; --",
+        9 => "f ",
+        10 => "b cyber-fishing",
+        11 => "f mail",
+        12 => "x ",
+        13 => "x gh",
+        14 => "https://example.com/path?a=1&b=2",
+        _ => return "a".repeat(2048),
+    }
+    .to_owned()
+}
+
+fn monkey_char(variant: u8) -> &'static str {
+    match variant % 10 {
+        0 => "a",
+        1 => "c",
+        2 => " ",
+        3 => "f",
+        4 => "x",
+        5 => "中",
+        6 => "👩\u{200d}💻",
+        7 => "@",
+        8 => "'",
+        _ => "0",
+    }
+}
+
+/// 独立于 Core 的最小路由参考模型：只用于默认模态的一次触发确认。
+fn expected_modal_entry(active: &str, input: &str) -> Option<(&'static str, String)> {
+    if active != "app" {
+        return None;
+    }
+    [
+        ("cb", "clipboard"),
+        ("c", "clipboard"),
+        ("f", "favorites"),
+        ("b", "favorites"),
+        ("x", "ext"),
+    ]
+    .into_iter()
+    .find_map(|(trigger, module)| {
+        let rest = input.strip_prefix(trigger)?;
+        rest.chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+            .then(|| (module, rest.trim_start().to_owned()))
+    })
+}
+
+fn expected_result_fragment(active: &str, query: &str) -> Option<&'static str> {
+    match (active, query) {
+        ("app", "notes" | "备忘") => Some("备忘"),
+        ("clipboard", "@link") => Some("github.com/cyber-fishing/sakana"),
+        ("favorites", "cyber-fishing") => Some("Cyber Fishing"),
+        ("favorites", "mail") => Some("常用邮箱"),
+        ("ext", "gh") => Some("GitHub 仓库"),
+        _ => None,
+    }
+}
+
 fn materialize_op(base: MonkeyOp, rng: &mut DeterministicRng) -> MonkeyOp {
     match base {
         MonkeyOp::SetQuery(_) => MonkeyOp::SetQuery(rng.next_usize(16) as u8),
         MonkeyOp::TypeChar(_) => MonkeyOp::TypeChar(rng.next_usize(10) as u8),
+        MonkeyOp::TypeTrigger(_) => MonkeyOp::TypeTrigger(rng.next_usize(5) as u8),
         MonkeyOp::KeyLeftRight(_) => MonkeyOp::KeyLeftRight(rng.next_bool()),
         MonkeyOp::PasteIntoRuntime(_) => MonkeyOp::PasteIntoRuntime(rng.next_usize(6) as u8),
         MonkeyOp::ClickActionMenuRow(_) => MonkeyOp::ClickActionMenuRow(rng.next_usize(6) as u8),
@@ -714,6 +791,40 @@ impl LiveMonkeyEnv {
     }
 
     fn execute(&mut self, op: MonkeyOp, step_ctx: &str) {
+        let before_query = (self.rt.state.g2_node() == G2Node::SearchInput)
+            .then(|| {
+                self.rt
+                    .state
+                    .core
+                    .session()
+                    .map(|s| (s.active_module.clone(), s.raw_input.clone()))
+            })
+            .flatten();
+        let entry_input = match op {
+            MonkeyOp::SetQuery(v) if before_query.is_some() => Some(monkey_query(v)),
+            MonkeyOp::TypeChar(v) => before_query
+                .as_ref()
+                .map(|(_, query)| format!("{query}{}", monkey_char(v))),
+            _ => None,
+        };
+        let expected_entry = before_query.as_ref().and_then(|(active, _)| {
+            entry_input
+                .as_deref()
+                .and_then(|input| expected_modal_entry(active.as_str(), input))
+        });
+        let preserves_modality = matches!(
+            op,
+            MonkeyOp::SetQuery(_)
+                | MonkeyOp::TypeChar(_)
+                | MonkeyOp::Backspace
+                | MonkeyOp::PasteIntoRuntime(_)
+                | MonkeyOp::ImeCommit(_)
+                | MonkeyOp::ImeCancelAndZombieCommit
+        );
+        let locked_modality = before_query.as_ref().and_then(|(active, _)| {
+            (preserves_modality && active.as_str() != "app").then(|| active.clone())
+        });
+
         match op {
             MonkeyOp::OpenSession => {
                 self.rt.update(|s, tx| {
@@ -771,46 +882,73 @@ impl LiveMonkeyEnv {
                 });
             }
             MonkeyOp::SetQuery(variant) => {
-                let huge = "a".repeat(2048);
-                let text: &str = match variant % 16 {
-                    0 => "",
-                    1 => "notes",
-                    2 => "备忘",
-                    3 => "bwl",
-                    4 => "c ",
-                    5 => "cb @img",
-                    6 => "c @link",
-                    7 => "c @file",
-                    8 => "c '; DROP TABLE clipboard_items; --",
-                    9 => "f ",
-                    10 => "b cyber-fishing",
-                    11 => "f mail",
-                    12 => "x ",
-                    13 => "x gh",
-                    14 => "https://example.com/path?a=1&b=2",
-                    _ => &huge,
-                };
+                let text = monkey_query(variant);
                 self.rt.update(|s, tx| {
                     if s.g1_node().is_search() && s.g2_node() == G2Node::SearchInput {
-                        s.query.text = text.to_owned();
+                        s.query.text = text;
                         s.on_query_text_changed(tx);
                     }
                 });
             }
             MonkeyOp::TypeChar(v) => {
-                let ch = match v % 10 {
-                    0 => "a",
-                    1 => "c",
-                    2 => " ",
-                    3 => "f",
-                    4 => "x",
-                    5 => "中",
-                    6 => "👩\u{200d}💻",
-                    7 => "@",
-                    8 => "'",
-                    _ => "0",
-                };
-                self.rt.key(KeyEvent::from(Key::Text(ch.into())));
+                self.rt
+                    .key(KeyEvent::from(Key::Text(monkey_char(v).into())));
+            }
+            MonkeyOp::TypeTrigger(v) => {
+                if self.rt.state.g1_node().is_search()
+                    && self.rt.state.g2_node() == G2Node::SearchInput
+                {
+                    let (trigger, expected_module, query) = match v % 5 {
+                        0 => ("c", "clipboard", "@link"),
+                        1 => ("cb", "clipboard", "@link"),
+                        2 => ("f", "favorites", "mail"),
+                        3 => ("b", "favorites", "mail"),
+                        _ => ("x", "ext", "gh"),
+                    };
+                    // 前面的随机动作可能已通过动作菜单真实删除该链接。
+                    // 本操作验证“已知数据必能搜到”，先经真实采集入口重建夹具；
+                    // 不绕过删除，也不放宽后续结果断言。
+                    if expected_module == "clipboard" {
+                        let _ = self.clip_handle.record_capture(ClipboardCapture::Text(
+                            "https://github.com/cyber-fishing/sakana".into(),
+                        ));
+                    }
+                    // 回到默认模态后，完整走真实键盘路径，而不是直接写入 Core 路由结果。
+                    self.rt.update(|s, tx| {
+                        if !s.core.exit_modality() {
+                            s.core.input_changed(String::new());
+                        }
+                        s.after_core_change(true, tx);
+                    });
+                    for ch in trigger.chars().chain(std::iter::once(' ')) {
+                        self.rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+                        self.rt.frame(1.0 / 60.0);
+                    }
+                    self.rt.frame(1.0 / 60.0);
+                    let session = self.rt.state.core.session().expect("search session");
+                    assert_eq!(session.active_module.as_str(), expected_module);
+                    assert_eq!(session.raw_input, "");
+                    assert_eq!(self.rt.state.query.text, "");
+                    self.shadow.modal_entries += 1;
+
+                    // 模态确认后继续键入已知查询，并立即对账真实异步结果。
+                    for ch in query.chars() {
+                        self.rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+                        self.rt.frame(1.0 / 60.0);
+                    }
+                    assert_eq!(
+                        self.rt.state.core.session().unwrap().active_module.as_str(),
+                        expected_module
+                    );
+                    assert_eq!(self.rt.state.core.session().unwrap().raw_input, query);
+                    self.rt.frame(
+                        std::time::Duration::from_millis(self.rt.state.core.query_debounce_ms())
+                            .as_secs_f64()
+                            + 0.001,
+                    );
+                    self.spawner.pump_in_order();
+                    self.drain_core_rx();
+                }
             }
             MonkeyOp::Backspace => {
                 self.rt.key(KeyEvent::from(Key::Backspace));
@@ -1121,10 +1259,20 @@ impl LiveMonkeyEnv {
                 self.rt.update(|s, _tx| s.trim_memory());
             }
             MonkeyOp::PumpAsyncInOrder => {
+                self.rt.frame(
+                    std::time::Duration::from_millis(self.rt.state.core.query_debounce_ms())
+                        .as_secs_f64()
+                        + 0.001,
+                );
                 self.spawner.pump_in_order();
                 self.drain_core_rx();
             }
             MonkeyOp::PumpAsyncOutOfOrder => {
+                self.rt.frame(
+                    std::time::Duration::from_millis(self.rt.state.core.query_debounce_ms())
+                        .as_secs_f64()
+                        + 0.001,
+                );
                 if self.spawner.pending_len() > 0 {
                     self.shadow.out_of_order_pumps += 1;
                 }
@@ -1191,6 +1339,38 @@ impl LiveMonkeyEnv {
         // 驱动一帧并全量校验 L3 + L5 不变量
         self.rt.frame(1.0 / 60.0);
         self.assert_live_invariants(step_ctx);
+
+        // 模态交互对账：Space 确认后前缀必须消失；普通编辑绝不能改写数据域。
+        if let Some((expected_module, expected_query)) = expected_entry {
+            let session = self.rt.state.core.session().expect("search session");
+            assert_eq!(
+                session.active_module.as_str(),
+                expected_module,
+                "{step_ctx}: trigger Space routed to wrong modality"
+            );
+            assert_eq!(
+                session.raw_input, expected_query,
+                "{step_ctx}: trigger prefix was not consumed"
+            );
+            assert_eq!(self.rt.state.query.text, session.raw_input);
+            self.shadow.modal_entries += 1;
+        }
+        if let Some(expected_module) = locked_modality {
+            let session = self.rt.state.core.session().expect("search session");
+            assert_eq!(
+                session.active_module, expected_module,
+                "{step_ctx}: ordinary query editing escaped latched modality"
+            );
+            self.shadow.modal_lock_checks += 1;
+            if op == MonkeyOp::Backspace
+                && before_query
+                    .as_ref()
+                    .is_some_and(|(_, query)| query.is_empty())
+            {
+                assert_eq!(session.raw_input, "");
+                self.shadow.modal_empty_deletes += 1;
+            }
+        }
     }
 
     fn assert_live_invariants(&mut self, ctx: &str) {
@@ -1295,6 +1475,45 @@ impl LiveMonkeyEnv {
                 s.modal_badge,
                 expected_badge
             );
+            if sess.query_deferred {
+                assert!(
+                    sess.query_participants.is_empty()
+                        && sess.pending_query_modules.is_empty()
+                        && sess.results_pending,
+                    "{ctx}: deferred query has inconsistent dispatch state"
+                );
+            }
+            if sess.active_module.as_str() != "app" && !sess.query_deferred {
+                assert_eq!(
+                    sess.query_participants.as_slice(),
+                    std::slice::from_ref(&sess.active_module),
+                    "{ctx}: non-default modality queried another module"
+                );
+                assert!(
+                    sess.results.iter().all(|item| item
+                        .owner()
+                        .is_none_or(|owner| owner == &sess.active_module)),
+                    "{ctx}: rendered results belong to a different modality"
+                );
+            }
+            if sess.pending_query_modules.is_empty()
+                && !sess.results_pending
+                && let Some(expected) =
+                    expected_result_fragment(sess.active_module.as_str(), &sess.raw_input)
+            {
+                assert!(
+                    s.rows.iter().any(|row| row.title.contains(expected)),
+                    "{ctx}: settled {}/{} query {:?} did not find expected result {expected:?}; rows={:?}",
+                    sess.active_module,
+                    sess.generation,
+                    sess.raw_input,
+                    s.rows
+                        .iter()
+                        .map(|row| row.title.as_ref())
+                        .collect::<Vec<_>>()
+                );
+                self.shadow.result_oracles += 1;
+            }
         }
 
         // I5: 内存上界守恒（GPU 图标缓存 <= 96，隐藏后必须为 0；状态轨迹环 <= 128）
@@ -1312,11 +1531,18 @@ impl LiveMonkeyEnv {
         }
         assert!(s.core.graph_trace().len() <= 128);
 
-        // I6: L5 Rune 布局、元素键唯一性、同级行几何零重叠/不越界与无障碍角色一致性审计
+        // I6: L5 Rune 布局、文本截断/溢出、交互元素重叠、键唯一性与无障碍审计
+        let elements = self.rt.elements();
+        let layout_issues = layout_violations(&elements, self.vp);
+        assert!(
+            layout_issues.is_empty(),
+            "{ctx}: Rune layout violations:\n{}",
+            layout_issues.join("\n")
+        );
         let mut live_keys = HashSet::new();
         let mut result_row_rects: Vec<(String, [f32; 4])> = Vec::new();
         let mut action_row_rects: Vec<(String, [f32; 4])> = Vec::new();
-        for el in self.rt.elements() {
+        for el in elements {
             let [x, y, w, h] = el.visible;
             assert!(
                 x.is_finite()
@@ -1483,7 +1709,7 @@ fn build_stack(
     }));
 
     let rt = App::new(AppSpec {
-        poll: Some(|s: &mut LauncherState, _dt, tx| s.drain_core_events(tx)),
+        poll: Some(|s: &mut LauncherState, _dt, tx| s.poll_ui(tx)),
         on_key: Some(|s: &mut LauncherState, ev, tx| s.handle_input_key(ev, tx)),
         ..AppSpec::without_init(
             "sakana-monkey",
@@ -1532,7 +1758,7 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
     let g1 = s.g1_node();
     let g2 = s.g2_node();
     let has_rows = !s.rows.is_empty();
-    let has_pending = env.spawner.pending_len() > 0;
+    let has_pending = env.spawner.pending_len() > 0 || s.core.has_deferred_query();
     let hit = |sg: SubgraphId, from: &str, act: &str, to: &str| -> bool {
         env.shadow
             .hit_declared_edges
@@ -1812,7 +2038,22 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
             }
             (_, G2Node::SearchInput, MonkeyOp::PumpAsyncInOrder) if has_pending => 36,
             (_, G2Node::SearchInput, MonkeyOp::PumpAsyncOutOfOrder) if has_pending => 12,
+            (_, G2Node::SearchInput, MonkeyOp::Backspace)
+                if s.core.session().is_some_and(|sess| {
+                    sess.active_module.as_str() != "app" && sess.raw_input.chars().count() <= 1
+                }) =>
+            {
+                40
+            }
+            (G1Node::SearchApp, G2Node::SearchInput, MonkeyOp::TypeChar(_))
+                if s.core.session().is_some_and(|sess| {
+                    matches!(sess.raw_input.as_str(), "c" | "cb" | "f" | "b" | "x")
+                }) =>
+            {
+                28
+            }
             (G1Node::SearchExt, G2Node::SearchInput, MonkeyOp::KeyEnter) if has_rows => 22,
+            (_, G2Node::SearchInput, MonkeyOp::TypeTrigger(_)) => 18,
             (
                 G1Node::SearchClipboard | G1Node::SearchFavorites,
                 G2Node::SearchInput,
@@ -1949,12 +2190,24 @@ fn run_smart_monkey_seed(seed: u64, steps: usize) -> ShadowModel {
         "seed={seed}: never tested zombie IME commit blocking"
     );
     assert!(
+        env.shadow.modal_entries > 0,
+        "seed={seed}: never entered a modality through trigger + Space"
+    );
+    assert!(
+        env.shadow.modal_lock_checks > 0 && env.shadow.modal_empty_deletes > 0,
+        "seed={seed}: never checked arbitrary modal input and deletion at empty query"
+    );
+    assert!(
+        env.shadow.result_oracles > 0,
+        "seed={seed}: never checked a settled search against expected results"
+    );
+    assert!(
         env.shadow.overlay_paste_probes + env.shadow.overlay_row_click_probes > 0,
         "seed={seed}: never tested ActionMenuOverlay adversarial probes"
     );
     eprintln!(
         "[monkey seed={seed}] states={} edges={} depth={} g1={}/{} g2={}/{} g3={}/{} g4={}/{} g5={}/{} \
-         decl_edges=({}/{}/{}/{}/{}) zombie_blocked={} overlay_paste={} overlay_click={} ooo={} corrupt={} restarts={} geom_audits={}",
+         decl_edges=({}/{}/{}/{}/{}) zombie_blocked={} modal_entries={} modal_locks={} modal_empty_deletes={} result_oracles={} overlay_paste={} overlay_click={} ooo={} corrupt={} restarts={} geom_audits={}",
         report.unique_states,
         report.unique_edges,
         report.max_compound_depth,
@@ -1989,6 +2242,10 @@ fn run_smart_monkey_seed(seed: u64, steps: usize) -> ShadowModel {
             .get(&SubgraphId::G5ExtAsyncTickets)
             .map_or(0, BTreeSet::len),
         env.shadow.zombie_commits_blocked,
+        env.shadow.modal_entries,
+        env.shadow.modal_lock_checks,
+        env.shadow.modal_empty_deletes,
+        env.shadow.result_oracles,
         env.shadow.overlay_paste_probes,
         env.shadow.overlay_row_click_probes,
         env.shadow.out_of_order_pumps,
@@ -2282,15 +2539,17 @@ fn l3_inline_prompt_alias_edit_clear_and_bidirectional_sync() {
 
     // 在剪贴板与收藏夹均可凭 #alpha-tag 检索到该条目
     env.rt.update(|s, tx| {
-        s.query.text = "c alpha-tag".into();
+        s.query.text = "alpha-tag".into();
         s.on_query_text_changed(tx);
     });
     env.execute(MonkeyOp::PumpAsyncInOrder, "query clip by alpha-tag");
     assert_eq!(env.rt.state.rows.len(), 1);
 
     env.rt.update(|s, tx| {
-        s.query.text = "f alpha-tag".into();
-        s.on_query_text_changed(tx);
+        s.dispatch_core_event(
+            CoreEvent::Host(HostEvent::OpenWithInput("f alpha-tag".into())),
+            tx,
+        );
     });
     env.execute(MonkeyOp::PumpAsyncInOrder, "query fav by alpha-tag");
     assert_eq!(env.rt.state.rows.len(), 1);
@@ -2447,7 +2706,8 @@ timeout_ms = 200
         "Dormant".into()
     )));
 
-    // 超时后立刻切回应用搜索仍完全正常
+    // 超时后显式退出扩展模态，应用搜索仍完全正常；普通查询编辑不会隐式切换模态。
+    env.execute(MonkeyOp::KeyEscape, "leave ext modality");
     env.execute(MonkeyOp::SetQuery(1), "recover search notes");
     env.execute(MonkeyOp::PumpAsyncInOrder, "pump notes after timeout");
     assert_eq!(env.rt.state.g1_node(), G1Node::SearchApp);
@@ -2717,6 +2977,15 @@ fn rects_intersect_monkey(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 fn assert_settings_window_chrome_healthy(rt: &Runtime<SettingsWindowState>, ctx: &str) {
+    let layout_issues = layout_violations(
+        &rt.elements(),
+        (SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT),
+    );
+    assert!(
+        layout_issues.is_empty(),
+        "{ctx}: settings Rune layout violations:\n{}",
+        layout_issues.join("\n")
+    );
     let chrome = settings_window_titlebar().mac_chrome(Chrome::DEFAULT);
     let lights = chrome
         .traffic_light_rects_in(SETTINGS_WINDOW_WIDTH, false)
@@ -3701,7 +3970,8 @@ fn l5_settings_center_full_workflow_monkey() {
                 SettingsAction::SetHotkeyCapture(_)
                 | SettingsAction::OpenSettingPath { .. }
                 | SettingsAction::OpenAccessibilitySettings
-                | SettingsAction::OpenFullDiskAccessSettings => None,
+                | SettingsAction::OpenFullDiskAccessSettings
+                | SettingsAction::CheckForUpdates => None,
             };
             let model = shared_core.borrow().settings_snapshot();
             let diagnostics = build_dual_window_diag(

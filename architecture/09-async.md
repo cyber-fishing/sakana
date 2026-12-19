@@ -315,41 +315,36 @@ Module 自行选择内部并发策略。推荐：
 
 # 101. Debounce
 
-V1 不做 debounce。每个按键都发起 query。
+v0.8 修订（§156、§157）：输入文字与模态立即更新，模块查询使用 **默认 80ms、可在设置中心配置为 0–500ms 的 latest-input-wins 防抖**，由 Rune UI 的逻辑时钟与 keyed wake 调度，避免连续输入时反复清空结果造成闪烁。0 表示立即查询。
+Core 提供 deferred-query 状态与幂等 flush，Module 不各自实现一套防抖。
 
-理由：
+每次输入仍立即推进 generation，使旧结果失效且不可激活。Enter、数字直达和结果
+激活等路径先立即 flush 最新查询，不等待剩余防抖窗口。
 
-```text
-App 查询预算 P95 < 15 ms
-FileModule latest-wins 自动吸收输入压力
-ticket 机制已保证正确性
-```
-
-若实测出现后端压力问题，debounce 只能加在 Module 内部，不进 Core。
+历史 V1 曾规定每个按键都发起 query；当时依据是 App 查询 P95 < 15ms、FileModule
+latest-wins 能吸收压力、ticket 已保证正确性。ticket 仍负责异步正确性，但不能解决
+可见列表频繁闪烁，因此原决议废止。
 
 ---
 
 # 102. 输入变化与 Loading 态
 
-v0.2 修订：**输入变化时立即清空。**
+v0.2 修订、v0.8 再修订（§156）：**Core 可激活结果立即失效；UI 同模态旧行可作短暂过渡呈现。**
 
 ```text
 输入改变：
 generation++
 results.clear()
 selection = None
-发起新 query
+results_pending = true
+进入 80ms 防抖，或立即发起新 query
 ```
 
-旧版本"同 module 内保留旧列表直到新结果到达"已废除：保留期间 ResultState 仍是上一代 query 的结果，此时 Enter 会启动错误的应用——对 launcher 这是致命交互 bug（`z` → Enter 是最典型操作，Enter 经常紧跟最后一个字符）。
+旧版本"同 module 内保留旧列表直到新结果到达"曾废除，因为保留期间 ResultState 仍是上一代 query 的结果，此时 Enter 会启动错误的应用——对 launcher 这是致命交互 bug（`z` → Enter 是最典型操作，Enter 经常紧跟最后一个字符）。
 
-clear 通常不可见：App 查询 P95 < 15 ms（§78），在 60Hz 一帧（≈16.7 ms）的预算内，大多数按键不会形成肉眼可见的空帧。不为了避免一个几乎看不到的闪烁，引入 stale result 可激活语义。
+v0.8 的 UI 防频闪层可以在 80ms 防抖窗口内保留同模态旧行，但 Core 已清空可激活结果并推进 generation，因此这些行**不可激活**。跨模态切换仍立即清空 UI 旧行。新结果或错误到达后，过渡行立即被替换。
 
-V1 不设计 loading 指示。FileModule（V1.x）若确有慢查询需要保留旧结果，届时设计"可见但不可激活"的 stale presentation，现在不预留。
-
-切换 module：立即清空（同前）。
-
-Module 不可用 / 错误仍按 §58 由 Module 提供文案。
+V1 不设计独立 loading 指示；`results_pending` 是 Core 的权威等待状态。Module 不可用 / 错误仍按 §58 由 Module 提供文案。
 
 ---
 

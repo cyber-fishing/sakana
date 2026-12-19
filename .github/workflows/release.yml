@@ -1,7 +1,7 @@
 # sakana macOS 正式版自动打包与发布（tag `v*` 自动触发，或 workflow_dispatch 指定 tag 补建）
 # - 校验目标 tag 与 Cargo.toml / macos/Info.plist 版本一致；
 # - 在 macos-latest 构建 --release 产物、执行签名、状态图与 CLI 冒烟校验；
-# - 产出 .dmg / .app.zip / SHA256SUMS.txt 并上传到对应 GitHub Release。
+# - 产出 .dmg / .app.zip / SHA256SUMS.txt，使用 Sparkle EdDSA 签名并上传 appcast.xml。
 name: release
 
 on:
@@ -81,6 +81,29 @@ jobs:
           (cd release-assets && shasum -a 256 "sakana-${TAG}-macos-arm64.dmg" "sakana-${TAG}-macos-arm64.app.zip" > SHA256SUMS.txt)
           ls -lh release-assets
 
+      - name: sign update and generate Sparkle appcast
+        env:
+          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+          SPARKLE_DIR: ${{ github.workspace }}/target/sparkle/2.11.0
+        run: |
+          set -euo pipefail
+          test -n "${SPARKLE_EDDSA_PRIVATE_KEY}"
+          TAG="${RELEASE_TAG}"
+          mkdir -p sparkle-feed
+          cp "release-assets/sakana-${TAG}-macos-arm64.dmg" sparkle-feed/
+          printf '%s' "${SPARKLE_EDDSA_PRIVATE_KEY}" | \
+            "${SPARKLE_DIR}/bin/generate_appcast" \
+              --ed-key-file - \
+              --download-url-prefix "https://github.com/${{ github.repository }}/releases/download/${TAG}/" \
+              --full-release-notes-url "https://github.com/${{ github.repository }}/releases/tag/${TAG}" \
+              --link "https://github.com/${{ github.repository }}" \
+              --maximum-versions 1 \
+              -o "sparkle-feed/appcast.xml" \
+              sparkle-feed
+          cp sparkle-feed/appcast.xml release-assets/appcast.xml
+          grep -q 'sparkle:edSignature=' release-assets/appcast.xml
+          grep -q "sakana-${TAG}-macos-arm64.dmg" release-assets/appcast.xml
+
       - name: publish GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -102,3 +125,7 @@ jobs:
               --title "sakana ${TAG}" \
               --generate-notes
           fi
+          # appcast 最后上传，避免客户端在二进制尚未就绪时看到新版本。
+          gh release upload "$TAG" release-assets/appcast.xml \
+            --repo "${{ github.repository }}" \
+            --clobber

@@ -52,6 +52,14 @@ pub const KEY_FORCE_ENGLISH: &str = "core.force_english";
 pub const KEY_HIDE_ON_FOCUS_LOSS: &str = "core.hide_on_focus_loss";
 pub const KEY_START_ON_BOOT: &str = "core.start_on_boot";
 pub const KEY_DND_MODE: &str = "core.dnd_mode";
+/// Sparkle 每日自动检查；发现更新后仍由用户确认下载与安装。
+pub const KEY_AUTO_UPDATE_CHECK: &str = "core.auto_update_check";
+/// 输入停止后多久分发查询；0 表示每次编辑立即查询。
+pub const KEY_QUERY_DEBOUNCE_MS: &str = "core.query_debounce_ms";
+/// 每个模块每次查询的结果预算。
+pub const KEY_RESULT_LIMIT: &str = "core.result_limit";
+pub const DEFAULT_QUERY_DEBOUNCE_MS: u64 = 80;
+pub const DEFAULT_RESULT_LIMIT: usize = 20;
 /// 首次启动引导向导是否已完成（独立状态键，不渲染为紧凑设置列表原始行）。
 pub const KEY_ONBOARDING_COMPLETED: &str = "core.onboarding_completed";
 /// 诊断日志文件(§132):Path 行,Enter 用系统默认程序打开。
@@ -114,6 +122,23 @@ impl SettingsHost {
         apply_start_on_boot: Option<ApplyStartOnBoot>,
         open_path: Option<OpenPath>,
     ) -> Self {
+        Self::with_result_limit_default(
+            file,
+            apply_hotkey,
+            apply_start_on_boot,
+            open_path,
+            DEFAULT_RESULT_LIMIT,
+        )
+    }
+
+    /// CoreConfig 可提供代码级默认值；持久化设置仍优先于它。
+    pub fn with_result_limit_default(
+        file: Option<PathBuf>,
+        apply_hotkey: Option<ApplyHotkey>,
+        apply_start_on_boot: Option<ApplyStartOnBoot>,
+        open_path: Option<OpenPath>,
+        default_result_limit: usize,
+    ) -> Self {
         let (persisted, corrupt_blocked) = Self::read_persisted(file.as_deref());
         // core.* 日志 Path 行(§132,只读):路径 = settings 文件同目录,
         // 与编排层 init 的公式一致(file 随即移入结构体,先算好)。
@@ -135,7 +160,7 @@ impl SettingsHost {
             corrupt_blocked,
         };
         // core.*:V1 四项 Immediate + 日志 Path 行。
-        host.register_specs(core_specs(log_path));
+        host.register_specs(core_specs(log_path, default_result_limit));
         // 首次引导完成标志：独立持久化在 settings.tsv，但不占据紧凑设置列表的行位。
         let onboarding = host
             .persisted
@@ -192,6 +217,10 @@ impl SettingsHost {
             // 结果确定。
             if self.specs.iter().any(|s| s.key.0.as_ref() == key) {
                 logln!("[warn] duplicate setting key skipped: {key}");
+                continue;
+            }
+            if let Err(error) = spec.kind.validate_declaration(&spec.default) {
+                logln!("[warn] invalid setting declaration skipped: {key}: {error}");
                 continue;
             }
             let value = self
@@ -252,6 +281,27 @@ impl SettingsHost {
         match self.values.get(KEY_DND_MODE) {
             Some(SettingValue::Bool(b)) => *b,
             _ => true,
+        }
+    }
+
+    pub fn auto_update_check(&self) -> bool {
+        match self.values.get(KEY_AUTO_UPDATE_CHECK) {
+            Some(SettingValue::Bool(enabled)) => *enabled,
+            _ => true,
+        }
+    }
+
+    pub fn query_debounce_ms(&self) -> u64 {
+        match self.values.get(KEY_QUERY_DEBOUNCE_MS) {
+            Some(SettingValue::Integer(ms)) => (*ms).clamp(0, 500) as u64,
+            _ => DEFAULT_QUERY_DEBOUNCE_MS,
+        }
+    }
+
+    pub fn result_limit(&self) -> usize {
+        match self.values.get(KEY_RESULT_LIMIT) {
+            Some(SettingValue::Integer(n)) => (*n).clamp(5, 100) as usize,
+            _ => DEFAULT_RESULT_LIMIT,
         }
     }
 
@@ -454,7 +504,7 @@ impl SettingsHost {
 }
 
 /// Core settings(V1)。
-fn core_specs(log_path: PathBuf) -> Vec<SettingSpec> {
+fn core_specs(log_path: PathBuf, default_result_limit: usize) -> Vec<SettingSpec> {
     vec![
         SettingSpec {
             key: SettingKey(Arc::from(KEY_LOG_FILE)),
@@ -472,6 +522,35 @@ fn core_specs(log_path: PathBuf) -> Vec<SettingSpec> {
             description: Some("唤起 / 隐藏 Launcher（默认 Option+Space，支持实时生效）".into()),
             kind: SettingKind::Hotkey,
             default: SettingValue::Hotkey(Hotkey::default()),
+            apply_policy: ApplyPolicy::Immediate,
+        },
+        SettingSpec {
+            key: SettingKey(Arc::from(KEY_QUERY_DEBOUNCE_MS)),
+            label: "查询响应延迟".into(),
+            description: Some(
+                "停止输入后再更新结果，减少连续击键时的闪烁；0 表示立即查询，修改后下一次输入生效"
+                    .into(),
+            ),
+            kind: SettingKind::Integer {
+                min: 0,
+                max: 500,
+                step: 10,
+                unit: "ms",
+            },
+            default: SettingValue::Integer(DEFAULT_QUERY_DEBOUNCE_MS as i64),
+            apply_policy: ApplyPolicy::Immediate,
+        },
+        SettingSpec {
+            key: SettingKey(Arc::from(KEY_RESULT_LIMIT)),
+            label: "每次结果上限".into(),
+            description: Some("每个模块单次查询最多返回多少条；较小数值可减少搜索与渲染开销".into()),
+            kind: SettingKind::Integer {
+                min: 5,
+                max: 100,
+                step: 5,
+                unit: "条",
+            },
+            default: SettingValue::Integer(default_result_limit.clamp(5, 100) as i64),
             apply_policy: ApplyPolicy::Immediate,
         },
         SettingSpec {
@@ -499,6 +578,14 @@ fn core_specs(log_path: PathBuf) -> Vec<SettingSpec> {
             description: Some("登录系统时自动启动 sakana（macOS 登录项）".into()),
             kind: SettingKind::Bool,
             default: SettingValue::Bool(false),
+            apply_policy: ApplyPolicy::Immediate,
+        },
+        SettingSpec {
+            key: SettingKey(Arc::from(KEY_AUTO_UPDATE_CHECK)),
+            label: "自动检查更新".into(),
+            description: Some("每天检查一次新版本；发现更新后先显示版本信息，确认后才下载并安装".into()),
+            kind: SettingKind::Bool,
+            default: SettingValue::Bool(true),
             apply_policy: ApplyPolicy::Immediate,
         },
         SettingSpec {
@@ -679,14 +766,14 @@ mod tests {
 
         let mut host = SettingsHost::new(Some(file.clone()), None, None, None);
         assert!(!host.onboarding_completed());
-        assert_eq!(host.row_count(), 6);
+        assert_eq!(host.row_count(), 9);
         host.set_onboarding_completed(true);
         assert!(host.onboarding_completed());
         drop(host);
 
         let reloaded = SettingsHost::new(Some(file.clone()), None, None, None);
         assert!(reloaded.onboarding_completed());
-        assert_eq!(reloaded.row_count(), 6);
+        assert_eq!(reloaded.row_count(), 9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

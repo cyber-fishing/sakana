@@ -68,6 +68,8 @@ struct FakeModule {
     sink: Arc<Mutex<Option<ModuleEventSink>>>,
     /// 收到的查询原文(路由断言用)。
     queries: Arc<Mutex<Vec<String>>>,
+    /// 每次查询实际收到的 Core 结果预算。
+    result_limits: Arc<Mutex<Vec<usize>>>,
     /// actions() 返回的动作集(默认仅 PRIMARY)。
     menu_actions: Vec<ActionDescriptor>,
     /// activate 收到的 ActionId(动作路由断言用)。
@@ -94,6 +96,7 @@ impl FakeModule {
             pending_activations: Mutex::new(VecDeque::new()),
             sink: Arc::new(Mutex::new(None)),
             queries: Arc::new(Mutex::new(Vec::new())),
+            result_limits: Arc::new(Mutex::new(Vec::new())),
             menu_actions: vec![ActionDescriptor {
                 id: ActionId::PRIMARY,
                 label: "Open".into(),
@@ -116,6 +119,10 @@ impl FakeModule {
 
     fn queries_handle(&self) -> Arc<Mutex<Vec<String>>> {
         Arc::clone(&self.queries)
+    }
+
+    fn result_limits_handle(&self) -> Arc<Mutex<Vec<usize>>> {
+        Arc::clone(&self.result_limits)
     }
 
     fn push_ready(&self, titles: &[&str]) {
@@ -218,6 +225,7 @@ impl LauncherModule for FakeModule {
 
     fn query(&mut self, ctx: QueryContext) -> QueryFuture {
         self.queries.lock().unwrap().push(ctx.query.clone());
+        self.result_limits.lock().unwrap().push(ctx.result_limit);
         match self.plans.lock().unwrap().pop_front() {
             Some(QueryPlan::Ready(items)) => Box::pin(async move { Ok(QueryResponse { items }) }),
             Some(QueryPlan::Pending(rx)) => Box::pin(async move {
@@ -301,14 +309,19 @@ fn longest_custom_trigger_is_reachable_and_keeps_word_boundaries() {
     core.open_session();
     core.input_changed("//shutdown".into());
     assert_eq!(core.session().unwrap().active_module.as_str(), "system");
+    assert_eq!(core.session().unwrap().raw_input, "shutdown");
+    assert!(core.exit_modality());
     core.input_changed("/file".into());
     assert_eq!(core.session().unwrap().active_module.as_str(), "file");
+    assert!(core.exit_modality());
     core.apply_setting("module.system.trigger", SettingValue::String("/s".into()))
         .unwrap();
     core.input_changed("/search".into());
     assert_eq!(core.session().unwrap().active_module.as_str(), "file");
+    assert!(core.exit_modality());
     core.input_changed("/s shutdown".into());
     assert_eq!(core.session().unwrap().active_module.as_str(), "system");
+    assert_eq!(core.session().unwrap().raw_input, "shutdown");
 }
 
 #[test]
@@ -377,7 +390,12 @@ fn integer_editor_reports_errors_and_commits_typed_values() {
         key: SettingKey("module.fake.volume".into()),
         label: "fake int".into(),
         description: None,
-        kind: SettingKind::Integer { min: 0, max: 100 },
+        kind: SettingKind::Integer {
+            min: 0,
+            max: 100,
+            step: 1,
+            unit: "",
+        },
         default: SettingValue::Integer(50),
         apply_policy: ApplyPolicy::Immediate,
     }];
@@ -436,16 +454,123 @@ fn alphanumeric_trigger_requires_word_boundary() {
 
     core.open_session();
     core.input_changed("baidu".into()); // 无词边界:必须留给 default
-    core.input_changed("b gh".into()); // 边界命中:路由给 bm,查询去掉空白
-    core.input_changed("b".into()); // EOI 也是边界:空查询
+    core.input_changed("b".into()); // 裸触发词仍是默认查询,尚未进入模态
+    core.input_changed("b gh".into()); // 空白确认:路由给 bm,消费整个前缀
+    core.input_changed("b".into()); // 模态内只是普通查询,不得重新路由
+    core.backspace(); // 删除到空仍锁定 bm
     drain(&mut core, &mut rx);
 
     assert_eq!(
         default_queries.lock().unwrap().as_slice(),
-        ["", "baidu"],
-        "baidu 不能被触发词 b 吞掉"
+        ["", "baidu", "b"],
+        "裸触发词与 baidu 都不能被模态吞掉"
     );
-    assert_eq!(bm_queries.lock().unwrap().as_slice(), ["gh", ""]);
+    assert_eq!(bm_queries.lock().unwrap().as_slice(), ["gh", "b", ""]);
+    assert_eq!(core.session().unwrap().active_module.as_str(), "bm");
+    assert_eq!(core.session().unwrap().raw_input, "");
+    assert!(core.exit_modality());
+    assert_eq!(core.session().unwrap().active_module.as_str(), "default");
+}
+
+#[test]
+fn entered_modality_owns_arbitrary_query_and_results_until_explicit_exit() {
+    let default_mod = FakeModule::new("default");
+    let default_queries = default_mod.queries_handle();
+    let bm = FakeModule::with_trigger("bm", "b");
+    let bm_queries = bm.queries_handle();
+    bm.push_ready(&["empty bookmark results"]);
+    bm.push_ready(&["bookmark hello"]);
+    bm.push_ready(&["bookmark literal f "]);
+    let (mut core, spawner) = setup_many(vec![default_mod, bm]);
+    let mut rx = core.take_event_receiver();
+
+    core.open_session();
+    core.push_text("b");
+    core.push_text(" ");
+    assert_eq!(core.session().unwrap().raw_input, "");
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(core.session().unwrap().results.len(), 1);
+
+    core.push_text("hello");
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(
+        core.session().unwrap().results[0]
+            .downcast_ref::<FakeItem>()
+            .unwrap()
+            .title,
+        "bookmark hello"
+    );
+
+    // 查询中的另一个模态触发词只是文本,不能切换数据域。
+    core.push_text(" f ");
+    assert_eq!(core.session().unwrap().active_module.as_str(), "bm");
+    assert_eq!(core.session().unwrap().raw_input, "hello f ");
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(
+        core.session().unwrap().results[0]
+            .downcast_ref::<FakeItem>()
+            .unwrap()
+            .title,
+        "bookmark literal f "
+    );
+
+    while !core.session().unwrap().raw_input.is_empty() {
+        core.backspace();
+    }
+    core.backspace(); // 空查询上的额外删除也不能退出。
+    assert_eq!(core.session().unwrap().active_module.as_str(), "bm");
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(
+        bm_queries.lock().unwrap().as_slice(),
+        [
+            "", "hello", "hello f ", "hello f", "hello ", "hello", "hell", "hel", "he", "h", ""
+        ]
+    );
+    assert_eq!(default_queries.lock().unwrap().as_slice(), ["", "b"]);
+
+    assert!(core.exit_modality());
+    assert!(!core.exit_modality());
+    assert_eq!(core.session().unwrap().raw_input, "");
+}
+
+#[test]
+fn deferred_input_coalesces_queries_and_fences_older_results() {
+    let module = FakeModule::new("default");
+    let queries = module.queries_handle();
+    let stale = module.push_pending();
+    module.push_ready(&["latest notes"]);
+    let (mut core, spawner) = setup(module);
+    let mut rx = core.take_event_receiver();
+
+    core.open_session();
+    for input in ["n", "no", "notes"] {
+        core.input_changed_debounced(input.into());
+    }
+    assert_eq!(core.session().unwrap().raw_input, "notes");
+    assert!(core.has_deferred_query());
+    assert!(core.session().unwrap().results_pending);
+    assert_eq!(queries.lock().unwrap().as_slice(), [""]);
+
+    // 防抖期间到达的旧 generation 结果不能提交，也不能解除 pending 防频闪态。
+    stale.send(ready_items(&["stale empty"])).unwrap();
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(results(&core), 0);
+    assert!(core.session().unwrap().results_pending);
+    assert_eq!(queries.lock().unwrap().as_slice(), [""]);
+
+    assert!(core.flush_deferred_query());
+    assert!(!core.has_deferred_query());
+    assert!(!core.flush_deferred_query());
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(queries.lock().unwrap().as_slice(), ["", "notes"]);
+    assert_eq!(results(&core), 1);
+    assert!(!core.session().unwrap().results_pending);
 }
 
 // ---------------------------------------------------------------------
@@ -460,9 +585,9 @@ fn trigger_spec_is_synthesized_for_non_default_modules() {
 
     core.open_settings();
     let model = core.settings_model().unwrap();
-    // 7 行 = 6 行 core.*(含 core.force_english)+ bm 的触发词行;
-    // 默认模块(无触发词)没有该行。
-    assert_eq!(model.rows.len(), 7);
+    // 10 行 = 9 行 core.*（含搜索行为与更新检查）+ bm 的触发词行；
+    // 默认模块（无触发词）没有该行。
+    assert_eq!(model.rows.len(), 10);
     let keys: Vec<&str> = model.rows.iter().map(|r| r.key.as_ref()).collect();
     assert!(keys.contains(&"module.bm.trigger"));
     assert!(!keys.contains(&"module.default.trigger"));
@@ -496,11 +621,12 @@ fn custom_trigger_reroutes_input() {
 
     core.open_session();
     core.input_changed("bk gh".into()); // 新触发词命中(词边界规则不变)
+    assert!(core.exit_modality());
     core.input_changed("b gh".into()); // 旧触发词不再认领
     drain(&mut core, &mut rx);
 
     assert_eq!(bm_queries.lock().unwrap().as_slice(), ["gh"]);
-    assert_eq!(default_queries.lock().unwrap().as_slice(), ["", "b gh"]);
+    assert_eq!(default_queries.lock().unwrap().as_slice(), ["", "", "b gh"]);
 }
 
 #[test]
@@ -1355,6 +1481,68 @@ fn setup_with_config(module: FakeModule, config: CoreConfig) -> (Core, Arc<Manua
 }
 
 #[test]
+fn search_behavior_settings_apply_to_queries_and_survive_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "sakana-search-behavior-settings-{}",
+        std::process::id()
+    ));
+    let settings_file = dir.join("settings.tsv");
+    let module = FakeModule::new("app");
+    let limits = module.result_limits_handle();
+    let config = CoreConfig {
+        storage_root: dir.clone(),
+        settings_file: Some(settings_file.clone()),
+        ..Default::default()
+    };
+    let (mut core, spawner) = setup_with_config(module, config);
+    assert_eq!(core.query_debounce_ms(), 80);
+    assert_eq!(core.result_limit(), 20);
+
+    core.apply_setting(KEY_QUERY_DEBOUNCE_MS, SettingValue::Integer(140))
+        .unwrap();
+    core.apply_setting(KEY_RESULT_LIMIT, SettingValue::Integer(35))
+        .unwrap();
+    assert_eq!(core.query_debounce_ms(), 140);
+    assert_eq!(core.result_limit(), 35);
+    assert!(
+        core.apply_setting(KEY_QUERY_DEBOUNCE_MS, SettingValue::Integer(501))
+            .is_err()
+    );
+    assert!(
+        core.apply_setting(KEY_RESULT_LIMIT, SettingValue::Integer(4))
+            .is_err()
+    );
+    core.open_session();
+    spawner.poll_all();
+    assert_eq!(limits.lock().unwrap().as_slice(), [35]);
+    drop(core);
+
+    let mut registry = ModuleRegistry::new();
+    registry.register(Box::new(FakeModule::new("app"))).unwrap();
+    let reloaded = Core::new(
+        CoreConfig {
+            storage_root: dir.clone(),
+            settings_file: Some(settings_file),
+            ..Default::default()
+        },
+        registry,
+        ManualSpawner::new(),
+    )
+    .unwrap();
+    assert_eq!(reloaded.query_debounce_ms(), 140);
+    assert_eq!(reloaded.result_limit(), 35);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_query_debounce_is_a_supported_immediate_mode() {
+    let (mut core, _) = setup(FakeModule::new("app"));
+    core.apply_setting(KEY_QUERY_DEBOUNCE_MS, SettingValue::Integer(0))
+        .unwrap();
+    assert_eq!(core.query_debounce_ms(), 0);
+}
+
+#[test]
 fn hotkey_apply_failure_keeps_old_value() {
     // try-apply 失败(热键被占用):不 commit,旧值保留。
     let mut config = test_config();
@@ -1590,9 +1778,13 @@ fn settings_view_lifecycle_and_effects() {
     assert!(core.in_settings());
     assert!(core.session().is_none());
     let model = core.settings_model().unwrap();
-    // log_file + hotkey + force_english + hide_on_focus_loss + start_on_boot + dnd_mode
-    assert_eq!(model.rows.len(), 6);
+    // log_file + hotkey + 两项搜索行为 + force_english + hide_on_focus_loss + start_on_boot + auto_update_check + dnd_mode
+    assert_eq!(model.rows.len(), 9);
     assert!(model.rows.iter().any(|r| r.key.as_ref() == "core.log_file"));
+    assert!(core.auto_update_check());
+    core.apply_setting("core.auto_update_check", SettingValue::Bool(false))
+        .unwrap();
+    assert!(!core.auto_update_check());
     assert_eq!(model.selected, 0);
 
     // 超量 next:夹紧在最后一行(行数变动不破坏本测试)。
