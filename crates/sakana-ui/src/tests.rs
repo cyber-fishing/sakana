@@ -367,6 +367,13 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
                 value: SettingValue::String(String::new()),
             },
             sakana_core::SettingsRow {
+                key: Arc::from("module.clipboard.hotkey"),
+                label: Arc::from("剪贴板 · 全局直达热键"),
+                description: Some(Arc::from("一键直达剪贴板历史")),
+                kind: SettingKind::Hotkey,
+                value: SettingValue::Hotkey("alt+shift+v".parse().unwrap()),
+            },
+            sakana_core::SettingsRow {
                 key: Arc::from("module.clipboard.primary_action"),
                 label: Arc::from("剪贴板默认回车动作"),
                 description: Some(Arc::from("选择粘贴或仅复制")),
@@ -407,6 +414,9 @@ fn sample_diagnostics(is_macos: bool) -> crate::SettingsDiagnostics {
         ax_trusted: false,
         fda_granted: false,
         app_count: 68,
+        clipboard_total: 120,
+        clipboard_favorites: 8,
+        clipboard_bytes: 2 * 1024 * 1024,
         pinned_count: 3,
         custom_favorites: vec![crate::CustomFavoriteItemView {
             title: "GitHub".into(),
@@ -502,13 +512,13 @@ fn headless_onboarding_wizard_walks_all_four_steps_and_completes() {
                 }
                 _ => {}
             }
-            Ok(crate::SettingsActionOutcome::Applied(
+            Ok(crate::SettingsActionOutcome::Applied(Box::new(
                 crate::SettingsRefreshPayload {
                     model: m.clone(),
                     diagnostics: d.clone(),
                     notice: Some("已更新".into()),
                 },
-            ))
+            )))
         }));
 
         let mut rt = Runtime::new(
@@ -540,22 +550,39 @@ fn headless_onboarding_wizard_walks_all_four_steps_and_completes() {
             crate::SettingsWindowMode::Onboarding(crate::OnboardingStep::HotkeyAndInput)
         );
 
-        // 热键录制：点击进入 -> Esc 取消 -> 再次点击 -> 按 Alt+K 生效
-        click_key_sw(&mut rt, "sw-hotkey-btn");
+        // 热键录制（主热键 + 剪贴板独立热键）：点击进入 -> Esc 取消 -> 再次点击 -> 按 Alt+K 生效
+        click_key_sw(&mut rt, "sw-hotkey-core.hotkey");
         rt.frame(0.12);
-        assert!(rt.state.capturing_hotkey);
+        assert_eq!(
+            rt.state.capturing_hotkey_key.as_deref(),
+            Some("core.hotkey")
+        );
         rt.update(|s, tx| {
             assert!(s.handle_key(&KeyEvent::from(Key::Escape), tx));
         });
-        assert!(!rt.state.capturing_hotkey);
-        click_key_sw(&mut rt, "sw-hotkey-btn");
+        assert!(rt.state.capturing_hotkey_key.is_none());
+        click_key_sw(&mut rt, "sw-hotkey-core.hotkey");
         rt.frame(0.14);
         rt.update(|s, tx| {
             let mut ev = KeyEvent::from(Key::Text("k".into()));
             ev.mods.alt = true;
             assert!(s.handle_key(&ev, tx));
         });
-        assert!(!rt.state.capturing_hotkey);
+        assert!(rt.state.capturing_hotkey_key.is_none());
+
+        click_key_sw(&mut rt, "sw-hotkey-module.clipboard.hotkey");
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.capturing_hotkey_key.as_deref(),
+            Some("module.clipboard.hotkey")
+        );
+        rt.update(|s, tx| {
+            let mut ev = KeyEvent::from(Key::Text("v".into()));
+            ev.mods.cmd = true;
+            ev.mods.shift = true;
+            assert!(s.handle_key(&ev, tx));
+        });
+        assert!(rt.state.capturing_hotkey_key.is_none());
 
         // 切换 Bool 开关
         click_key_sw(&mut rt, "sw-setting-core.force_english");
@@ -651,6 +678,30 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
                     },
                 });
             }
+            crate::SettingsAction::ClearClipboardNonFavorites => {
+                d.clipboard_total = d.clipboard_favorites;
+                d.clipboard_bytes = 512;
+            }
+            crate::SettingsAction::UpdateCustomFavorite {
+                old_title,
+                old_target,
+                draft,
+            } => {
+                if let Some(it) = d
+                    .custom_favorites
+                    .iter_mut()
+                    .find(|x| x.title == old_title && x.target == old_target)
+                {
+                    it.title = draft.title;
+                    it.kind = draft.kind;
+                    it.target = draft.target;
+                    it.alias = if draft.alias.is_empty() {
+                        None
+                    } else {
+                        Some(draft.alias)
+                    };
+                }
+            }
             crate::SettingsAction::RemoveCustomFavorite { title, target } => {
                 d.custom_favorites
                     .retain(|x| !(x.title == title && x.target == target));
@@ -661,13 +712,13 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
             }
             _ => {}
         }
-        Ok(crate::SettingsActionOutcome::Applied(
+        Ok(crate::SettingsActionOutcome::Applied(Box::new(
             crate::SettingsRefreshPayload {
                 model: m.clone(),
                 diagnostics: d.clone(),
                 notice: None,
             },
-        ))
+        )))
     }));
 
     let mut rt = Runtime::new(
@@ -704,9 +755,15 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
     rt.frame(0.14);
     assert!(rt.state.editing_setting.is_none());
 
-    // Clipboard tab + Integer validation error + Enter commit
+    // Clipboard tab + 清空非收藏历史 + Integer validation error + Enter commit
     click_key_sw(&mut rt, "sw-tab-clipboard");
     rt.frame(0.16);
+    click_key_sw(&mut rt, "sw-clip-clear");
+    rt.frame(0.17);
+    assert_eq!(
+        rt.state.diagnostics.clipboard_total,
+        rt.state.diagnostics.clipboard_favorites
+    );
     click_key_sw(&mut rt, "sw-setting-module.clipboard.retention_days");
     rt.frame(0.18);
     rt.state.inline_edit_mut().text = "bad-int".into();
@@ -741,6 +798,26 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
     click_key_sw(&mut rt, "sw-fav-add");
     rt.frame(0.28);
     assert_eq!(rt.state.diagnostics.custom_favorites.len(), 2);
+
+    // 原地编辑已有自定义收藏（先取消，再修改保存）
+    click_key_sw(&mut rt, "sw-fav-edit-0");
+    rt.frame(0.285);
+    assert!(rt.state.editing_custom_favorite.is_some());
+    click_key_sw(&mut rt, "sw-fav-cancel-edit");
+    rt.frame(0.288);
+    assert!(rt.state.editing_custom_favorite.is_none());
+
+    click_key_sw(&mut rt, "sw-fav-edit-0");
+    rt.frame(0.29);
+    rt.state.fav_title.text = "GitHub Home".into();
+    click_key_sw(&mut rt, "sw-fav-add");
+    rt.frame(0.295);
+    assert!(rt.state.editing_custom_favorite.is_none());
+    assert_eq!(
+        rt.state.diagnostics.custom_favorites[0].title,
+        "GitHub Home"
+    );
+
     click_key_sw(&mut rt, "sw-fav-del-0");
     rt.frame(0.3);
     assert_eq!(rt.state.diagnostics.custom_favorites.len(), 1);
@@ -830,4 +907,281 @@ fn headless_launcher_compact_settings_click_and_footer_settings_hook() {
     rt.frame(0.2);
     assert!(opened.load(std::sync::atomic::Ordering::SeqCst));
     assert!(!rt.state.core.is_visible());
+}
+
+struct ManyItemsModule {
+    activations: Arc<Mutex<Vec<(ItemId, ActionId)>>>,
+}
+
+impl Module for ManyItemsModule {
+    fn descriptor(&self) -> &ModuleDescriptor {
+        Box::leak(Box::new(ModuleDescriptor {
+            id: ModuleId::from_static("app"),
+            name: "应用",
+            version: "0.8.0",
+        }))
+    }
+    fn load(&mut self, _: ModuleContext) -> Result<(), ModuleError> {
+        Ok(())
+    }
+    fn unload(&mut self) {}
+    fn settings_schema(&self) -> SettingsSchema {
+        Vec::new()
+    }
+    fn try_apply_settings(&mut self, _: SettingsChangeSet) -> Result<(), ModuleError> {
+        Ok(())
+    }
+}
+
+impl LauncherModule for ManyItemsModule {
+    fn launcher_descriptor(&self) -> LauncherDescriptor {
+        LauncherDescriptor::default_module()
+    }
+    fn query(&mut self, _: QueryContext) -> QueryFuture {
+        Box::pin(async move {
+            let items = (1..=9u64)
+                .map(|i| ModuleItem::new(ItemId(i), format!("Chrome 应用 {i}")))
+                .collect();
+            Ok(QueryResponse { items })
+        })
+    }
+    fn present(&self, item: &ModuleItem) -> ResultPresentation {
+        let title = item.downcast_ref::<String>().cloned().unwrap_or_default();
+        let mut pres = ResultPresentation::new(title);
+        pres.badges.push(ResultBadge {
+            text: Arc::from("运行中"),
+        });
+        pres
+    }
+    fn actions(&self, _: &ModuleItem) -> Vec<ActionDescriptor> {
+        vec![
+            ActionDescriptor::primary("打开"),
+            ActionDescriptor {
+                id: ActionId(2),
+                label: "复制路径".into(),
+                shortcut: Some(Shortcut::cmd(sakana_protocol::Key::Char('c'))),
+            },
+        ]
+    }
+    fn activate(&mut self, item: &ModuleItem, action: ActionId) -> ActivationFuture {
+        let id = item.id();
+        let log = Arc::clone(&self.activations);
+        Box::pin(async move {
+            log.lock().unwrap().push((id, action));
+            ModuleOutcome::success(SessionDisposition::KeepOpen, None)
+        })
+    }
+}
+
+#[test]
+fn headless_launcher_wox_ergonomics_scroll_wrap_digits_highlights_and_shortcuts() {
+    let spawner = Arc::new(ManualSpawner::default());
+    let acts = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(ManyItemsModule {
+        activations: Arc::clone(&acts),
+    }))
+    .unwrap();
+    let mut core = Core::new(CoreConfig::default(), reg, spawner.clone()).unwrap();
+    let mut rx = core.take_event_receiver();
+    core.open_session();
+    spawner.pump();
+    while let Ok(ev) = rx.try_recv() {
+        core.handle_event(ev);
+    }
+
+    let mut state = LauncherState::new(core);
+    state.set_dynamic_resize(true);
+    state.refresh_snapshot();
+    assert_eq!(state.rows.len(), 9);
+    assert!(state.desired_window_height() <= WINDOW_HEIGHT);
+
+    let mut rt = Runtime::new(
+        state,
+        launcher_view,
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // 1. 输入关键词触发标题连续/子序列高亮 Span 渲染
+    rt.update(|s, tx| {
+        s.query.text = "chr 应".into();
+        s.on_query_text_changed(tx);
+    });
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    rt.frame(0.05);
+
+    // 2. 首尾循环翻页 + Ctrl+N/P/J/K
+    rt.update(|s, tx| {
+        s.handle_input_key(&KeyEvent::from(Key::Up), tx); // 0 -> wrap to 8
+    });
+    assert_eq!(rt.state.selected, Some(8));
+    rt.update(|s, tx| {
+        s.handle_input_key(&KeyEvent::from(Key::Down), tx); // 8 -> wrap to 0
+    });
+    assert_eq!(rt.state.selected, Some(0));
+    rt.update(|s, tx| {
+        let mut ctrl_n = KeyEvent::from(Key::Text("n".into()));
+        ctrl_n.mods.ctrl = true;
+        assert!(s.handle_input_key(&ctrl_n, tx));
+        let mut ctrl_k = KeyEvent::from(Key::Text("k".into()));
+        ctrl_k.mods.ctrl = true;
+        assert!(s.handle_input_key(&ctrl_k, tx));
+    });
+    assert_eq!(rt.state.selected, Some(0));
+
+    // 3. 鼠标滚轮平滑翻页超出 VISIBLE_ROWS（6 行）
+    rt.update(|s, tx| {
+        assert!(s.handle_list_wheel(-50.0, tx));
+        assert!(s.scroll_offset >= 1);
+        assert!(s.handle_list_wheel(50.0, tx));
+        assert_eq!(s.scroll_offset, 0);
+    });
+    rt.frame(0.1);
+
+    // 4. 单击未选中行仅切换选中不触发激活；再点已选中行触发激活
+    rt.click("result-row-2");
+    rt.frame(0.12);
+    assert_eq!(rt.state.selected, Some(2));
+    assert!(acts.lock().unwrap().is_empty());
+    rt.click("result-row-2");
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    assert_eq!(acts.lock().unwrap().len(), 1);
+    assert_eq!(acts.lock().unwrap()[0], (ItemId(3), ActionId::PRIMARY));
+
+    // 5. ⌘2 一键直达第 2 行（索引 1）
+    rt.update(|s, tx| {
+        let mut cmd2 = KeyEvent::from(Key::Text("2".into()));
+        cmd2.mods.cmd = true;
+        assert!(s.handle_input_key(&cmd2, tx));
+    });
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    assert_eq!(
+        acts.lock().unwrap().last(),
+        Some(&(ItemId(2), ActionId::PRIMARY))
+    );
+
+    // 6. ⌘C 直接动作快捷键（搜索框无文本选区时触发次级动作 ActionId(2)）
+    rt.update(|s, tx| {
+        let mut cmd_c = KeyEvent::from(Key::Text("c".into()));
+        cmd_c.mods.cmd = true;
+        assert!(s.handle_input_key(&cmd_c, tx));
+    });
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    assert_eq!(acts.lock().unwrap().last(), Some(&(ItemId(2), ActionId(2))));
+}
+
+#[test]
+fn headless_hidden_after_activation_blocks_ime_preedit() {
+    let spawner = Arc::new(ManualSpawner::default());
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(MockModule {
+        desc: ModuleDescriptor {
+            id: ModuleId::from_static("app"),
+            name: "应用",
+            version: "0.8.0",
+        },
+        launcher: LauncherDescriptor::default_module(),
+        with_preview: false,
+    }))
+    .unwrap();
+    let mut core = Core::new(CoreConfig::default(), reg, spawner.clone()).unwrap();
+    let mut rx = core.take_event_receiver();
+    let state = LauncherState::new(core);
+    let mut rt = rune::App::new(rune::AppSpec {
+        poll: Some(|s: &mut LauncherState, _dt, tx| s.drain_core_events(tx)),
+        on_key: Some(|s: &mut LauncherState, ev, tx| s.handle_input_key(ev, tx)),
+        ..rune::AppSpec::without_init(
+            "sakana-ime-test",
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            launcher_view,
+        )
+    })
+    .on_ime(|s: &mut LauncherState, ime, tx| s.handle_ime(ime, tx))
+    .with_state(state)
+    .headless_runtime(
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(1.0 / 60.0);
+
+    // 1. OpenSession
+    rt.update(|s, tx| {
+        s.dispatch_core_event(
+            sakana_core::CoreEvent::Host(sakana_core::HostEvent::ShowRequested),
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // 2. PumpAsyncInOrder (query)
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+
+    // 3. KeyEnter (activate -> async Close)
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+
+    // 4. PumpAsyncInOrder：同一帧 rt.update 内先后收到 ModuleEvent（触发 focus_when_shown）
+    //    与 ActivationCompleted（触发 HideLauncher + tx.blur），复现同 Tx 内 focus_to 覆写 blur 竞态
+    spawner.pump();
+    rt.update(|s, tx| {
+        s.dispatch_core_event(
+            sakana_core::CoreEvent::ModuleEvent {
+                module_id: ModuleId::from_static("app"),
+                module_epoch: 0,
+                event: ModuleEvent::PresentationInvalidated { items: Vec::new() },
+            },
+            tx,
+        );
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.g1_node(), sakana_core::G1Node::Hidden);
+    assert_eq!(rt.state.g2_node(), sakana_core::G2Node::Inactive);
+
+    // 5. ImePreedit("zhong") while Hidden — must NOT leak preedit!
+    rt.ime(rune::Ime::Preedit("zhong".into(), None, Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.active_preedit().is_empty(),
+        "Hidden leaked preedit: query_focused={}, query_preedit={:?}, state_preedit={:?}",
+        rt.state.query.focused,
+        rt.state.query.preedit(),
+        rt.state.active_preedit(),
+    );
 }

@@ -18,10 +18,12 @@ use sakana_core::{
 use sakana_macos::ime::SavedInputSource;
 use sakana_macos::{launch, malloc, paste};
 use sakana_module_app::{AppModule, AppTrimHandle};
-use sakana_module_clipboard::ClipboardModule;
 use sakana_module_clipboard::image_pipeline::{HELPER_FLAG, run_image_thumb_helper};
+use sakana_module_clipboard::{ClipboardHandle, ClipboardModule, KEY_CLIPBOARD_HOTKEY};
 use sakana_module_ext::{ExtHandle, ExtModule};
-use sakana_module_favorites::{FavoritesHandle, FavoritesModule, SourceScanState};
+use sakana_module_favorites::{
+    FavoritesHandle, FavoritesModule, KEY_FAVORITES_HOTKEY, SourceScanState,
+};
 use sakana_protocol::{Hotkey, logln};
 use sakana_ui::{
     BrowserSourceInfo, CustomFavKind, CustomFavoriteItemView, LauncherState, OnboardingStep,
@@ -32,6 +34,7 @@ use sakana_ui::{
 };
 use sakana_util_common::favorites_store::{self, CustomFavorite, FavoriteKind};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -46,16 +49,58 @@ const MENU_SETTINGS: &str = "sakana-settings";
 const MENU_QUIT: &str = "sakana-quit";
 const SHORTCUT_TOGGLE_ID: &str = "sakana.toggle";
 const SHORTCUT_TOGGLE_DESC: &str = "唤起或隐藏 sakana 启动器";
+const SHORTCUT_CLIPBOARD_ID: &str = "sakana.clipboard";
+const SHORTCUT_CLIPBOARD_DESC: &str = "直接打开 sakana 剪贴板历史";
+const SHORTCUT_FAVORITES_ID: &str = "sakana.favorites";
+const SHORTCUT_FAVORITES_DESC: &str = "直接打开 sakana 统一收藏夹";
 
-/// 运行时动态全局热键槽位：先注册新热键、成功后再注销旧热键，冲突时零窗口期保留原热键。
+#[derive(Clone, Copy)]
+enum HotkeyDispatch {
+    ToggleLauncher,
+    OpenPrefix(&'static str),
+}
+
+struct BoundHotkeySlot {
+    active_id: ShortcutId,
+    active_hotkey: Hotkey,
+}
+
+/// 运行时多热键动态绑定表：每个槽位均先注册新热键、成功后再注销旧热键，冲突时零窗口期保留原热键。
 #[derive(Default)]
 struct LiveHotkeyBinding {
     handle: Option<AppHandle<LauncherState>>,
-    active_id: Option<ShortcutId>,
-    active_hotkey: Option<Hotkey>,
+    slots: HashMap<String, BoundHotkeySlot>,
 }
 
-fn apply_live_hotkey(slot: &Arc<Mutex<LiveHotkeyBinding>>, hotkey: &Hotkey) -> Result<(), String> {
+fn hotkey_meta(setting_key: &str) -> Option<(&'static str, &'static str, HotkeyDispatch)> {
+    match setting_key {
+        "core.hotkey" => Some((
+            SHORTCUT_TOGGLE_ID,
+            SHORTCUT_TOGGLE_DESC,
+            HotkeyDispatch::ToggleLauncher,
+        )),
+        KEY_CLIPBOARD_HOTKEY => Some((
+            SHORTCUT_CLIPBOARD_ID,
+            SHORTCUT_CLIPBOARD_DESC,
+            HotkeyDispatch::OpenPrefix("c "),
+        )),
+        KEY_FAVORITES_HOTKEY => Some((
+            SHORTCUT_FAVORITES_ID,
+            SHORTCUT_FAVORITES_DESC,
+            HotkeyDispatch::OpenPrefix("f "),
+        )),
+        _ => None,
+    }
+}
+
+fn apply_live_hotkey(
+    slot: &Arc<Mutex<LiveHotkeyBinding>>,
+    setting_key: &str,
+    hotkey: &Hotkey,
+) -> Result<(), String> {
+    let Some((shortcut_id, desc, dispatch)) = hotkey_meta(setting_key) else {
+        return Ok(());
+    };
     let accel = hotkey.to_rune_accelerator();
     let shortcut: Shortcut = accel
         .parse()
@@ -66,24 +111,40 @@ fn apply_live_hotkey(slot: &Arc<Mutex<LiveHotkeyBinding>>, hotkey: &Hotkey) -> R
 
     let (handle, prev_id) = {
         let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.active_hotkey.as_ref() == Some(hotkey) && guard.active_id.is_some() {
+        if let Some(existing) = guard.slots.get(setting_key)
+            && existing.active_hotkey == *hotkey
+        {
             return Ok(());
+        }
+        // 禁止本应用内不同入口绑定到同一个热键
+        for (other_key, bound) in &guard.slots {
+            if other_key != setting_key && bound.active_hotkey == *hotkey {
+                return Err(format!(
+                    "热键 {hotkey} 已绑定给 {other_key}，请换一个组合键"
+                ));
+            }
         }
         let Some(handle) = guard.handle.clone() else {
             return Err("热键服务尚未就绪，请稍后重试".into());
         };
-        (handle, guard.active_id)
+        (handle, guard.slots.get(setting_key).map(|b| b.active_id))
     };
 
     // 事务化切换：先注册新热键，成功后再注销旧热键；任何冲突/权限错误均完整保留旧热键。
-    let register_res = handle.register_shortcut_named(
-        shortcut.clone(),
-        SHORTCUT_TOGGLE_ID,
-        SHORTCUT_TOGGLE_DESC,
-        |s, tx| {
-            s.dispatch_core_event(CoreEvent::Host(HostEvent::HotkeyPressed), tx);
-        },
-    );
+    let register_res =
+        handle.register_shortcut_named(shortcut.clone(), shortcut_id, desc, move |s, tx| {
+            match dispatch {
+                HotkeyDispatch::ToggleLauncher => {
+                    s.dispatch_core_event(CoreEvent::Host(HostEvent::HotkeyPressed), tx);
+                }
+                HotkeyDispatch::OpenPrefix(prefix) => {
+                    s.dispatch_core_event(
+                        CoreEvent::Host(HostEvent::OpenWithInput(prefix.into())),
+                        tx,
+                    );
+                }
+            }
+        });
     let new_id = match register_res {
         Ok(id) => id,
         Err(ShortcutError::Conflict) => {
@@ -102,16 +163,24 @@ fn apply_live_hotkey(slot: &Arc<Mutex<LiveHotkeyBinding>>, hotkey: &Hotkey) -> R
 
     let old_to_drop = {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let old = guard.active_id.replace(new_id);
-        guard.active_hotkey = Some(*hotkey);
-        old.or(prev_id)
+        guard
+            .slots
+            .insert(
+                setting_key.to_string(),
+                BoundHotkeySlot {
+                    active_id: new_id,
+                    active_hotkey: *hotkey,
+                },
+            )
+            .map(|b| b.active_id)
+            .or(prev_id)
     };
     if let Some(old_id) = old_to_drop
         && old_id != new_id
     {
         let _ = handle.unregister_shortcut(old_id);
     }
-    logln!("[hotkey] live bound: {accel}");
+    logln!("[hotkey] live bound {setting_key}={accel}");
     Ok(())
 }
 
@@ -197,10 +266,12 @@ fn build_tray_icon() -> TrayIcon {
 
 fn collect_diagnostics(
     app_handle: &AppTrimHandle,
+    clip_handle: &ClipboardHandle,
     fav_handle: &FavoritesHandle,
     ext_handle: &ExtHandle,
     force_fav_rescan: bool,
 ) -> SettingsDiagnostics {
+    let clip_stats = clip_handle.stats();
     let fav_snap = if force_fav_rescan {
         fav_handle.force_rescan()
     } else {
@@ -236,6 +307,9 @@ fn collect_diagnostics(
         ax_trusted: paste::is_accessibility_trusted(),
         fda_granted: paste::has_full_disk_access(),
         app_count: app_handle.app_count(),
+        clipboard_total: clip_stats.total_count,
+        clipboard_favorites: clip_stats.favorite_count,
+        clipboard_bytes: clip_stats.storage_bytes,
         pinned_count: fav_snap.pinned_count,
         custom_favorites,
         browser_bookmark_count: fav_snap.browser_bookmark_count,
@@ -438,7 +512,14 @@ fn main() -> ExitCode {
         if rune::is_headless() {
             return Ok(());
         }
-        apply_live_hotkey(&hotkey_for_core, hk)
+        apply_live_hotkey(&hotkey_for_core, "core.hotkey", hk)
+    };
+    let mod_hotkey_for_core = Arc::clone(&live_hotkey);
+    let apply_module_hotkey = move |key: &str, hk: &Hotkey| -> Result<(), String> {
+        if rune::is_headless() {
+            return Ok(());
+        }
+        apply_live_hotkey(&mod_hotkey_for_core, key, hk)
     };
     let apply_start_on_boot = |on: bool| -> Result<(), String> {
         rune::login_item::set_enabled(on)
@@ -453,6 +534,7 @@ fn main() -> ExitCode {
             usage_file: Some(storage_root.join("usage.tsv")),
             settings_file: Some(storage_root.join("settings.tsv")),
             apply_hotkey: Some(Box::new(apply_hotkey)),
+            apply_module_hotkey: Some(Box::new(apply_module_hotkey)),
             apply_start_on_boot: Some(Box::new(apply_start_on_boot)),
             open_path: Some(Box::new(open_path)),
             ..CoreConfig::default()
@@ -463,6 +545,8 @@ fn main() -> ExitCode {
     .expect("initialize sakana core");
 
     let initial_hotkey = parse_hotkey_env().unwrap_or_else(|| core.hotkey());
+    let initial_clip_hotkey = core.module_hotkey(KEY_CLIPBOARD_HOTKEY);
+    let initial_fav_hotkey = core.module_hotkey(KEY_FAVORITES_HOTKEY);
     let initial_onboarding_done = core.onboarding_completed();
     let initial_settings_model = core.settings_snapshot();
     let accelerator = initial_hotkey.to_rune_accelerator();
@@ -539,31 +623,44 @@ fn main() -> ExitCode {
             let lh = handle.clone();
             let sh = settings_handle.clone();
             let ah = app_trim_slot.clone();
+            let ch = clip_slot.clone();
             let fh = fav_slot.clone();
             let eh = ext_slot.clone();
             Arc::new(move |mode: SettingsWindowMode| {
                 let sh2 = sh.clone();
                 let ah2 = ah.clone();
+                let ch2 = ch.clone();
                 let fh2 = fh.clone();
                 let eh2 = eh.clone();
                 lh.update(move |launcher, _tx| {
                     let model = launcher.core.settings_snapshot();
-                    let diag = collect_diagnostics(&ah2, &fh2, &eh2, false);
+                    let diag = collect_diagnostics(&ah2, &ch2, &fh2, &eh2, false);
                     sh2.update(move |sw, _tx| {
                         sw.sync_snapshot(model, diag, Some(mode));
                     });
                     sh2.open();
+                    sh2.focus();
                 });
             })
         };
 
-        // 在宿主事件循环就绪后的首个 UI 回调动态注册全局热键；首次安装自动打开 4 步引导向导。
+        // 在宿主事件循环就绪后的首个 UI 回调动态注册全部全局热键；首次安装自动打开 4 步引导向导。
         if !rune::is_headless() {
             let boot_slot = Arc::clone(&hotkey_for_run);
             let open_ob = Arc::clone(&open_settings_window);
             handle.update(move |_s, _tx| {
-                if let Err(err) = apply_live_hotkey(&boot_slot, &initial_hotkey) {
+                if let Err(err) = apply_live_hotkey(&boot_slot, "core.hotkey", &initial_hotkey) {
                     logln!("[warn] initial global hotkey bind failed: {err}");
+                }
+                if let Some(hk) = initial_clip_hotkey
+                    && let Err(err) = apply_live_hotkey(&boot_slot, KEY_CLIPBOARD_HOTKEY, &hk)
+                {
+                    logln!("[warn] clipboard hotkey bind failed: {err}");
+                }
+                if let Some(hk) = initial_fav_hotkey
+                    && let Err(err) = apply_live_hotkey(&boot_slot, KEY_FAVORITES_HOTKEY, &hk)
+                {
+                    logln!("[warn] favorites hotkey bind failed: {err}");
                 }
                 if !initial_onboarding_done {
                     open_ob(SettingsWindowMode::Onboarding(
@@ -599,6 +696,7 @@ fn main() -> ExitCode {
         let app = app
             .init(move || {
                 let mut ui = LauncherState::new(core_taken);
+                ui.set_dynamic_resize(true);
                 ui.set_clipboard_hook(Box::new(move || {
                     let _ = clip_trigger.try_send(());
                 }));
@@ -621,7 +719,7 @@ fn main() -> ExitCode {
                                 *ime_eff.borrow_mut() = SavedInputSource::switch_to_english();
                             }
                             me_eff.place(
-                                DisplayTarget::Primary,
+                                DisplayTarget::UnderPointer,
                                 OverlayPlacement::Edge {
                                     edge: ScreenEdge::Top,
                                     margin: 140.0,
@@ -691,6 +789,7 @@ fn main() -> ExitCode {
         let sw_launcher = handle.clone();
         let sw_self = settings_handle.clone();
         let sw_app = app_trim_slot.clone();
+        let sw_clip = clip_slot.clone();
         let sw_fav = fav_slot.clone();
         let sw_ext = ext_slot.clone();
         let initial_mode = if initial_onboarding_done {
@@ -700,12 +799,13 @@ fn main() -> ExitCode {
         };
 
         let settings_app = settings_app.init(move || {
-            let diag = collect_diagnostics(&sw_app, &sw_fav, &sw_ext, false);
+            let diag = collect_diagnostics(&sw_app, &sw_clip, &sw_fav, &sw_ext, false);
             let mut state = SettingsWindowState::new(initial_mode, initial_model, diag);
             state.set_action_handler(Box::new(move |action| {
                 let lh = sw_launcher.clone();
                 let sh = sw_self.clone();
                 let ah = sw_app.clone();
+                let ch = sw_clip.clone();
                 let fh = sw_fav.clone();
                 let eh = sw_ext.clone();
                 lh.update(move |launcher, tx| {
@@ -753,6 +853,10 @@ fn main() -> ExitCode {
                                 force_fav = true;
                                 Some("浏览器书签与收藏夹已重新扫描".to_string())
                             }
+                            SettingsAction::ClearClipboardNonFavorites => {
+                                let removed = ch.clear_non_favorites()?;
+                                Some(format!("已清空 {removed} 条非收藏历史（收藏项已永久保留）"))
+                            }
                             SettingsAction::AddCustomFavorite(draft) => {
                                 let fav_dir = fh.fav_dir();
                                 let kind = match draft.kind {
@@ -778,6 +882,37 @@ fn main() -> ExitCode {
                                 force_fav = true;
                                 Some("已添加到统一收藏夹".to_string())
                             }
+                            SettingsAction::UpdateCustomFavorite {
+                                old_title,
+                                old_target,
+                                draft,
+                            } => {
+                                let fav_dir = fh.fav_dir();
+                                let kind = match draft.kind {
+                                    CustomFavKind::Url => FavoriteKind::Url,
+                                    CustomFavKind::Path => FavoriteKind::Path,
+                                    CustomFavKind::Snippet => FavoriteKind::Snippet,
+                                };
+                                favorites_store::replace_custom(
+                                    &fav_dir,
+                                    &old_title,
+                                    &old_target,
+                                    CustomFavorite {
+                                        title: draft.title,
+                                        kind,
+                                        target: draft.target,
+                                        alias: if draft.alias.is_empty() {
+                                            None
+                                        } else {
+                                            Some(draft.alias)
+                                        },
+                                        browser: None,
+                                    },
+                                )
+                                .map_err(|e| format!("更新自定义收藏失败: {e}"))?;
+                                force_fav = true;
+                                Some("已保存自定义收藏修改".to_string())
+                            }
                             SettingsAction::RemoveCustomFavorite { title, target } => {
                                 let fav_dir = fh.fav_dir();
                                 favorites_store::remove_custom(&fav_dir, &title, &target)
@@ -797,7 +932,7 @@ fn main() -> ExitCode {
                             }
                         };
                         let model = launcher.core.settings_snapshot();
-                        let diagnostics = collect_diagnostics(&ah, &fh, &eh, force_fav);
+                        let diagnostics = collect_diagnostics(&ah, &ch, &fh, &eh, force_fav);
                         Ok(SettingsRefreshPayload {
                             model,
                             diagnostics,
