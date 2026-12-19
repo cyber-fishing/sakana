@@ -16,36 +16,51 @@ pub struct DiscoveredApp {
     pub icon_path: Option<PathBuf>,
 }
 
-/// 标准 macOS 应用扫描根目录。
+/// 标准 macOS 应用扫描根目录（涵盖系统、Setapp、JetBrains Toolbox 与 Chrome PWA）。
 pub fn default_app_roots() -> Vec<PathBuf> {
     let mut roots = vec![
         PathBuf::from("/Applications"),
+        PathBuf::from("/Applications/Setapp"),
         PathBuf::from("/System/Applications"),
         PathBuf::from("/System/Applications/Utilities"),
         PathBuf::from("/System/Library/CoreServices/Applications"),
     ];
     if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join("Applications"));
+        let h = PathBuf::from(home);
+        roots.push(h.join("Applications"));
+        roots.push(h.join("Applications/JetBrains Toolbox"));
+        roots.push(h.join("Applications/Chrome Apps.localized"));
     }
     roots
 }
 
-/// 扫描给定根目录下的 `.app` bundle（最多深入 2 层子目录，覆盖 `/Applications/Utilities` 等），
-/// 按 `bundle_id` 或规范路径去重。
+/// 扫描给定根目录下的 `.app` bundle（支持 Homebrew Cask / Toolbox 软链接，最多深入 2 层子目录，
+/// 经规范目录防环集合保护），按 `bundle_id` 或规范路径去重。
 pub fn discover_apps(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
     let mut out = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
 
     for root in roots {
         if !root.is_dir() {
             continue;
         }
-        scan_dir(root, 0, &mut seen_keys, &mut out);
+        scan_dir(root, 0, &mut visited_dirs, &mut seen_keys, &mut out);
     }
     out
 }
 
-fn scan_dir(dir: &Path, depth: usize, seen: &mut HashSet<String>, out: &mut Vec<DiscoveredApp>) {
+fn scan_dir(
+    dir: &Path,
+    depth: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<DiscoveredApp>,
+) {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(canon) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -55,6 +70,7 @@ fn scan_dir(dir: &Path, depth: usize, seen: &mut HashSet<String>, out: &mut Vec<
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        // `path.is_dir()` 自动跟随指向 `.app` 目录的软链接（覆盖 Homebrew Cask / Nix / Toolbox）。
         if is_app && path.is_dir() {
             if let Some(app) = inspect_app_bundle(&path) {
                 let dedup = app
@@ -68,9 +84,9 @@ fn scan_dir(dir: &Path, depth: usize, seen: &mut HashSet<String>, out: &mut Vec<
             }
             continue;
         }
-        // 只向下展开一层普通子文件夹（如 Utilities / Setapp），绝不钻进 `.app` 内部。
-        if depth < 1 && path.is_dir() && !path.is_symlink() {
-            scan_dir(&path, depth + 1, seen, out);
+        // 向下展开最多 2 层普通子文件夹（如 Utilities / Setapp / JetBrains 子目录），绝不钻进 `.app` 内部。
+        if depth < 2 && path.is_dir() {
+            scan_dir(&path, depth + 1, visited_dirs, seen, out);
         }
     }
 }
@@ -277,6 +293,43 @@ mod tests {
         assert_eq!(apps.len(), 2);
         assert!(apps.iter().any(|a| a.display_name == "BrokenApp"));
         assert!(apps.iter().any(|a| a.display_name == "演示应用"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovers_symlinked_and_nested_apps_without_symlink_loop() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("sakana-app-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target_app = root.join("store/RustRover.app/Contents");
+        std::fs::create_dir_all(&target_app).unwrap();
+        std::fs::write(
+            target_app.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.jetbrains.rustrover</string>
+  <key>CFBundleName</key><string>RustRover</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let scan_root = root.join("Apps");
+        let nested = scan_root.join("Toolbox/Apps");
+        std::fs::create_dir_all(&nested).unwrap();
+        symlink(
+            root.join("store/RustRover.app"),
+            nested.join("RustRover.app"),
+        )
+        .unwrap();
+        // 制造目录软链接自环，验证防环集合绝不死循环
+        symlink(&scan_root, nested.join("loop-back")).unwrap();
+
+        let apps = discover_apps(&[scan_root]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].display_name, "RustRover");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

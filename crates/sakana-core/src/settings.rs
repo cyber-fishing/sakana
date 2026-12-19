@@ -25,6 +25,10 @@ static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// 回调只在 UI 线程被调用,不要求 Send。
 pub type ApplyHotkey = Box<dyn FnMut(&Hotkey) -> Result<(), String>>;
 
+/// 模块级独立全局热键（如 `module.clipboard.hotkey` / `module.favorites.hotkey`）的
+/// 同步 try-apply 回调：Host 注入、UI 线程调用、失败不 commit。
+pub type ApplyModuleHotkey = Box<dyn FnMut(&str, &Hotkey) -> Result<(), String>>;
+
 /// core.start_on_boot 的 try-apply 回调(写登录启动项),与 ApplyHotkey
 /// 同一模式:Host 注入、UI 线程调用、失败不 commit。
 pub type ApplyStartOnBoot = Box<dyn FnMut(bool) -> Result<(), String>>;
@@ -213,6 +217,13 @@ impl SettingsHost {
         match self.values.get(KEY_HOTKEY) {
             Some(SettingValue::Hotkey(h)) => *h,
             _ => Hotkey::default(),
+        }
+    }
+
+    pub fn module_hotkey(&self, key: &str) -> Option<Hotkey> {
+        match self.values.get(key) {
+            Some(SettingValue::Hotkey(h)) => Some(*h),
+            _ => None,
         }
     }
 

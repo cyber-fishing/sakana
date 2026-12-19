@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+pub const KEY_FAVORITES_HOTKEY: &str = "module.favorites.hotkey";
 pub const KEY_EXTRA_DIRS: &str = "module.favorites.extra_dirs";
 
 const ACTION_SECONDARY: ActionId = ActionId(1);
@@ -108,6 +109,9 @@ struct FavoriteEntry {
     browser_app: Option<String>,
     alias: Option<String>,
     domain: String,
+    folder_path: String,
+    folder_py_full: String,
+    folder_py_init: String,
     pinyin_full: String,
     pinyin_initials: String,
 }
@@ -208,6 +212,9 @@ impl CacheSnapshot {
                 browser_app: custom.browser,
                 alias: custom.alias,
                 domain,
+                folder_path: String::new(),
+                folder_py_full: String::new(),
+                folder_py_init: String::new(),
                 pinyin_full: py_full,
                 pinyin_initials: py_init,
             }));
@@ -223,6 +230,18 @@ impl CacheSnapshot {
             for bm in bookmarks {
                 let domain = url::extract_domain(&bm.url);
                 let (py_full, py_init) = pinyin_index::keys(&bm.title);
+                let (folder_py_full, folder_py_init) = if bm.folder_path.is_empty() {
+                    (String::new(), String::new())
+                } else {
+                    pinyin_index::keys(&bm.folder_path)
+                };
+                let subtitle = if bm.folder_path.is_empty() {
+                    domain.clone()
+                } else if domain.is_empty() {
+                    bm.folder_path.clone()
+                } else {
+                    format!("{} · {domain}", bm.folder_path)
+                };
                 let item_key = format!("bm:{}:{}", bm.browser_name, bm.url);
                 let browser_label: Arc<str> = Arc::from(bm.browser_name.as_str());
                 list.push(Arc::new(FavoriteEntry {
@@ -232,7 +251,7 @@ impl CacheSnapshot {
                     source: FavSource::Browser(browser_label),
                     kind: FavoriteKind::Url,
                     title: Arc::from(bm.title),
-                    subtitle: Arc::from(domain.as_str()),
+                    subtitle: Arc::from(subtitle),
                     target: bm.url,
                     file_paths: Vec::new(),
                     image_path: None,
@@ -240,6 +259,9 @@ impl CacheSnapshot {
                     browser_app: Some(bm.browser_app),
                     alias: None,
                     domain,
+                    folder_path: bm.folder_path,
+                    folder_py_full,
+                    folder_py_init,
                     pinyin_full: py_full,
                     pinyin_initials: py_init,
                 }));
@@ -311,6 +333,9 @@ fn entry_from_pinned(id: u64, pin: PinnedFavorite) -> FavoriteEntry {
         browser_app: None,
         alias: pin.alias,
         domain,
+        folder_path: String::new(),
+        folder_py_full: String::new(),
+        folder_py_init: String::new(),
         pinyin_full: py_full,
         pinyin_initials: py_init,
     }
@@ -393,7 +418,7 @@ fn search_favorites(
         ranked.truncate(limit);
         return ranked
             .into_iter()
-            .map(|(_, e)| ModuleItem::new(ItemId(e.id), Arc::clone(e)))
+            .map(|(score, e)| ModuleItem::new(ItemId(e.id), Arc::clone(e)).with_score(score))
             .collect();
     }
 
@@ -411,6 +436,15 @@ fn search_favorites(
             if !e.domain.is_empty() {
                 keys.push(&e.domain);
             }
+            if !e.folder_path.is_empty() {
+                keys.push(&e.folder_path);
+            }
+            if !e.folder_py_full.is_empty() {
+                keys.push(&e.folder_py_full);
+            }
+            if !e.folder_py_init.is_empty() {
+                keys.push(&e.folder_py_init);
+            }
             if let Some(alias) = &e.alias {
                 keys.push(alias);
             }
@@ -423,7 +457,7 @@ fn search_favorites(
             }
             let base = matcher::multi_token_score(&q_lower, &keys)?;
             let pin_boost = match e.source {
-                FavSource::Pinned | FavSource::Custom => 8,
+                FavSource::Pinned | FavSource::Custom => 10,
                 FavSource::Browser(_) => 0,
             };
             Some((base + pin_boost + usage_bonus(usage, &e.item_key), e))
@@ -433,7 +467,7 @@ fn search_favorites(
     scored.truncate(limit);
     scored
         .into_iter()
-        .map(|(_, e)| ModuleItem::new(ItemId(e.id), Arc::clone(e)))
+        .map(|(score, e)| ModuleItem::new(ItemId(e.id), Arc::clone(e)).with_score(score))
         .collect()
 }
 
@@ -479,6 +513,18 @@ impl Module for FavoritesModule {
             .clone();
         vec![
             SettingSpec {
+                key: SettingKey(Arc::from(KEY_FAVORITES_HOTKEY)),
+                label: "收藏夹 · 全局直达热键".into(),
+                description: Some("一键直接打开统一收藏夹与 Chrome 书签".into()),
+                kind: SettingKind::Hotkey,
+                default: SettingValue::Hotkey(
+                    "alt+shift+f"
+                        .parse()
+                        .unwrap_or_else(|_| Hotkey::default()),
+                ),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+            SettingSpec {
                 key: SettingKey(Arc::from("module.favorites.custom_file")),
                 label: "收藏夹 · 自定义收藏文件".into(),
                 description: Some(
@@ -520,7 +566,7 @@ impl Module for FavoritesModule {
 
 impl LauncherModule for FavoritesModule {
     fn launcher_descriptor(&self) -> LauncherDescriptor {
-        LauncherDescriptor::triggered("f", &["b"])
+        LauncherDescriptor::triggered("f", &["b"]).with_global_search()
     }
 
     fn query(&mut self, ctx: QueryContext) -> QueryFuture {
@@ -542,12 +588,16 @@ impl LauncherModule for FavoritesModule {
         };
         let mut pres = ResultPresentation::new(Arc::clone(&entry.title));
         pres.subtitle = Some(Arc::clone(&entry.subtitle));
-        pres.glyph = Some(Arc::from(match entry.kind {
-            FavoriteKind::Url => "★",
-            FavoriteKind::Path => "▤",
-            FavoriteKind::Snippet => "⎘",
-            FavoriteKind::Image => "▣",
-            FavoriteKind::Files => "▤",
+        pres.glyph = Some(Arc::from(match (&entry.source, &entry.kind) {
+            (FavSource::Browser(name), _) if name.starts_with("Chrome") => "◉",
+            (FavSource::Browser(name), _) if name.as_ref() == "Arc" => "◎",
+            (FavSource::Browser(name), _) if name.as_ref() == "Safari" => "◈",
+            (FavSource::Browser(_), _) => "◇",
+            (_, FavoriteKind::Url) => "★",
+            (_, FavoriteKind::Path) => "▤",
+            (_, FavoriteKind::Snippet) => "⎘",
+            (_, FavoriteKind::Image) => "▣",
+            (_, FavoriteKind::Files) => "▤",
         }));
         pres.badges.push(ResultBadge {
             text: Arc::from(entry.source.badge_label()),
@@ -636,7 +686,7 @@ impl LauncherModule for FavoritesModule {
                 ActionDescriptor {
                     id: ACTION_SECONDARY,
                     label: "复制链接".into(),
-                    shortcut: None,
+                    shortcut: Some(Shortcut::cmd(Key::Char('c'))),
                 },
             ],
             FavoriteKind::Path => vec![
@@ -644,7 +694,7 @@ impl LauncherModule for FavoritesModule {
                 ActionDescriptor {
                     id: ACTION_SECONDARY,
                     label: "在 Finder 中显示".into(),
-                    shortcut: None,
+                    shortcut: Some(Shortcut::cmd(Key::Char('r'))),
                 },
             ],
             FavoriteKind::Snippet | FavoriteKind::Image | FavoriteKind::Files => vec![
@@ -652,7 +702,7 @@ impl LauncherModule for FavoritesModule {
                 ActionDescriptor {
                     id: ACTION_SECONDARY,
                     label: "仅复制到剪贴板".into(),
-                    shortcut: None,
+                    shortcut: Some(Shortcut::cmd(Key::Char('c'))),
                 },
             ],
         };
@@ -664,12 +714,12 @@ impl LauncherModule for FavoritesModule {
                 } else {
                     "设置别名".into()
                 },
-                shortcut: None,
+                shortcut: Some(Shortcut::cmd(Key::Char('e'))),
             });
             actions.push(ActionDescriptor {
                 id: ACTION_UNPIN,
                 label: "移出收藏夹".into(),
-                shortcut: None,
+                shortcut: Some(Shortcut::cmd(Key::Backspace)),
             });
         }
         actions
@@ -990,7 +1040,7 @@ alias = "doc"
         .unwrap();
         std::fs::write(
             chrome_dir.join("Bookmarks"),
-            r#"{"roots":{"bookmark_bar":{"type":"folder","children":[{"type":"url","name":"Rust Docs","url":"https://doc.rust-lang.org"}]}}}"#,
+            r#"{"roots":{"bookmark_bar":{"type":"folder","name":"书签栏","children":[{"type":"folder","name":"工程文档","children":[{"type":"url","name":"Rust Docs","url":"https://doc.rust-lang.org"}]}]}}}"#,
         )
         .unwrap();
 
@@ -1000,6 +1050,21 @@ alias = "doc"
         }))
         .unwrap();
         assert_eq!(resp.items.len(), 1);
+        assert!(
+            module
+                .present(&resp.items[0])
+                .subtitle
+                .as_deref()
+                .unwrap_or("")
+                .contains("工程文档")
+        );
+        // 按 Chrome 书签文件夹拼音检索也能命中
+        let by_folder = futures::executor::block_on(module.query(QueryContext {
+            query: "gcwd".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(by_folder.items.len(), 1);
         let report1 = handle.scan_report();
         assert_eq!(report1.browser_bookmark_count, 1);
         assert_eq!(report1.browser_sources.len(), 1);

@@ -23,6 +23,7 @@ static SQLITE_COPY_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct BrowserBookmark {
     pub title: String,
     pub url: String,
+    pub folder_path: String,
     pub browser_name: String,
     pub browser_app: String,
 }
@@ -440,8 +441,9 @@ pub fn parse_chromium_json(
     let Some(roots) = val.get("roots").and_then(|r| r.as_object()) else {
         return SourceScanState::ParseError;
     };
+    let mut folders = Vec::new();
     for node in roots.values() {
-        walk_chromium_node(node, browser_name, browser_app, out, 0);
+        walk_chromium_node(node, browser_name, browser_app, &mut folders, out, 0);
     }
     SourceScanState::Ok
 }
@@ -450,6 +452,7 @@ fn walk_chromium_node(
     node: &serde_json::Value,
     browser_name: &str,
     browser_app: &str,
+    folders: &mut Vec<String>,
     out: &mut Vec<BrowserBookmark>,
     depth: usize,
 ) {
@@ -471,19 +474,36 @@ fn walk_chromium_node(
             out.push(BrowserBookmark {
                 title: name.to_string(),
                 url: trimmed_url.to_string(),
+                folder_path: folders.join(" / "),
                 browser_name: browser_name.to_owned(),
                 browser_app: browser_app.to_owned(),
             });
         }
         return;
     }
+    let pushed = if depth >= 1 {
+        node.get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|n| {
+                folders.push(n.to_string());
+                true
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
         for child in children {
             if out.len() >= MAX_BOOKMARKS_PER_SOURCE {
                 break;
             }
-            walk_chromium_node(child, browser_name, browser_app, out, depth + 1);
+            walk_chromium_node(child, browser_name, browser_app, folders, out, depth + 1);
         }
+    }
+    if pushed {
+        folders.pop();
     }
 }
 
@@ -538,6 +558,7 @@ fn walk_arc_sidebar_value(
                 out.push(BrowserBookmark {
                     title: title.to_string(),
                     url: trimmed_url.to_string(),
+                    folder_path: "Sidebar".into(),
                     browser_name: browser_name.to_owned(),
                     browser_app: browser_app.to_owned(),
                 });
@@ -577,7 +598,8 @@ pub fn parse_safari_plist(
     let Ok(val) = plist::Value::from_file(path) else {
         return SourceScanState::ParseError;
     };
-    walk_safari_node(&val, browser_name, browser_app, out, 0);
+    let mut folders = Vec::new();
+    walk_safari_node(&val, browser_name, browser_app, &mut folders, out, 0);
     SourceScanState::Ok
 }
 
@@ -585,6 +607,7 @@ fn walk_safari_node(
     node: &plist::Value,
     browser_name: &str,
     browser_app: &str,
+    folders: &mut Vec<String>,
     out: &mut Vec<BrowserBookmark>,
     depth: usize,
 ) {
@@ -616,19 +639,39 @@ fn walk_safari_node(
             out.push(BrowserBookmark {
                 title: title.to_string(),
                 url: raw_url.to_string(),
+                folder_path: folders.join(" / "),
                 browser_name: browser_name.to_owned(),
                 browser_app: browser_app.to_owned(),
             });
         }
         return;
     }
+    let pushed = dict
+        .get("Title")
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty()
+                && !matches!(
+                    *t,
+                    "BookmarksBar" | "BookmarksMenu" | "com.apple.ReadingList"
+                )
+        })
+        .map(|t| {
+            folders.push(t.to_string());
+            true
+        })
+        .unwrap_or(false);
     if let Some(children) = dict.get("Children").and_then(plist::Value::as_array) {
         for child in children {
             if out.len() >= MAX_BOOKMARKS_PER_SOURCE {
                 break;
             }
-            walk_safari_node(child, browser_name, browser_app, out, depth + 1);
+            walk_safari_node(child, browser_name, browser_app, folders, out, depth + 1);
         }
+    }
+    if pushed {
+        folders.pop();
     }
 }
 
@@ -669,25 +712,41 @@ pub fn parse_gecko_sqlite(
         else {
             return SourceScanState::ParseError;
         };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT COALESCE(NULLIF(TRIM(b.title), ''), p.title, p.url), p.url
+        let query_with_folder = "SELECT COALESCE(NULLIF(TRIM(b.title), ''), p.title, p.url), p.url, COALESCE(TRIM(parent.title), '')
+             FROM moz_bookmarks b
+             JOIN moz_places p ON b.fk = p.id
+             LEFT JOIN moz_bookmarks parent ON b.parent = parent.id
+             WHERE b.type = 1 AND p.url IS NOT NULL
+             LIMIT ?1";
+        let query_plain = "SELECT COALESCE(NULLIF(TRIM(b.title), ''), p.title, p.url), p.url, ''
              FROM moz_bookmarks b
              JOIN moz_places p ON b.fk = p.id
              WHERE b.type = 1 AND p.url IS NOT NULL
-             LIMIT ?1",
-        ) else {
+             LIMIT ?1";
+        let Ok(mut stmt) = conn
+            .prepare(query_with_folder)
+            .or_else(|_| conn.prepare(query_plain))
+        else {
             return SourceScanState::ParseError;
         };
         let Ok(rows) = stmt.query_map([MAX_BOOKMARKS_PER_SOURCE as i64], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         }) else {
             return SourceScanState::ParseError;
         };
         for row in rows.flatten() {
-            let (title, raw_url) = row;
+            let (title, raw_url, folder) = row;
             if url::is_http_url(&raw_url) {
                 let trimmed = raw_url.trim();
                 let clean_title = title.trim();
+                let folder_path = match folder.as_str() {
+                    "" | "menu" | "toolbar" | "unfiled" | "mobile" => String::new(),
+                    other => other.to_string(),
+                };
                 out.push(BrowserBookmark {
                     title: if clean_title.is_empty() {
                         trimmed.to_string()
@@ -695,6 +754,7 @@ pub fn parse_gecko_sqlite(
                         clean_title.to_string()
                     },
                     url: trimmed.to_string(),
+                    folder_path,
                     browser_name: browser_name.to_owned(),
                     browser_app: browser_app.to_owned(),
                 });
@@ -774,9 +834,10 @@ mod tests {
             .unwrap();
             conn.execute_batch(
                 "CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT, title TEXT);
-                 CREATE TABLE moz_bookmarks(id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, title TEXT);
+                 CREATE TABLE moz_bookmarks(id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, title TEXT);
                  INSERT INTO moz_places VALUES (1, 'https://mozilla.org', 'Mozilla');
-                 INSERT INTO moz_bookmarks VALUES (1, 1, 1, 'MDN 首页');",
+                 INSERT INTO moz_bookmarks VALUES (10, 2, NULL, 1, '前端参考');
+                 INSERT INTO moz_bookmarks VALUES (1, 1, 1, 10, 'MDN 首页');",
             )
             .unwrap();
         }
@@ -818,11 +879,9 @@ mod tests {
                 .iter()
                 .any(|b| b.title == "Arc Pinned" && b.browser_name == "Arc")
         );
-        assert!(
-            bookmarks
-                .iter()
-                .any(|b| b.title == "MDN 首页" && b.browser_name == "Firefox")
-        );
+        assert!(bookmarks.iter().any(|b| b.title == "MDN 首页"
+            && b.browser_name == "Firefox"
+            && b.folder_path == "前端参考"));
         assert!(
             bookmarks
                 .iter()

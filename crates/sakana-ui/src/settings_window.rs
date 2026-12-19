@@ -193,6 +193,9 @@ pub struct SettingsDiagnostics {
     pub ax_trusted: bool,
     pub fda_granted: bool,
     pub app_count: usize,
+    pub clipboard_total: usize,
+    pub clipboard_favorites: usize,
+    pub clipboard_bytes: u64,
     pub pinned_count: usize,
     pub custom_favorites: Vec<CustomFavoriteItemView>,
     pub browser_bookmark_count: usize,
@@ -203,17 +206,36 @@ pub struct SettingsDiagnostics {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingsAction {
-    ApplySetting { key: String, value: SettingValue },
-    ApplySettingText { key: String, text: String },
-    OpenSettingPath { key: String },
+    ApplySetting {
+        key: String,
+        value: SettingValue,
+    },
+    ApplySettingText {
+        key: String,
+        text: String,
+    },
+    OpenSettingPath {
+        key: String,
+    },
     OpenAccessibilitySettings,
     OpenFullDiskAccessSettings,
     RefreshDiagnostics,
     RescanApps,
     RescanFavorites,
+    ClearClipboardNonFavorites,
     AddCustomFavorite(CustomFavoriteDraft),
-    RemoveCustomFavorite { title: String, target: String },
-    CompleteOnboarding { open_launcher: bool },
+    UpdateCustomFavorite {
+        old_title: String,
+        old_target: String,
+        draft: CustomFavoriteDraft,
+    },
+    RemoveCustomFavorite {
+        title: String,
+        target: String,
+    },
+    CompleteOnboarding {
+        open_launcher: bool,
+    },
 }
 
 /// 宿主动作执行结果：返回最新设置模型、实时诊断快照与可选状态提示。
@@ -227,7 +249,7 @@ pub struct SettingsRefreshPayload {
 /// 宿主动作执行结果：支持同步立即刷新（测试/无 Core 动作）或跨窗异步回推（双窗宿主）。
 #[derive(Clone, Debug)]
 pub enum SettingsActionOutcome {
-    Applied(SettingsRefreshPayload),
+    Applied(Box<SettingsRefreshPayload>),
     Pending,
 }
 
@@ -239,9 +261,10 @@ pub struct SettingsWindowState {
     pub active_tab: SettingsTab,
     pub model: SettingsModel,
     pub diagnostics: SettingsDiagnostics,
-    pub capturing_hotkey: bool,
+    pub capturing_hotkey_key: Option<String>,
     pub editing_setting: Option<(String, TextEdit)>,
     edit_fallback: TextEdit,
+    pub editing_custom_favorite: Option<(String, String)>,
     pub fav_kind: CustomFavKind,
     pub fav_title: TextEdit,
     pub fav_target: TextEdit,
@@ -262,9 +285,10 @@ impl SettingsWindowState {
             active_tab: SettingsTab::General,
             model,
             diagnostics,
-            capturing_hotkey: false,
+            capturing_hotkey_key: None,
             editing_setting: None,
             edit_fallback: TextEdit::new(""),
+            editing_custom_favorite: None,
             fav_kind: CustomFavKind::Url,
             fav_title: TextEdit::new(""),
             fav_target: TextEdit::new(""),
@@ -290,47 +314,48 @@ impl SettingsWindowState {
         if let Some(m) = mode {
             self.mode = m;
         }
-        self.capturing_hotkey = false;
+        self.capturing_hotkey_key = None;
         self.editing_setting = None;
         self.error = None;
     }
 
     pub fn select_tab(&mut self, tab: SettingsTab) {
         self.active_tab = tab;
-        self.capturing_hotkey = false;
+        self.capturing_hotkey_key = None;
         self.editing_setting = None;
         self.error = None;
     }
 
     pub fn set_step(&mut self, step: OnboardingStep) {
         self.mode = SettingsWindowMode::Onboarding(step);
-        self.capturing_hotkey = false;
+        self.capturing_hotkey_key = None;
         self.editing_setting = None;
         self.error = None;
     }
 
     pub fn start_onboarding(&mut self) {
         self.mode = SettingsWindowMode::Onboarding(OnboardingStep::WelcomePermissions);
-        self.capturing_hotkey = false;
+        self.capturing_hotkey_key = None;
         self.editing_setting = None;
         self.notice = None;
         self.error = None;
     }
 
-    pub fn toggle_hotkey_capture(&mut self, tx: &mut Tx) {
+    pub fn toggle_hotkey_capture(&mut self, key: &str, tx: &mut Tx) {
         self.editing_setting = None;
-        self.capturing_hotkey = !self.capturing_hotkey;
         self.error = None;
-        if self.capturing_hotkey {
+        if self.capturing_hotkey_key.as_deref() == Some(key) {
+            self.capturing_hotkey_key = None;
+            self.notice = None;
+        } else {
+            self.capturing_hotkey_key = Some(key.to_string());
             self.notice = Some("请按下新的全局组合键（需含 ⌘ / ⌃ / ⌥），按 Esc 取消".into());
             tx.blur();
-        } else {
-            self.notice = None;
         }
     }
 
     pub fn begin_inline_edit(&mut self, key: &str, current: &str, tx: &mut Tx) {
-        self.capturing_hotkey = false;
+        self.capturing_hotkey_key = None;
         self.error = None;
         let mut edit = TextEdit::new(current);
         edit.focused = true;
@@ -372,6 +397,27 @@ impl SettingsWindowState {
         }
     }
 
+    pub fn begin_edit_custom_favorite(&mut self, item: &CustomFavoriteItemView, tx: &mut Tx) {
+        self.capturing_hotkey_key = None;
+        self.editing_setting = None;
+        self.error = None;
+        self.editing_custom_favorite = Some((item.title.clone(), item.target.clone()));
+        self.fav_kind = item.kind;
+        self.fav_title = TextEdit::new(&item.title);
+        self.fav_title.focused = true;
+        self.fav_target = TextEdit::new(&item.target);
+        self.fav_alias = TextEdit::new(item.alias.as_deref().unwrap_or(""));
+        tx.focus_when_shown("sw-fav-title", false);
+    }
+
+    pub fn cancel_edit_custom_favorite(&mut self) {
+        self.editing_custom_favorite = None;
+        self.fav_title.clear();
+        self.fav_target.clear();
+        self.fav_alias.clear();
+        self.error = None;
+    }
+
     pub fn submit_custom_favorite(&mut self) {
         let title = self.fav_title.text.trim().to_string();
         let target = self.fav_target.text.trim().to_string();
@@ -386,10 +432,17 @@ impl SettingsWindowState {
             target,
             alias,
         };
-        if self
-            .dispatch(SettingsAction::AddCustomFavorite(draft))
-            .is_ok()
-        {
+        let action = if let Some((old_title, old_target)) = self.editing_custom_favorite.clone() {
+            SettingsAction::UpdateCustomFavorite {
+                old_title,
+                old_target,
+                draft,
+            }
+        } else {
+            SettingsAction::AddCustomFavorite(draft)
+        };
+        if self.dispatch(action).is_ok() {
+            self.editing_custom_favorite = None;
             self.fav_title.clear();
             self.fav_target.clear();
             self.fav_alias.clear();
@@ -399,7 +452,7 @@ impl SettingsWindowState {
     pub fn complete_onboarding(&mut self, open_launcher: bool, tx: &mut Tx) {
         let _ = self.dispatch(SettingsAction::CompleteOnboarding { open_launcher });
         self.mode = SettingsWindowMode::Settings;
-        self.capturing_hotkey = false;
+        self.capturing_hotkey_key = None;
         self.editing_setting = None;
         tx.close_window();
     }
@@ -426,6 +479,7 @@ impl SettingsWindowState {
         self.handler = Some(handler);
         match res {
             Ok(SettingsActionOutcome::Applied(payload)) => {
+                let payload = *payload;
                 self.model = payload.model;
                 self.diagnostics = payload.diagnostics;
                 self.notice = payload.notice;
@@ -444,16 +498,16 @@ impl SettingsWindowState {
     }
 
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.capturing_hotkey {
+        if let Some(target_key) = self.capturing_hotkey_key.clone() {
             if ev.key == Key::Escape {
-                self.capturing_hotkey = false;
+                self.capturing_hotkey_key = None;
                 self.notice = None;
                 return true;
             }
             if let Some(hk) = key_event_to_hotkey(ev) {
-                self.capturing_hotkey = false;
+                self.capturing_hotkey_key = None;
                 let _ = self.dispatch(SettingsAction::ApplySetting {
-                    key: KEY_HOTKEY.to_string(),
+                    key: target_key,
                     value: SettingValue::Hotkey(hk),
                 });
             }
@@ -707,6 +761,41 @@ fn tab_apps_view(s: &SettingsWindowState, p: &Palette) -> El {
 }
 
 fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
+    let storage_label = format_storage_bytes(s.diagnostics.clipboard_bytes);
+    let summary = row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(format!(
+                        "当前共存储 {} 条历史（含 {} 条永久收藏）",
+                        s.diagnostics.clipboard_total, s.diagnostics.clipboard_favorites
+                    ))
+                    .font(FONT_SECTION)
+                    .color(p.text),
+                )
+                .child(
+                    text(format!(
+                        "数据库与图片缩略图共占用 {storage_label} · 清理操作绝不删除已收藏条目"
+                    ))
+                    .font(FONT_SUB)
+                    .color(p.text_secondary),
+                ),
+        )
+        .child(subtle_button(
+            "sw-clip-clear",
+            "清空非收藏历史",
+            p,
+            |st, _tx| {
+                let _ = st.dispatch(SettingsAction::ClearClipboardNonFavorites);
+            },
+        ));
+
     let mut rows = col().gap(8.0);
     for r in s.rows_for_prefix("module.clipboard.") {
         rows = rows.child(setting_control_row(s, r, p));
@@ -717,10 +806,21 @@ fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
         .gap(14.0)
         .child(section_title(
             "长时间剪贴板",
-            "全文本 / 链接 / 图片 / 文件历史持久化与自动粘贴策略",
+            "全文本 / 链接 / 图片 / 文件历史持久化、来源应用记录与自动粘贴策略",
             p,
         ))
+        .child(card_shell(summary, p))
         .child(section_card("剪贴板设置", rows, p))
+}
+
+fn format_storage_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn tab_favorites_view(s: &SettingsWindowState, p: &Palette) -> El {
@@ -935,6 +1035,7 @@ fn onboarding_step_hotkey(s: &SettingsWindowState, p: &Palette) -> El {
     let mut controls = col().gap(8.0);
     for key in [
         KEY_HOTKEY,
+        "module.clipboard.hotkey",
         KEY_FORCE_ENGLISH,
         KEY_HIDE_ON_FOCUS_LOSS,
         KEY_START_ON_BOOT,
@@ -1291,6 +1392,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
         );
     } else {
         for (idx, item) in s.diagnostics.custom_favorites.iter().enumerate() {
+            let item_for_edit = item.clone();
             let title_del = item.title.clone();
             let target_del = item.target.clone();
             let mut meta_row = row()
@@ -1310,7 +1412,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                     .py(7.0)
                     .radius(7.0)
                     .center_y()
-                    .gap(10.0)
+                    .gap(8.0)
                     .fill(p.window_bg)
                     .child(
                         col().grow(1.0).min_w(0.0).gap(2.0).child(meta_row).child(
@@ -1321,6 +1423,14 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                                 .elide_middle(),
                         ),
                     )
+                    .child(subtle_button(
+                        format!("sw-fav-edit-{idx}"),
+                        "编辑",
+                        p,
+                        move |st, tx| {
+                            st.begin_edit_custom_favorite(&item_for_edit, tx);
+                        },
+                    ))
                     .child(subtle_button(
                         format!("sw-fav-del-{idx}"),
                         "删除",
@@ -1373,18 +1483,57 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
         );
     }
 
+    let is_editing_fav = s.editing_custom_favorite.is_some();
+    let mut submit_row = row().w_full().gap(8.0).center_y().child(form_input(
+        "sw-fav-target",
+        &s.fav_target,
+        s.fav_kind.placeholder(),
+        p,
+        |st| &mut st.fav_target,
+    ));
+    if is_editing_fav {
+        submit_row = submit_row.child(subtle_button(
+            "sw-fav-cancel-edit",
+            "取消",
+            p,
+            |st, _tx| {
+                st.cancel_edit_custom_favorite();
+            },
+        ));
+    }
+    submit_row = submit_row.child(accent_button(
+        "sw-fav-add",
+        if is_editing_fav {
+            "保存修改"
+        } else {
+            "添加收藏"
+        },
+        p,
+        |st, _tx| {
+            st.submit_custom_favorite();
+        },
+    ));
+
     let add_form = col()
         .gap(8.0)
         .padding(12.0)
         .radius(8.0)
         .fill(p.window_bg)
-        .border(1.0, p.border)
+        .border(1.0, if is_editing_fav { p.accent } else { p.border })
         .child(
             row()
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(text("添加自定义收藏").font(FONT_LABEL).color(p.text))
+                .child(
+                    text(if is_editing_fav {
+                        "编辑自定义收藏"
+                    } else {
+                        "添加自定义收藏"
+                    })
+                    .font(FONT_LABEL)
+                    .color(p.text),
+                )
                 .child(spacer())
                 .child(kind_row),
         )
@@ -1407,22 +1556,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                     |st| &mut st.fav_alias,
                 )),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(form_input(
-                    "sw-fav-target",
-                    &s.fav_target,
-                    s.fav_kind.placeholder(),
-                    p,
-                    |st| &mut st.fav_target,
-                ))
-                .child(accent_button("sw-fav-add", "添加收藏", p, |st, _tx| {
-                    st.submit_custom_favorite();
-                })),
-        );
+        .child(submit_row);
 
     card_shell(
         col()
@@ -1484,13 +1618,15 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
         .as_ref()
         .is_some_and(|(k, _)| k == r.key.as_ref());
 
-    let control = if s.capturing_hotkey && r.key.as_ref() == KEY_HOTKEY {
+    let is_capturing_hk = s.capturing_hotkey_key.as_deref() == Some(r.key.as_ref());
+    let control = if is_capturing_hk {
+        let k_cap = key_str.clone();
         accent_button(
-            "sw-hotkey-btn",
+            format!("sw-hotkey-{key_str}"),
             "按下组合键… (Esc 取消)",
             p,
-            |st, tx| {
-                st.toggle_hotkey_capture(tx);
+            move |st, tx| {
+                st.toggle_hotkey_capture(&k_cap, tx);
             },
         )
     } else if is_editing {
@@ -1548,8 +1684,9 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
             }
             (SettingKind::Hotkey, SettingValue::Hotkey(hk)) => {
                 let label = format!("{}（点击修改）", hk);
-                subtle_button("sw-hotkey-btn", &label, p, |st, tx| {
-                    st.toggle_hotkey_capture(tx);
+                let k_hk = key_str.clone();
+                subtle_button(format!("sw-hotkey-{key_str}"), &label, p, move |st, tx| {
+                    st.toggle_hotkey_capture(&k_hk, tx);
                 })
             }
             (SettingKind::Enum(options), SettingValue::Enum(current)) => {

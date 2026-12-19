@@ -13,7 +13,7 @@ use sakana_core::{
 };
 use sakana_protocol::{
     Hotkey, IconImage, Key as ProtoKey, Modifiers as ProtoModifiers, ModuleId, ResultPresentation,
-    SettingKind, SettingValue, WakeWidget,
+    SettingKind, SettingValue, Shortcut as ProtoShortcut, WakeWidget,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -53,6 +53,9 @@ pub struct LauncherState {
     clipboard_hook: Option<Box<dyn Fn()>>,
     trim_hook: Option<Box<dyn Fn()>>,
     open_settings_window_hook: Option<Box<dyn Fn()>>,
+    dynamic_resize: bool,
+    last_window_height: f32,
+    wheel_accum: f32,
     pump_started: bool,
 }
 
@@ -94,8 +97,41 @@ impl LauncherState {
             clipboard_hook: None,
             trim_hook: None,
             open_settings_window_hook: None,
+            dynamic_resize: false,
+            last_window_height: WINDOW_HEIGHT,
+            wheel_accum: 0.0,
             pump_started: false,
         }
+    }
+
+    /// 桌面宿主启用：按结果条数与预览形态动态伸缩启动器窗口高度（152–440pt）。
+    pub fn set_dynamic_resize(&mut self, enabled: bool) {
+        self.dynamic_resize = enabled;
+    }
+
+    pub fn desired_window_height(&self) -> f32 {
+        if self.core.in_settings()
+            || self.core.in_action_menu()
+            || self.core.in_inline_prompt()
+            || self
+                .selected
+                .and_then(|i| self.rows.get(i))
+                .and_then(|r| r.preview.as_ref())
+                .is_some()
+        {
+            return WINDOW_HEIGHT;
+        }
+        let wake_h = if self.query.text.is_empty() && !self.wake_widgets.is_empty() {
+            76.0
+        } else {
+            0.0
+        };
+        let list_h = if self.rows.is_empty() {
+            66.0
+        } else {
+            (self.rows.len().min(VISIBLE_ROWS) as f32) * 55.0 + 16.0
+        };
+        (86.0 + wake_h + list_h).clamp(152.0, WINDOW_HEIGHT)
     }
 
     pub fn set_effect_handler(&mut self, handler: EffectHandler) {
@@ -389,6 +425,7 @@ impl LauncherState {
             Ime::Preedit(text, _, _) => {
                 if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
                     // 阻断非搜索态的预编辑穿透
+                    self.query.cancel_composition();
                     self.preedit.clear();
                     return true;
                 }
@@ -440,6 +477,7 @@ impl LauncherState {
                     return true;
                 }
                 if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
+                    self.query.cancel_composition();
                     self.preedit.clear();
                     return true;
                 }
@@ -524,8 +562,12 @@ impl LauncherState {
     }
 
     pub fn after_core_change(&mut self, changed: bool, tx: &mut Tx) {
+        let prev_scroll = self.scroll_offset;
         if changed {
             self.refresh_snapshot();
+        }
+        if self.scroll_offset != prev_scroll {
+            tx.settle();
         }
         let effects = self.core.take_effects();
         let eff_ctx = EffectContext {
@@ -596,6 +638,13 @@ impl LauncherState {
             self.editing_setting = None;
         }
         self.sync_focus_and_ime();
+        if self.dynamic_resize && self.core.is_visible() {
+            let target_h = self.desired_window_height();
+            if (target_h - self.last_window_height).abs() > 1.0 {
+                self.last_window_height = target_h;
+                tx.resize_window((WINDOW_WIDTH, target_h));
+            }
+        }
         match self.g2_node() {
             G2Node::InlinePromptOverlay => tx.focus_when_shown("inline-prompt-input", false),
             G2Node::SearchInput => tx.focus_when_shown("search-input", false),
@@ -805,19 +854,23 @@ impl LauncherState {
         }
 
         if self.core.in_action_menu() {
+            let ctrl_next = ev.mods.ctrl
+                && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("n") || t.eq_ignore_ascii_case("j"));
+            let ctrl_prev = ev.mods.ctrl
+                && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("p") || t.eq_ignore_ascii_case("k"));
+            if ctrl_next || ev.key == Key::Down {
+                tx.motion(rune::tok::motion::SNAPPY);
+                self.core.action_menu_select_next();
+                self.after_core_change(true, tx);
+                return true;
+            }
+            if ctrl_prev || ev.key == Key::Up {
+                tx.motion(rune::tok::motion::SNAPPY);
+                self.core.action_menu_select_prev();
+                self.after_core_change(true, tx);
+                return true;
+            }
             return match ev.key {
-                Key::Down => {
-                    tx.motion(rune::tok::motion::SNAPPY);
-                    self.core.action_menu_select_next();
-                    self.after_core_change(true, tx);
-                    true
-                }
-                Key::Up => {
-                    tx.motion(rune::tok::motion::SNAPPY);
-                    self.core.action_menu_select_prev();
-                    self.after_core_change(true, tx);
-                    true
-                }
                 Key::Enter => {
                     self.core.activate_action_menu_selection();
                     self.after_core_change(true, tx);
@@ -850,17 +903,50 @@ impl LauncherState {
             self.set_g3_ime("next_clean_input", G3Node::UserSwitchedIme, Vec::new());
         }
 
+        // ⌘1–⌘9 / ⌥1–⌥9 一键直达当前可视列表对应行
+        if let Some(slot) = quick_digit_slot(ev) {
+            let target = self.scroll_offset + slot;
+            if target < self.rows.len() {
+                self.core.select_index(target);
+                self.core.activate_selected();
+                self.after_core_change(true, tx);
+                return true;
+            }
+        }
+
+        // Ctrl+N/J 向下循环翻页，Ctrl+P/K 向上循环翻页
+        if ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && let Key::Text(t) = &ev.key
+        {
+            if t.eq_ignore_ascii_case("n") || t.eq_ignore_ascii_case("j") {
+                self.step_selection_wrap(true, tx);
+                return true;
+            }
+            if t.eq_ignore_ascii_case("p") || t.eq_ignore_ascii_case("k") {
+                self.step_selection_wrap(false, tx);
+                return true;
+            }
+        }
+
+        // 模块直接动作快捷键（⌘P 置顶 / ⌘⌫ 删除 / ⌘R 显示 / ⌘C 复制 / ⌘E 改别名 / ⌘⇧↵ 次级粘贴）
+        if let Some(sc) = key_event_to_action_shortcut(ev) {
+            let is_copy_with_text_sel = sc == ProtoShortcut::cmd(ProtoKey::Char('c'))
+                && self.query.anchor != self.query.focus;
+            if !is_copy_with_text_sel && self.core.activate_selected_shortcut(sc) {
+                self.after_core_change(true, tx);
+                return true;
+            }
+        }
+
         match &ev.key {
             Key::Down => {
-                tx.motion(rune::tok::motion::SNAPPY);
-                self.core.select_next();
-                self.after_core_change(true, tx);
+                self.step_selection_wrap(true, tx);
                 true
             }
             Key::Up => {
-                tx.motion(rune::tok::motion::SNAPPY);
-                self.core.select_prev();
-                self.after_core_change(true, tx);
+                self.step_selection_wrap(false, tx);
                 true
             }
             Key::Tab => {
@@ -900,6 +986,84 @@ impl LauncherState {
         }
     }
 
+    fn step_selection_wrap(&mut self, forward: bool, tx: &mut Tx) {
+        let len = self.rows.len();
+        if len == 0 {
+            return;
+        }
+        let prev_offset = self.scroll_offset;
+        match (forward, self.selected) {
+            (true, Some(cur)) if cur + 1 >= len => self.core.select_index(0),
+            (true, _) => self.core.select_next(),
+            (false, Some(0)) => self.core.select_index(len - 1),
+            (false, _) => self.core.select_prev(),
+        }
+        self.after_core_change(true, tx);
+        if self.scroll_offset == prev_offset {
+            tx.motion(rune::tok::motion::SNAPPY);
+        } else {
+            tx.settle();
+        }
+    }
+
+    /// 鼠标滚轮 / 触控板在结果列表上平滑滚动视窗（超出 `VISIBLE_ROWS` 时生效）。
+    pub fn handle_list_wheel(&mut self, dy: f32, tx: &mut Tx) -> bool {
+        if self.rows.len() <= VISIBLE_ROWS || !dy.is_finite() || dy == 0.0 {
+            return false;
+        }
+        self.wheel_accum += dy;
+        let threshold = 24.0;
+        let max_offset = self.rows.len().saturating_sub(VISIBLE_ROWS);
+        let prev = self.scroll_offset;
+        if self.wheel_accum <= -threshold {
+            let steps = ((-self.wheel_accum) / threshold) as usize;
+            self.wheel_accum += (steps as f32) * threshold;
+            self.scroll_offset = (self.scroll_offset + steps).min(max_offset);
+        } else if self.wheel_accum >= threshold {
+            let steps = (self.wheel_accum / threshold) as usize;
+            self.wheel_accum -= (steps as f32) * threshold;
+            self.scroll_offset = self.scroll_offset.saturating_sub(steps);
+        }
+        if self.scroll_offset != prev {
+            tx.settle();
+            let end = (self.scroll_offset + VISIBLE_ROWS).min(self.rows.len());
+            let icons: Vec<IconImage> = self.rows[self.scroll_offset..end]
+                .iter()
+                .filter_map(|r| {
+                    r.icon
+                        .as_ref()
+                        .map(|sakana_protocol::ResultIcon::Raster(img)| img.clone())
+                })
+                .collect();
+            for img in icons {
+                let _ = self.icon_cache.get_or_upload(&img);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 单击结果行：未选中行先切换选中以便预览（避免误关窗粘贴）；再次点击已选中行立即执行。
+    pub fn click_result_row(&mut self, index: usize, tx: &mut Tx) {
+        if !self.g2_node().allows_result_row_press() {
+            return;
+        }
+        if index >= self.rows.len() {
+            return;
+        }
+        if self.selected == Some(index) {
+            self.core.activate_selected();
+            self.after_core_change(true, tx);
+        } else {
+            let prev_offset = self.scroll_offset;
+            self.core.select_index(index);
+            self.after_core_change(true, tx);
+            if self.scroll_offset == prev_offset {
+                tx.motion(rune::tok::motion::SNAPPY);
+            }
+        }
+    }
+
     pub fn on_submit(&mut self, tx: &mut Tx) {
         if self.core.in_settings() {
             self.activate_selected_setting(tx);
@@ -923,17 +1087,7 @@ impl LauncherState {
         if let Some(s) = self.core.session()
             && index < s.results.len()
         {
-            // 先把选中项移动到点击行再激活
-            let current = s.selected.unwrap_or(0);
-            if index > current {
-                for _ in 0..(index - current) {
-                    self.core.select_next();
-                }
-            } else {
-                for _ in 0..(current - index) {
-                    self.core.select_prev();
-                }
-            }
+            self.core.select_index(index);
             self.core.activate_selected();
             self.after_core_change(true, tx);
         }
@@ -972,6 +1126,16 @@ impl LauncherState {
             }
             if let Some(hk) = key_event_to_hotkey(ev) {
                 self.capturing_hotkey = false;
+                let target_key = self
+                    .core
+                    .settings_model()
+                    .and_then(|m| {
+                        m.rows
+                            .get(m.selected)
+                            .filter(|r| matches!(r.kind, SettingKind::Hotkey))
+                            .map(|r| r.key.to_string())
+                    })
+                    .unwrap_or_else(|| KEY_HOTKEY.to_owned());
                 self.record_ui_g2(
                     G2Node::HotkeyCapture,
                     "commit_hotkey",
@@ -980,7 +1144,7 @@ impl LauncherState {
                 );
                 let _ = self
                     .core
-                    .apply_setting_from_ui(KEY_HOTKEY, SettingValue::Hotkey(hk));
+                    .apply_setting_from_ui(&target_key, SettingValue::Hotkey(hk));
                 self.after_core_change(true, tx);
             }
             return true;
@@ -1216,4 +1380,47 @@ pub(crate) fn key_event_to_hotkey(ev: &KeyEvent) -> Option<Hotkey> {
         return None;
     }
     Some(Hotkey { modifiers, key })
+}
+
+fn quick_digit_slot(ev: &KeyEvent) -> Option<usize> {
+    if !(ev.mods.cmd || ev.mods.alt) || ev.mods.ctrl || ev.mods.shift {
+        return None;
+    }
+    let ch = match &ev.key {
+        Key::Command(c) => *c,
+        Key::Text(t) if t.len() == 1 => t.chars().next()?,
+        _ => return None,
+    };
+    let d = ch.to_digit(10)?;
+    (1..=9).contains(&d).then(|| (d - 1) as usize)
+}
+
+fn key_event_to_action_shortcut(ev: &KeyEvent) -> Option<ProtoShortcut> {
+    if !(ev.mods.cmd || ev.mods.logo) || ev.mods.ctrl || ev.mods.alt {
+        return None;
+    }
+    let key = match &ev.key {
+        Key::Enter => ProtoKey::Enter,
+        Key::Backspace => ProtoKey::Backspace,
+        Key::Delete => ProtoKey::Delete,
+        Key::Command(c) if c.is_ascii_alphabetic() => ProtoKey::Char(c.to_ascii_lowercase()),
+        Key::Text(t) if t.chars().count() == 1 => {
+            let c = t.chars().next()?;
+            if c.is_ascii_alphabetic() {
+                ProtoKey::Char(c.to_ascii_lowercase())
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(ProtoShortcut {
+        modifiers: ProtoModifiers {
+            ctrl: false,
+            alt: false,
+            shift: ev.mods.shift,
+            super_key: true,
+        },
+        key,
+    })
 }

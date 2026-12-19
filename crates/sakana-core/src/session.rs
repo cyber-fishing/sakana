@@ -1,4 +1,5 @@
 use sakana_protocol::{ActionDescriptor, ActionId, ItemId, ModuleError, ModuleId, ModuleItem};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Session 标识。跨 session 的旧结果由它保证必死——
@@ -41,6 +42,12 @@ pub struct SessionState {
     pub active_module: ModuleId,
     /// session 内单调递增;输入每次变化 +1。
     pub generation: u64,
+    /// 本次 generation 参与并发查询的模块集合（非空默认搜索可包含全局混搜模块，其余仅 1 个）。
+    pub query_participants: Vec<ModuleId>,
+    /// 本次 generation 仍在途的模块集合。
+    pub pending_query_modules: HashSet<ModuleId>,
+    /// 本次 generation 各参与模块已返回的最新批次（用于确定性混排合并）。
+    pub merged_batches: HashMap<ModuleId, Vec<ModuleItem>>,
     pub results: Vec<ModuleItem>,
     pub selected: Option<usize>,
     pub error: Option<ModuleError>,
@@ -69,6 +76,9 @@ impl SessionState {
             raw_input: String::new(),
             active_module,
             generation: 0,
+            query_participants: Vec::new(),
+            pending_query_modules: HashSet::new(),
+            merged_batches: HashMap::new(),
             results: Vec::new(),
             selected: None,
             error: None,

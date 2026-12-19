@@ -14,6 +14,10 @@ pub fn set_dry_run_for_tests(enabled: bool) {
     DRY_RUN_FOR_TESTS.store(enabled, Ordering::Relaxed);
 }
 
+pub(crate) fn is_dry_run_for_tests() -> bool {
+    DRY_RUN_FOR_TESTS.load(Ordering::Relaxed)
+}
+
 fn sanitize_path_arg(path: &Path) -> Result<PathBuf, String> {
     let raw = path.as_os_str().to_string_lossy();
     if raw.is_empty() || raw.contains('\0') {

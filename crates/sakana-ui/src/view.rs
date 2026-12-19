@@ -4,8 +4,8 @@ use crate::state::{LauncherState, VISIBLE_ROWS};
 use crate::theme::Palette;
 use rune::tok::TextStyle;
 use rune::{
-    Color, Cx, El, KeyEvent, ScrollSpec, SurfaceFit, SystemMaterial, Tx, col, el, row, spacer,
-    text, text_input,
+    Color, Cx, El, KeyEvent, ScrollSpec, Span, SurfaceFit, SystemMaterial, Tx, WheelEvent, col, el,
+    row, spacer, text, text_input,
 };
 use sakana_core::{ActionMenuModel, InlinePromptModel, SettingsModel, SettingsRow};
 use sakana_protocol::{
@@ -55,13 +55,18 @@ pub fn launcher_view(s: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
 }
 
 fn search_view(s: &LauncherState, p: &Palette) -> El {
+    let search_disabled = s.g2_node() != sakana_core::G2Node::SearchInput;
     let search_input = text_input(&s.query, FONT_INPUT)
         .key("search-input")
         .label("搜索应用、剪贴板或收藏夹")
+        .disabled(search_disabled)
         .single_line()
         .grow(1.0)
         .color(p.text)
-        .placeholder("搜索应用 · c 剪贴板 · f 收藏夹 · x 扩展", p.text_muted)
+        .placeholder(
+            "搜索应用与 Chrome 书签 · c 剪贴板 · f 收藏夹 · x 扩展",
+            p.text_muted,
+        )
         .on_edit(|st: &mut LauncherState| &mut st.query)
         .on_input_key(|st: &mut LauncherState, ev: &KeyEvent, tx: &mut Tx| {
             st.handle_input_key(ev, tx)
@@ -180,21 +185,150 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
 
     let start = s.scroll_offset.min(s.rows.len());
     let end = (start + VISIBLE_ROWS).min(s.rows.len());
-    let mut list = col().key("results-list").padding(8.0).gap(3.0);
+    let highlight_query = active_highlight_term(s);
+    let mut list = col()
+        .key("results-list")
+        .min_h(0.0)
+        .padding(8.0)
+        .gap(3.0)
+        .on_wheel(|st: &mut LauncherState, ev: WheelEvent, tx: &mut Tx| {
+            st.handle_list_wheel(ev.dy, tx)
+        });
     for (rel_i, pres) in s.rows[start..end].iter().enumerate() {
         let abs_i = start + rel_i;
         let selected = s.selected == Some(abs_i);
-        list = list.child(result_row_view(s, abs_i, pres, selected, compact, p));
+        list = list.child(result_row_view(
+            s,
+            abs_i,
+            rel_i,
+            pres,
+            selected,
+            compact,
+            highlight_query,
+            p,
+        ));
     }
-    list
+    if s.rows.len() > VISIBLE_ROWS {
+        let total = s.rows.len() as f32;
+        let frac_top = (start as f32 / total).clamp(0.0, 0.85);
+        let frac_len = ((VISIBLE_ROWS as f32) / total).clamp(0.15, 1.0);
+        let track_h = 310.0;
+        let thumb_h = (track_h * frac_len).max(24.0);
+        let thumb_top =
+            (track_h - thumb_h) * (frac_top / (1.0 - frac_len).max(0.01)).clamp(0.0, 1.0);
+        let thumb = el()
+            .size(3.0, thumb_h)
+            .radius(2.0)
+            .fill(p.text_muted.alpha(0.45))
+            .pin(None, Some(8.0 + thumb_top), Some(3.0), None);
+        el().min_h(0.0).child(list.w_full().h_full()).child(thumb)
+    } else {
+        list
+    }
 }
 
+fn active_highlight_term(s: &LauncherState) -> &str {
+    let raw = s.query.text.trim();
+    if s.modal_badge.is_some() {
+        raw.split_once(char::is_whitespace)
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or("")
+    } else {
+        raw
+    }
+}
+
+fn compute_match_spans(query: &str, title: &str, accent: Color) -> Vec<Span> {
+    if query.is_empty() || title.is_empty() {
+        return Vec::new();
+    }
+    let char_bytes: Vec<(usize, usize, char)> = title
+        .char_indices()
+        .map(|(idx, ch)| {
+            let lc = if ch.is_ascii() {
+                ch.to_ascii_lowercase()
+            } else {
+                ch.to_lowercase().next().unwrap_or(ch)
+            };
+            (idx, idx + ch.len_utf8(), lc)
+        })
+        .collect();
+    if char_bytes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for tok in query.split_whitespace() {
+        if tok.starts_with('@') || tok.is_empty() {
+            continue;
+        }
+        let q_chars: Vec<char> = tok
+            .chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_lowercase().next().unwrap_or(c)
+                }
+            })
+            .collect();
+        if q_chars.is_empty() || q_chars.len() > char_bytes.len() {
+            continue;
+        }
+        // 优先匹配连续子串，高亮成一整段更清晰；否则回退到子序列逐字高亮。
+        let mut found_contiguous = false;
+        for start_ci in 0..=(char_bytes.len() - q_chars.len()) {
+            if (0..q_chars.len()).all(|k| char_bytes[start_ci + k].2 == q_chars[k]) {
+                let b_start = char_bytes[start_ci].0;
+                let b_end = char_bytes[start_ci + q_chars.len() - 1].1;
+                ranges.push((b_start, b_end));
+                found_contiguous = true;
+                break;
+            }
+        }
+        if !found_contiguous {
+            let mut qi = 0;
+            let mut sub = Vec::new();
+            for &(b_start, b_end, lc) in &char_bytes {
+                if qi < q_chars.len() && lc == q_chars[qi] {
+                    sub.push((b_start, b_end));
+                    qi += 1;
+                }
+            }
+            if qi == q_chars.len() {
+                ranges.extend(sub);
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(s, e)| Span::new(s, e).color(accent).weight(600.0))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn result_row_view(
     s: &LauncherState,
     index: usize,
+    visible_slot: usize,
     pres: &ResultPresentation,
     selected: bool,
     compact: bool,
+    highlight_query: &str,
     p: &Palette,
 ) -> El {
     let icon_box = match &pres.icon {
@@ -211,13 +345,17 @@ fn result_row_view(
         None => fallback_glyph_box(pres, selected, p),
     };
 
-    let mut text_col = col().grow(1.0).gap(2.0).child(
-        text(pres.title.as_ref())
-            .font(FONT_ROW_TITLE)
-            .color(p.text)
-            .single_line()
-            .truncate_fade(),
-    );
+    let mut title_el = text(pres.title.as_ref())
+        .font(FONT_ROW_TITLE)
+        .color(p.text)
+        .single_line()
+        .truncate_fade();
+    let hl_spans = compute_match_spans(highlight_query, pres.title.as_ref(), p.accent);
+    if !hl_spans.is_empty() {
+        title_el = title_el.spans(hl_spans);
+    }
+
+    let mut text_col = col().grow(1.0).min_w(0.0).gap(2.0).child(title_el);
 
     if let Some(sub) = &pres.subtitle {
         text_col = text_col.child(
@@ -254,22 +392,30 @@ fn result_row_view(
         .child(icon_box)
         .child(text_col)
         .on_press(move |st: &mut LauncherState, tx: &mut Tx| {
+            st.click_result_row(index, tx);
+        })
+        .on_double_press(move |st: &mut LauncherState, tx: &mut Tx| {
             st.select_and_activate_row(index, tx);
         });
 
     if !compact {
         for badge in pres.badges.iter().take(2) {
+            let is_running = badge.text.as_ref() == "运行中";
             r = r.child(
                 row()
                     .h(20.0)
                     .px(7.0)
                     .radius(5.0)
                     .center_y()
-                    .fill(p.badge_bg)
+                    .fill(if is_running { p.ok_bg } else { p.badge_bg })
                     .child(
                         text(badge.text.as_ref())
                             .font(FONT_META)
-                            .color(p.text_secondary),
+                            .color(if is_running {
+                                p.ok_text
+                            } else {
+                                p.text_secondary
+                            }),
                     ),
             );
         }
@@ -282,6 +428,13 @@ fn result_row_view(
         r = r.child(
             text(label)
                 .font(FONT_META)
+                .color(p.text_muted)
+                .single_line(),
+        );
+    } else if !compact && visible_slot < 9 {
+        r = r.child(
+            text(format!("⌘{}", visible_slot + 1))
+                .font(FONT_KEYCAP)
                 .color(p.text_muted)
                 .single_line(),
         );
@@ -649,6 +802,9 @@ fn footer_bar(s: &LauncherState, p: &Palette) -> El {
     } else {
         let count_hint = if s.rows.is_empty() {
             "sakana".to_string()
+        } else if s.rows.len() > VISIBLE_ROWS {
+            let cur = s.selected.map(|i| i + 1).unwrap_or(1);
+            format!("{cur}/{} 项 · 滚轮翻页", s.rows.len())
         } else {
             format!("{} 项", s.rows.len())
         };
