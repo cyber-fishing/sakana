@@ -59,3 +59,15 @@ pub fn trigger_paste_after_hide() {
             .ok();
     }
 }
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_macos_paste_stubs_are_safe_noops() {
+        assert!(!is_accessibility_trusted());
+        assert!(!has_full_disk_access());
+        trigger_paste_after_hide();
+    }
+}

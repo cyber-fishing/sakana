@@ -1,7 +1,12 @@
 {
   "dir:crates/sakana-core/src/": 91.0,
+  "dir:crates/sakana-macos/src/": 84.0,
   "dir:crates/sakana-module-app/src/": 85.0,
   "dir:crates/sakana-module-clipboard/src/": 85.0,
-  "dir:crates/sakana-ui/src/": 82.0,
-  "dir:crates/sakana-util-common/src/": 94.0
+  "dir:crates/sakana-module-ext/src/": 80.0,
+  "dir:crates/sakana-module-favorites/src/": 85.0,
+  "dir:crates/sakana-protocol/src/": 92.0,
+  "dir:crates/sakana-ui/src/": 86.0,
+  "dir:crates/sakana-util-common/src/": 95.0,
+  "dir:crates/sakana/src/": 58.0
 }

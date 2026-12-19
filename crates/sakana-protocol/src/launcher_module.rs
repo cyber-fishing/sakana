@@ -88,3 +88,79 @@ pub type QueryFuture = Pin<Box<dyn Future<Output = QueryResult> + Send>>;
 pub type QueryResult = Result<QueryResponse, ModuleError>;
 
 pub type ActivationFuture = Pin<Box<dyn Future<Output = ModuleOutcome> + Send>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::ModuleContext;
+    use crate::module::{ModuleDescriptor, ModuleId};
+    use crate::settings::{SettingsChangeSet, SettingsSchema};
+    use std::task::{Context, Poll, Waker};
+
+    struct DummyModule {
+        desc: ModuleDescriptor,
+    }
+
+    impl Module for DummyModule {
+        fn descriptor(&self) -> &ModuleDescriptor {
+            &self.desc
+        }
+        fn load(&mut self, _ctx: ModuleContext) -> Result<(), ModuleError> {
+            Ok(())
+        }
+        fn unload(&mut self) {}
+        fn settings_schema(&self) -> SettingsSchema {
+            Vec::new()
+        }
+        fn try_apply_settings(&mut self, _changes: SettingsChangeSet) -> Result<(), ModuleError> {
+            Ok(())
+        }
+    }
+
+    impl LauncherModule for DummyModule {
+        fn launcher_descriptor(&self) -> LauncherDescriptor {
+            LauncherDescriptor::default_module()
+        }
+        fn query(&mut self, _ctx: QueryContext) -> QueryFuture {
+            Box::pin(async { Ok(QueryResponse { items: Vec::new() }) })
+        }
+        fn present(&self, _item: &ModuleItem) -> ResultPresentation {
+            ResultPresentation::new("x")
+        }
+        fn actions(&self, _item: &ModuleItem) -> Vec<ActionDescriptor> {
+            Vec::new()
+        }
+        fn activate(&mut self, _item: &ModuleItem, _action: ActionId) -> ActivationFuture {
+            Box::pin(async { ModuleOutcome::keep_open_and_refresh() })
+        }
+    }
+
+    #[test]
+    fn descriptor_builders_and_default_submit_prompt() {
+        let def = LauncherDescriptor::default_module();
+        assert!(def.is_default && def.trigger.is_none() && !def.participate_in_global_search);
+
+        let trig = LauncherDescriptor::triggered("f", &["b"]).with_global_search();
+        assert_eq!(trig.trigger.as_deref(), Some("f"));
+        assert_eq!(trig.aliases, vec!["b".to_string()]);
+        assert!(!trig.is_default && trig.participate_in_global_search);
+
+        let mut m = DummyModule {
+            desc: ModuleDescriptor {
+                id: ModuleId::from_static("dummy"),
+                name: "Dummy",
+                version: "0.1.0",
+            },
+        };
+        let item = ModuleItem::new(crate::item::ItemId(1), ());
+        let mut fut = m.submit_prompt(&item, ActionId::PRIMARY, "hi".into());
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => assert!(matches!(
+                out.status,
+                crate::outcome::OutcomeStatus::Failed(ModuleError::InvalidState(_))
+            )),
+            other => panic!("expected InvalidState outcome, got {other:?}"),
+        }
+    }
+}

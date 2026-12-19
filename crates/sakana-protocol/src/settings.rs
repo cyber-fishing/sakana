@@ -90,3 +90,71 @@ pub enum ApplyPolicy {
 pub struct SettingsChangeSet {
     pub changes: Vec<(SettingKey, SettingValue)>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPTS: &[SettingOption] = &[
+        SettingOption {
+            value: "fast",
+            label: "快速",
+        },
+        SettingOption {
+            value: "full",
+            label: "完整",
+        },
+    ];
+
+    #[test]
+    fn validate_covers_all_kinds_and_errors() {
+        assert!(
+            SettingKind::Bool
+                .validate(&SettingValue::Bool(true))
+                .is_ok()
+        );
+        assert!(
+            SettingKind::String
+                .validate(&SettingValue::String("ok".into()))
+                .is_ok()
+        );
+        assert!(
+            SettingKind::Path
+                .validate(&SettingValue::Path(PathBuf::from("/tmp")))
+                .is_ok()
+        );
+        assert!(
+            SettingKind::Hotkey
+                .validate(&SettingValue::Hotkey(Hotkey::default()))
+                .is_ok()
+        );
+
+        let int_kind = SettingKind::Integer { min: 1, max: 10 };
+        assert!(int_kind.validate(&SettingValue::Integer(1)).is_ok());
+        assert!(int_kind.validate(&SettingValue::Integer(10)).is_ok());
+        assert!(
+            int_kind
+                .validate(&SettingValue::Integer(11))
+                .unwrap_err()
+                .contains("1–10")
+        );
+
+        let enum_kind = SettingKind::Enum(OPTS);
+        assert!(
+            enum_kind
+                .validate(&SettingValue::Enum("fast".into()))
+                .is_ok()
+        );
+        let err = enum_kind
+            .validate(&SettingValue::Enum("unknown".into()))
+            .unwrap_err();
+        assert!(err.contains("快速") && err.contains("完整"));
+
+        assert!(
+            SettingKind::Bool
+                .validate(&SettingValue::Integer(1))
+                .unwrap_err()
+                .contains("type mismatch")
+        );
+    }
+}

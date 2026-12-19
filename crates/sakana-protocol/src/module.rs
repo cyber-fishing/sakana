@@ -55,3 +55,19 @@ pub trait Module {
 
     fn try_apply_settings(&mut self, changes: SettingsChangeSet) -> Result<(), ModuleError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_id_conversions_and_display() {
+        let a = ModuleId::from_static("clipboard");
+        let b = ModuleId::from("clipboard");
+        let c = ModuleId::new("clipboard");
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(a.as_str(), "clipboard");
+        assert_eq!(a.to_string(), "clipboard");
+    }
+}
