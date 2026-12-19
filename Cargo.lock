@@ -1276,7 +1276,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sakana"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "dirs",
  "futures",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "sakana-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures",
  "sakana-protocol",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "sakana-macos"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "cc",
  "image",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "sakana-module-app"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "image",
  "sakana-macos",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "sakana-module-clipboard"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures",
  "image",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "sakana-module-ext"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures",
  "sakana-macos",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "sakana-module-favorites"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "dirs",
  "futures",
@@ -1365,11 +1365,11 @@ dependencies = [
 
 [[package]]
 name = "sakana-protocol"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "sakana-ui"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures",
  "rune",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "sakana-util-common"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pinyin",
  "sakana-protocol",
