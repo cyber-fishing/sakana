@@ -1,4 +1,7 @@
 {
   "dir:crates/sakana-core/src/": 91.0,
+  "dir:crates/sakana-module-app/src/": 85.0,
+  "dir:crates/sakana-module-clipboard/src/": 85.0,
+  "dir:crates/sakana-ui/src/": 82.0,
   "dir:crates/sakana-util-common/src/": 94.0
 }

@@ -18,26 +18,32 @@
 use futures::future::BoxFuture;
 use rune::a11y::Role;
 use rune::{App, AppSpec, Env, Ime, Key, KeyEvent, Mods, Runtime, WheelEvent};
+use sakana_core::state_graph::catalog;
 use sakana_core::state_graph::harness::{
     CoverageGuidedScheduler, DeterministicRng, shrink_minimal,
 };
 use sakana_core::{
-    Core, CoreConfig, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, HostEvent, KEY_FORCE_ENGLISH,
-    ModuleRegistry, TaskSpawner,
+    Core, CoreConfig, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, G4Node, G5Node, HostEvent,
+    KEY_FORCE_ENGLISH, ModuleRegistry, SubgraphId, TaskSpawner, TransitionOutcome,
 };
-use sakana_macos::pasteboard::{CapturedImagePayload, ClipboardCapture};
+use sakana_macos::ime::SavedInputSource;
+use sakana_macos::pasteboard::{self, CapturedImagePayload, ClipboardCapture};
 use sakana_module_app::AppModule;
-use sakana_module_clipboard::{ClipboardHandle, ClipboardModule};
+use sakana_module_clipboard::{ClipboardG4State, ClipboardHandle, ClipboardModule};
 use sakana_module_ext::ExtModule;
 use sakana_module_favorites::FavoritesModule;
 use sakana_protocol::{SettingValue, WakeWidget, WakeWidgetItem, WakeWidgetProvider};
 use sakana_ui::{LauncherState, WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// 进程级全局剪贴板隔离锁：普通全栈测试共享读锁并行执行，
+/// `l5_macos_native_bridge_headless_runtime_seam` 独占写锁避免并行测试刷新 `NSPasteboard` 或 250ms 静默窗。
+static PASTEBOARD_RWLOCK: RwLock<()> = RwLock::new(());
 
 struct TempDirGuard {
     path: PathBuf,
@@ -135,6 +141,71 @@ fn sample_png_bytes(r: u8, g: u8, b: u8) -> Vec<u8> {
     out
 }
 
+/// 缓存一张合法的 1024×1024（>1M 像素）纯色 PNG（仅 ~4 KiB，用于端到端演练 `--helper-image-thumb` 子进程）。
+fn large_1m_png_bytes() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let img = image::RgbaImage::from_pixel(1024, 1024, image::Rgba([36, 112, 224, 255]));
+        let mut out = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut out);
+        img.write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode 1024x1024 png");
+        out
+    })
+}
+
+type DeclaredEdgeTriple = (String, String, String);
+type DeclaredEdgeCatalog = BTreeMap<SubgraphId, BTreeSet<DeclaredEdgeTriple>>;
+
+/// 缓存 `catalog.rs` 权威声明边集合：`SubgraphId -> {(from, action, to)}`。
+fn declared_edge_catalog() -> &'static DeclaredEdgeCatalog {
+    static CATALOG: OnceLock<DeclaredEdgeCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for spec in catalog::all_specs() {
+            let set: BTreeSet<(String, String, String)> = spec
+                .edges
+                .into_iter()
+                .map(|e| (e.from, e.action, e.to))
+                .collect();
+            map.insert(spec.subgraph, set);
+        }
+        map
+    })
+}
+
+fn map_clipboard_g4(state: ClipboardG4State) -> G4Node {
+    match state {
+        ClipboardG4State::Idle => G4Node::Idle,
+        ClipboardG4State::ChangeDetected => G4Node::ChangeDetected,
+        ClipboardG4State::Capturing => G4Node::Capturing,
+        ClipboardG4State::ThumbSubprocess => G4Node::ThumbSubprocess,
+        ClipboardG4State::Trimmed => G4Node::Trimmed,
+    }
+}
+
+fn parse_g5_node(node_id: &str) -> Option<G5Node> {
+    match node_id {
+        "Dormant" => Some(G5Node::Dormant),
+        "QueryPending" => Some(G5Node::QueryPending),
+        "Activating" => Some(G5Node::Activating),
+        "StaleDiscarded" => Some(G5Node::StaleDiscarded),
+        "ScriptTimedOut" => Some(G5Node::ScriptTimedOut),
+        _ => None,
+    }
+}
+
+fn parse_g3_node(node_id: &str) -> Option<G3Node> {
+    match node_id {
+        "Restored" => Some(G3Node::Restored),
+        "ForcedEnglish" => Some(G3Node::ForcedEnglish),
+        "UserSwitchedIme" => Some(G3Node::UserSwitchedIme),
+        "ImeComposing" => Some(G3Node::ImeComposing),
+        "ImeCancelledDrain" => Some(G3Node::ImeCancelledDrain),
+        _ => None,
+    }
+}
+
 /// 构造包含真实 PNG 块的最小合法 `.icns` 文件。
 fn sample_icns_bytes() -> Vec<u8> {
     let png = sample_png_bytes(48, 128, 240);
@@ -203,6 +274,19 @@ fn seed_fixtures(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let fav_dir = storage_root.join("favorites");
     std::fs::create_dir_all(&fav_dir).unwrap();
     std::fs::write(
+        fav_dir.join("pinned.toml"),
+        r#"
+[[items]]
+id = "clip-txt-seedpin0001"
+kind = "snippet"
+title = "置顶模板片段"
+content = "置顶模板片段内容"
+alias = "pin1"
+pinned_at = 1700000000
+"#,
+    )
+    .unwrap();
+    std::fs::write(
         fav_dir.join("custom.toml"),
         r#"
 [[favorites]]
@@ -249,8 +333,12 @@ struct ShadowModel {
     seen_g1: BTreeSet<G1Node>,
     seen_g2: BTreeSet<G2Node>,
     seen_g3: BTreeSet<G3Node>,
+    seen_g4: BTreeSet<G4Node>,
+    seen_g5: BTreeSet<G5Node>,
     seen_g1_edges: BTreeSet<(G1Node, G1Node)>,
     seen_g2_edges: BTreeSet<(G2Node, G2Node)>,
+    hit_declared_edges: DeclaredEdgeCatalog,
+    last_trace_seq: u64,
     last_g1: Option<G1Node>,
     last_g2: Option<G2Node>,
     zombie_commits_blocked: usize,
@@ -263,7 +351,7 @@ struct ShadowModel {
     overlap_checks: usize,
 }
 
-/// 封闭、可序列化的 36 种聪明猴子操作字母表。
+/// 封闭、可序列化的 45 种聪明猴子操作字母表。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MonkeyOp {
     // G1 表面与模态切换
@@ -300,14 +388,20 @@ enum MonkeyOp {
     // G3 IME 与僵尸提交防线
     ImePreedit(u8),
     ImeCommit(u8),
+    ImeUserSwitch,
     ImeCancelAndZombieCommit,
-    // G4 剪贴板写入、内存回收与异步乱序
+    // G4 剪贴板写入、缩略图子进程、自写静默窗与内存回收
     InjectClipText(u8),
     InjectClipImage,
+    InjectClipLargeImageSubprocess,
+    InjectClipBadOrFallbackImage(u8),
+    ProbeClipboardSkipSame,
     InjectClipFiles,
     TriggerMemoryTrim,
+    // G5 异步乱序与陈旧激活竞态
     PumpAsyncInOrder,
     PumpAsyncOutOfOrder,
+    CancelInFlightActivation,
     // L4 故障、损坏文件与冷重启
     InjectCorruptFiles,
     ColdRestart,
@@ -315,7 +409,7 @@ enum MonkeyOp {
     RecoverToSafeBase,
 }
 
-const ALL_MONKEY_OPS: [MonkeyOp; 40] = [
+const ALL_MONKEY_OPS: [MonkeyOp; 45] = [
     MonkeyOp::OpenSession,
     MonkeyOp::OpenWithClipboard,
     MonkeyOp::OpenWithFavorites,
@@ -345,13 +439,18 @@ const ALL_MONKEY_OPS: [MonkeyOp; 40] = [
     MonkeyOp::SettingsHotkeyPress(0),
     MonkeyOp::ImePreedit(0),
     MonkeyOp::ImeCommit(0),
+    MonkeyOp::ImeUserSwitch,
     MonkeyOp::ImeCancelAndZombieCommit,
     MonkeyOp::InjectClipText(0),
     MonkeyOp::InjectClipImage,
+    MonkeyOp::InjectClipLargeImageSubprocess,
+    MonkeyOp::InjectClipBadOrFallbackImage(0),
+    MonkeyOp::ProbeClipboardSkipSame,
     MonkeyOp::InjectClipFiles,
     MonkeyOp::TriggerMemoryTrim,
     MonkeyOp::PumpAsyncInOrder,
     MonkeyOp::PumpAsyncOutOfOrder,
+    MonkeyOp::CancelInFlightActivation,
     MonkeyOp::InjectCorruptFiles,
     MonkeyOp::ColdRestart,
     MonkeyOp::ResizeAndFlipTheme(0),
@@ -369,6 +468,9 @@ fn materialize_op(base: MonkeyOp, rng: &mut DeterministicRng) -> MonkeyOp {
         MonkeyOp::ImePreedit(_) => MonkeyOp::ImePreedit(rng.next_usize(4) as u8),
         MonkeyOp::ImeCommit(_) => MonkeyOp::ImeCommit(rng.next_usize(4) as u8),
         MonkeyOp::InjectClipText(_) => MonkeyOp::InjectClipText(rng.next_usize(8) as u8),
+        MonkeyOp::InjectClipBadOrFallbackImage(_) => {
+            MonkeyOp::InjectClipBadOrFallbackImage(rng.next_usize(2) as u8)
+        }
         MonkeyOp::ResizeAndFlipTheme(_) => MonkeyOp::ResizeAndFlipTheme(rng.next_usize(6) as u8),
         other => other,
     }
@@ -383,6 +485,7 @@ struct LiveMonkeyEnv {
     clip_handle: ClipboardHandle,
     event_rx: futures::channel::mpsc::UnboundedReceiver<CoreEvent>,
     recorded_effects: Arc<Mutex<Vec<CoreEffect>>>,
+    paste_handoff_probes: Arc<AtomicUsize>,
     rt: Runtime<LauncherState>,
     vp: (f32, f32),
     scale: f32,
@@ -396,11 +499,13 @@ impl LiveMonkeyEnv {
         let tmp = TempDirGuard::new(prefix);
         let (storage_root, apps_root, fake_home) = seed_fixtures(tmp.path());
         let recorded_effects = Arc::new(Mutex::new(Vec::new()));
+        let paste_handoff_probes = Arc::new(AtomicUsize::new(0));
         let (rt, spawner, clip_handle, event_rx) = build_stack(
             &storage_root,
             &apps_root,
             &fake_home,
             Arc::clone(&recorded_effects),
+            Arc::clone(&paste_handoff_probes),
             true,
         );
         // 预先种入 3 条多模态剪贴板数据（文本 / 链接 / PNG 图片）
@@ -416,6 +521,8 @@ impl LiveMonkeyEnv {
             height: 4,
             byte_len,
         });
+        // 清空初始种子阶段产生的 G4 轨迹，让后续对账仅统计真实测试步
+        let _ = clip_handle.drain_g4_transitions();
 
         let mut env = Self {
             _tmp: tmp,
@@ -426,6 +533,7 @@ impl LiveMonkeyEnv {
             clip_handle,
             event_rx,
             recorded_effects,
+            paste_handoff_probes,
             rt,
             vp: (WINDOW_WIDTH, WINDOW_HEIGHT),
             scale: 2.0,
@@ -436,18 +544,92 @@ impl LiveMonkeyEnv {
         env
     }
 
+    fn harvest_transitions(&mut self, ctx: &str) {
+        let catalog = declared_edge_catalog();
+        for rec in self.rt.state.core.graph_trace().iter() {
+            if rec.seq <= self.shadow.last_trace_seq {
+                continue;
+            }
+            self.shadow.last_trace_seq = rec.seq;
+            if rec.outcome != TransitionOutcome::Allowed {
+                continue;
+            }
+            if rec.subgraph == SubgraphId::G5ExtAsyncTickets {
+                if let Some(n) = parse_g5_node(&rec.from_node) {
+                    self.shadow.seen_g5.insert(n);
+                }
+                if let Some(n) = parse_g5_node(&rec.to_node) {
+                    self.shadow.seen_g5.insert(n);
+                }
+            } else if rec.subgraph == SubgraphId::G3ImeLifecycle {
+                if let Some(n) = parse_g3_node(&rec.from_node) {
+                    self.shadow.seen_g3.insert(n);
+                }
+                if let Some(n) = parse_g3_node(&rec.to_node) {
+                    self.shadow.seen_g3.insert(n);
+                }
+            }
+            let triple = (
+                rec.from_node.clone(),
+                rec.action.clone(),
+                rec.to_node.clone(),
+            );
+            if catalog
+                .get(&rec.subgraph)
+                .is_some_and(|edges| edges.contains(&triple))
+            {
+                self.shadow
+                    .hit_declared_edges
+                    .entry(rec.subgraph)
+                    .or_default()
+                    .insert(triple);
+            }
+        }
+
+        let g4_catalog = catalog
+            .get(&SubgraphId::G4ClipboardMemory)
+            .expect("G4 catalog");
+        for tr in self.clip_handle.drain_g4_transitions() {
+            let from = map_clipboard_g4(tr.from);
+            let to = map_clipboard_g4(tr.to);
+            self.shadow.seen_g4.insert(from);
+            self.shadow.seen_g4.insert(to);
+            let triple = (
+                from.node_id().to_owned(),
+                tr.action.to_owned(),
+                to.node_id().to_owned(),
+            );
+            assert!(
+                g4_catalog.contains(&triple),
+                "{ctx}: undeclared G4 runtime edge emitted: {triple:?}"
+            );
+            self.shadow
+                .hit_declared_edges
+                .entry(SubgraphId::G4ClipboardMemory)
+                .or_default()
+                .insert(triple);
+        }
+        self.shadow
+            .seen_g4
+            .insert(map_clipboard_g4(self.clip_handle.g4_state()));
+        self.shadow.seen_g5.insert(self.rt.state.core.g5_node());
+    }
+
     fn cold_restart(&mut self) {
+        self.harvest_transitions("before_cold_restart");
         let (rt, spawner, clip_handle, event_rx) = build_stack(
             &self.storage_root,
             &self.apps_root,
             &self.fake_home,
             Arc::clone(&self.recorded_effects),
+            Arc::clone(&self.paste_handoff_probes),
             self.dark,
         );
         self.rt = rt;
         self.spawner = spawner;
         self.clip_handle = clip_handle;
         self.event_rx = event_rx;
+        self.shadow.last_trace_seq = 0;
         self.vp = (WINDOW_WIDTH, WINDOW_HEIGHT);
         self.scale = 2.0;
         self.shadow.cold_restarts += 1;
@@ -473,10 +655,12 @@ impl LiveMonkeyEnv {
         let srow = s.settings_model().map(|m| m.selected).unwrap_or(0);
         let arow = s.action_menu_model().map(|m| m.selected).unwrap_or(0);
         format!(
-            "{}|{}|{}|rows={}|sel={}|prev={}|pend={}|srow={}|arow={}",
+            "{}|{}|{}|{}|{}|rows={}|sel={}|prev={}|pend={}|srow={}|arow={}",
             s.g1_node().node_id(),
             s.g2_node().node_id(),
             s.g3_node().node_id(),
+            self.clip_handle.g4_state().node_id(),
+            s.core.g5_node().node_id(),
             s.rows.len().min(3),
             u8::from(s.selected.is_some()),
             u8::from(
@@ -496,7 +680,8 @@ impl LiveMonkeyEnv {
         u8::from(s.g1_node() != G1Node::Hidden)
             + u8::from(s.g2_node() != G2Node::Inactive)
             + u8::from(s.g3_node() != G3Node::Restored)
-            + u8::from(self.spawner.pending_len() > 0)
+            + u8::from(self.clip_handle.g4_state() != ClipboardG4State::Idle)
+            + u8::from(s.core.g5_node() != G5Node::Dormant || self.spawner.pending_len() > 0)
             + u8::from(
                 matches!(
                     s.g2_node(),
@@ -790,6 +975,9 @@ impl LiveMonkeyEnv {
                 };
                 self.rt.ime(Ime::Commit(text.into()));
             }
+            MonkeyOp::ImeUserSwitch => {
+                self.rt.ime(Ime::Select(0..0));
+            }
             MonkeyOp::ImeCancelAndZombieCommit => {
                 if self.rt.state.g1_node().is_search()
                     && self.rt.state.g2_node() == G2Node::SearchInput
@@ -798,6 +986,11 @@ impl LiveMonkeyEnv {
                     let before_g1 = self.rt.state.g1_node();
                     self.rt
                         .ime(Ime::Preedit("zhongwen".into(), Some((0, 8)), Vec::new()));
+                    self.rt.frame(1.0 / 60.0);
+                    assert_eq!(self.rt.state.g3_node(), G3Node::ImeComposing);
+                    // 组合中继续更新预编辑串，覆盖 ImeComposing --(ime_preedit_update)--> ImeComposing
+                    self.rt
+                        .ime(Ime::Preedit("zhongwenzu".into(), Some((0, 10)), Vec::new()));
                     self.rt.frame(1.0 / 60.0);
                     assert_eq!(self.rt.state.g3_node(), G3Node::ImeComposing);
                     // 1) 组合期间按 Esc 不得误关窗口也不得清空已有查询
@@ -846,6 +1039,59 @@ impl LiveMonkeyEnv {
                     byte_len,
                 });
             }
+            MonkeyOp::InjectClipLargeImageSubprocess => {
+                let stage = self.storage_root.join(format!(
+                    "stage-large-{}.png",
+                    DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                let bytes = large_1m_png_bytes();
+                if std::fs::write(&stage, bytes).is_ok() {
+                    let _ = self.clip_handle.record_capture(ClipboardCapture::Image {
+                        payload: CapturedImagePayload::StagedFile(stage),
+                        width: 1024,
+                        height: 1024,
+                        byte_len: bytes.len(),
+                    });
+                }
+            }
+            MonkeyOp::InjectClipBadOrFallbackImage(v) => {
+                if v % 2 == 0 {
+                    // 损坏图片字节 -> G4 Capturing --(capture_failed)--> Idle
+                    let _ = self.clip_handle.record_capture(ClipboardCapture::Image {
+                        payload: CapturedImagePayload::InMemory(b"not-a-png".to_vec()),
+                        width: 4,
+                        height: 4,
+                        byte_len: 9,
+                    });
+                } else {
+                    // 子进程失败回退路径 -> G4 Capturing -> ThumbSubprocess --(thumb_timeout_or_error)--> Idle
+                    let stage = self.storage_root.join(format!(
+                        "stage-fallback-{}.png",
+                        DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    let bytes = large_1m_png_bytes();
+                    if std::fs::write(&stage, bytes).is_ok() {
+                        self.clip_handle.set_thumb_helper_exe(Some(PathBuf::from(
+                            "/nonexistent/sakana-helper",
+                        )));
+                        let _ = self.clip_handle.record_capture(ClipboardCapture::Image {
+                            payload: CapturedImagePayload::StagedFile(stage),
+                            width: 1024,
+                            height: 1024,
+                            byte_len: bytes.len(),
+                        });
+                        self.clip_handle
+                            .set_thumb_helper_exe(Some(PathBuf::from(env!(
+                                "CARGO_BIN_EXE_sakana"
+                            ))));
+                    }
+                }
+            }
+            MonkeyOp::ProbeClipboardSkipSame => {
+                // 触发真实 250ms 自写静默窗门控 -> G4 ChangeDetected --(skip_private_or_same)--> Idle
+                pasteboard::mark_self_write();
+                self.clip_handle.capture_if_changed();
+            }
             MonkeyOp::InjectClipFiles => {
                 let _ = self
                     .clip_handle
@@ -867,6 +1113,17 @@ impl LiveMonkeyEnv {
                 }
                 self.spawner.pump_reverse_order();
                 self.drain_core_rx();
+            }
+            MonkeyOp::CancelInFlightActivation => {
+                if self.rt.state.core.g5_node() == G5Node::Activating {
+                    // 激活尚在途时强行关闭会话再泵回执 -> G5 Activating --(activation_stale)--> StaleDiscarded
+                    self.rt.update(|s, tx| {
+                        s.core.close_session();
+                        s.after_core_change(true, tx);
+                    });
+                    self.spawner.pump_in_order();
+                    self.drain_core_rx();
+                }
             }
             MonkeyOp::InjectCorruptFiles => {
                 self.shadow.corrupt_injections += 1;
@@ -920,6 +1177,7 @@ impl LiveMonkeyEnv {
     }
 
     fn assert_live_invariants(&mut self, ctx: &str) {
+        self.harvest_transitions(ctx);
         let s = &self.rt.state;
         let g1 = s.g1_node();
         let g2 = s.g2_node();
@@ -1143,6 +1401,7 @@ fn build_stack(
     apps_root: &Path,
     fake_home: &Path,
     recorded_effects: Arc<Mutex<Vec<CoreEffect>>>,
+    paste_handoff_probes: Arc<AtomicUsize>,
     system_dark: bool,
 ) -> (
     Runtime<LauncherState>,
@@ -1153,6 +1412,7 @@ fn build_stack(
     let spawner = Arc::new(ChaosSpawner::default());
     let clip = ClipboardModule::new();
     let clip_handle = clip.handle();
+    clip_handle.set_thumb_helper_exe(Some(PathBuf::from(env!("CARGO_BIN_EXE_sakana"))));
     let mut reg = ModuleRegistry::new();
     reg.register(Box::new(AppModule::with_roots(vec![
         apps_root.to_path_buf(),
@@ -1182,7 +1442,26 @@ fn build_stack(
     let mut state = LauncherState::new(core);
     let clip_trim = clip_handle.clone();
     state.set_trim_hook(Box::new(move || clip_trim.trim_memory()));
-    state.set_effect_handler(Box::new(move |eff, _ctx, _tx| {
+    let saved_ime: RefCell<Option<SavedInputSource>> = RefCell::new(None);
+    state.set_effect_handler(Box::new(move |eff, eff_ctx, _tx| {
+        match eff {
+            CoreEffect::ShowLauncher => {
+                if eff_ctx.force_english && saved_ime.borrow().is_none() {
+                    *saved_ime.borrow_mut() = SavedInputSource::switch_to_english();
+                }
+            }
+            CoreEffect::HideLauncher => {
+                if let Some(prev) = saved_ime.borrow_mut().take() {
+                    prev.restore();
+                }
+            }
+            CoreEffect::PasteToPreviousApp => {
+                // 只查询真实 AX 权限桥接，不在测试机向用户前台窗注入真实 Cmd+V。
+                let _trusted = sakana_macos::paste::is_accessibility_trusted();
+                paste_handoff_probes.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
         recorded_effects.lock().unwrap().push(eff);
     }));
 
@@ -1237,6 +1516,49 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
     let g2 = s.g2_node();
     let has_rows = !s.rows.is_empty();
     let has_pending = env.spawner.pending_len() > 0;
+    let hit = |sg: SubgraphId, from: &str, act: &str, to: &str| -> bool {
+        env.shadow
+            .hit_declared_edges
+            .get(&sg)
+            .is_some_and(|set| set.contains(&(from.to_owned(), act.to_owned(), to.to_owned())))
+    };
+    let need_pin = !hit(
+        SubgraphId::G1SurfaceModal,
+        "SearchClipboard",
+        "toggle_pin_favorite",
+        "SearchClipboard",
+    );
+    let need_del = !hit(
+        SubgraphId::G1SurfaceModal,
+        "SearchClipboard",
+        "delete_clip_item",
+        "SearchClipboard",
+    );
+    let need_unpin = !hit(
+        SubgraphId::G1SurfaceModal,
+        "SearchFavorites",
+        "remove_pinned",
+        "SearchFavorites",
+    );
+    let need_prompt = !env.shadow.seen_g2.contains(&G2Node::InlinePromptOverlay)
+        || !hit(
+            SubgraphId::G2FocusOverlay,
+            "InlinePromptOverlay",
+            "prompt_submit",
+            "SearchInput",
+        )
+        || !hit(
+            SubgraphId::G2FocusOverlay,
+            "InlinePromptOverlay",
+            "prompt_cancel",
+            "SearchInput",
+        )
+        || !hit(
+            SubgraphId::G2FocusOverlay,
+            "InlinePromptOverlay",
+            "open_settings",
+            "SettingsNav",
+        );
 
     ALL_MONKEY_OPS
         .iter()
@@ -1255,8 +1577,13 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
             (
                 G1Node::Hidden,
                 _,
-                MonkeyOp::InjectClipText(_) | MonkeyOp::InjectClipImage | MonkeyOp::InjectClipFiles,
-            ) => 4,
+                MonkeyOp::InjectClipText(_)
+                | MonkeyOp::InjectClipImage
+                | MonkeyOp::InjectClipLargeImageSubprocess
+                | MonkeyOp::InjectClipBadOrFallbackImage(_)
+                | MonkeyOp::ProbeClipboardSkipSame
+                | MonkeyOp::InjectClipFiles,
+            ) => 5,
             (G1Node::Hidden, _, MonkeyOp::ColdRestart | MonkeyOp::InjectCorruptFiles) => 2,
             (G1Node::Hidden, _, _) => 1,
 
@@ -1266,7 +1593,27 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
                 G1Node::Settings,
                 G2Node::HotkeyCapture,
                 MonkeyOp::KeyEscape | MonkeyOp::KeyCmdComma | MonkeyOp::FocusLost,
-            ) => 6,
+            ) => 10,
+            (G1Node::Settings, G2Node::SettingsTextEdit, MonkeyOp::FocusLost)
+                if !hit(
+                    SubgraphId::G2FocusOverlay,
+                    "SettingsTextEdit",
+                    "deactivate",
+                    "Inactive",
+                ) =>
+            {
+                48
+            }
+            (G1Node::Settings, G2Node::SettingsTextEdit, MonkeyOp::KeyEscape)
+                if !hit(
+                    SubgraphId::G2FocusOverlay,
+                    "SettingsTextEdit",
+                    "cancel_inline_edit",
+                    "SettingsNav",
+                ) =>
+            {
+                48
+            }
             (
                 G1Node::Settings,
                 G2Node::SettingsTextEdit,
@@ -1276,7 +1623,7 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
                 | MonkeyOp::KeyEnter
                 | MonkeyOp::KeyEscape
                 | MonkeyOp::FocusLost,
-            ) => 16,
+            ) => 20,
             (G1Node::Settings, G2Node::SettingsNav, MonkeyOp::SettingsActivateRow)
                 if s.settings_model().is_some_and(|m| {
                     m.rows.get(m.selected).is_some_and(|r| {
@@ -1284,6 +1631,7 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
                             r.kind,
                             sakana_protocol::SettingKind::String
                                 | sakana_protocol::SettingKind::Integer { .. }
+                                | sakana_protocol::SettingKind::Path
                         )
                     })
                 }) =>
@@ -1313,41 +1661,100 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
             ) => 3,
             (G1Node::Settings, _, _) => 1,
 
-            // ActionMenuOverlay 态：集中火力攻击浮层隔离红线，并主动引导进入 InlinePromptOverlay
+            // ActionMenuOverlay 态：覆盖引导优先击中未访问的 收藏/删除/移出/行内别名浮层 边
             (_, G2Node::ActionMenuOverlay, MonkeyOp::KeyEnter)
                 if s.action_menu_model().is_some_and(|m| {
-                    m.rows
-                        .get(m.selected)
-                        .is_some_and(|r| r.label.contains("别名"))
+                    m.rows.get(m.selected).is_some_and(|r| {
+                        (need_prompt && r.label.contains("别名"))
+                            || (need_pin && r.label.contains("收藏"))
+                            || (need_del && r.label.contains("删除"))
+                            || (need_unpin && r.label.contains("移出"))
+                    })
                 }) =>
             {
-                64
+                72
             }
             (_, G2Node::ActionMenuOverlay, MonkeyOp::KeyDown)
-                if s.action_menu_model()
-                    .is_some_and(|m| m.rows.iter().any(|r| r.label.contains("别名"))) =>
+                if s.action_menu_model().is_some_and(|m| {
+                    m.rows.iter().skip(m.selected + 1).any(|r| {
+                        (need_prompt && r.label.contains("别名"))
+                            || (need_pin && r.label.contains("收藏"))
+                            || (need_del && r.label.contains("删除"))
+                            || (need_unpin && r.label.contains("移出"))
+                    })
+                }) =>
             {
-                48
+                56
             }
             (
                 _,
                 G2Node::ActionMenuOverlay,
                 MonkeyOp::ClickBackgroundRowProbe | MonkeyOp::PasteIntoRuntime(_),
             ) => 22,
-            (_, G2Node::ActionMenuOverlay, MonkeyOp::KeyDown) => 20,
+            (_, G2Node::ActionMenuOverlay, MonkeyOp::KeyDown) => 18,
             (
                 _,
                 G2Node::ActionMenuOverlay,
                 MonkeyOp::ClickActionMenuRow(_) | MonkeyOp::KeyEnter,
-            ) => 5,
+            ) => 8,
             (
                 _,
                 G2Node::ActionMenuOverlay,
                 MonkeyOp::TypeChar(_) | MonkeyOp::KeyUp | MonkeyOp::KeyEscape | MonkeyOp::KeyTab,
-            ) => 4,
+            ) => 5,
             (_, G2Node::ActionMenuOverlay, _) => 1,
 
-            // InlinePromptOverlay 态：集中压测单行输入浮层聚焦隔离、编辑、提交与取消
+            // InlinePromptOverlay 态：覆盖引导优先走完 编辑/提交/取消/切设置/失焦 全部出边
+            (_, G2Node::InlinePromptOverlay, MonkeyOp::TypeChar(_))
+                if !hit(
+                    SubgraphId::G2FocusOverlay,
+                    "InlinePromptOverlay",
+                    "prompt_edit",
+                    "InlinePromptOverlay",
+                ) =>
+            {
+                48
+            }
+            (_, G2Node::InlinePromptOverlay, MonkeyOp::KeyEnter)
+                if !hit(
+                    SubgraphId::G2FocusOverlay,
+                    "InlinePromptOverlay",
+                    "prompt_submit",
+                    "SearchInput",
+                ) =>
+            {
+                48
+            }
+            (_, G2Node::InlinePromptOverlay, MonkeyOp::KeyEscape)
+                if !hit(
+                    SubgraphId::G2FocusOverlay,
+                    "InlinePromptOverlay",
+                    "prompt_cancel",
+                    "SearchInput",
+                ) =>
+            {
+                48
+            }
+            (_, G2Node::InlinePromptOverlay, MonkeyOp::KeyCmdComma)
+                if !hit(
+                    SubgraphId::G2FocusOverlay,
+                    "InlinePromptOverlay",
+                    "open_settings",
+                    "SettingsNav",
+                ) =>
+            {
+                48
+            }
+            (_, G2Node::InlinePromptOverlay, MonkeyOp::FocusLost)
+                if !hit(
+                    SubgraphId::G2FocusOverlay,
+                    "InlinePromptOverlay",
+                    "deactivate",
+                    "Inactive",
+                ) =>
+            {
+                48
+            }
             (
                 _,
                 G2Node::InlinePromptOverlay,
@@ -1356,30 +1763,45 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
                 | MonkeyOp::TypeChar(_)
                 | MonkeyOp::Backspace
                 | MonkeyOp::KeyEnter
-                | MonkeyOp::KeyEscape,
+                | MonkeyOp::KeyEscape
+                | MonkeyOp::KeyCmdComma
+                | MonkeyOp::FocusLost,
             ) => 18,
             (
                 _,
                 G2Node::InlinePromptOverlay,
-                MonkeyOp::KeyTab
-                | MonkeyOp::KeyDown
-                | MonkeyOp::KeyUp
-                | MonkeyOp::FocusLost
-                | MonkeyOp::KeyCmdComma,
-            ) => 8,
+                MonkeyOp::KeyTab | MonkeyOp::KeyDown | MonkeyOp::KeyUp,
+            ) => 5,
             (_, G2Node::InlinePromptOverlay, _) => 1,
 
-            // SearchInput 态：有在途激活/查询时推动完成与乱序竞态；有结果时深入 Tab/预览/IME/点击
+            // SearchInput 态：有在途激活/查询时推动完成、乱序与陈旧取消竞态；有结果时深入 Tab/预览/IME/点击
+            (_, G2Node::SearchInput, MonkeyOp::CancelInFlightActivation)
+                if s.core.g5_node() == G5Node::Activating
+                    && !hit(
+                        SubgraphId::G5ExtAsyncTickets,
+                        "Activating",
+                        "activation_stale",
+                        "StaleDiscarded",
+                    ) =>
+            {
+                42
+            }
             (_, G2Node::SearchInput, MonkeyOp::PumpAsyncInOrder)
                 if s.core
                     .session()
                     .is_some_and(|sess| sess.activation_in_flight) =>
             {
-                80
+                90
             }
             (_, G2Node::SearchInput, MonkeyOp::PumpAsyncInOrder) if has_pending => 36,
             (_, G2Node::SearchInput, MonkeyOp::PumpAsyncOutOfOrder) if has_pending => 12,
-            (_, G2Node::SearchInput, MonkeyOp::KeyTab) if has_rows => 22,
+            (G1Node::SearchExt, G2Node::SearchInput, MonkeyOp::KeyEnter) if has_rows => 22,
+            (
+                G1Node::SearchClipboard | G1Node::SearchFavorites,
+                G2Node::SearchInput,
+                MonkeyOp::KeyTab,
+            ) if has_rows && (need_prompt || need_pin || need_del || need_unpin) => 52,
+            (_, G2Node::SearchInput, MonkeyOp::KeyTab) if has_rows => 28,
             (
                 _,
                 G2Node::SearchInput,
@@ -1393,6 +1815,7 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
                 G2Node::SearchInput,
                 MonkeyOp::ImePreedit(_)
                 | MonkeyOp::ImeCommit(_)
+                | MonkeyOp::ImeUserSwitch
                 | MonkeyOp::ImeCancelAndZombieCommit,
             ) => 7,
             (
@@ -1418,9 +1841,12 @@ fn state_aware_weights(env: &LiveMonkeyEnv) -> Vec<u64> {
                 G2Node::SearchInput,
                 MonkeyOp::InjectClipText(_)
                 | MonkeyOp::InjectClipImage
+                | MonkeyOp::InjectClipLargeImageSubprocess
+                | MonkeyOp::InjectClipBadOrFallbackImage(_)
+                | MonkeyOp::ProbeClipboardSkipSame
                 | MonkeyOp::InjectClipFiles
                 | MonkeyOp::TriggerMemoryTrim,
-            ) => 3,
+            ) => 4,
             _ => 2,
         })
         .collect()
@@ -1510,8 +1936,8 @@ fn run_smart_monkey_seed(seed: u64, steps: usize) -> ShadowModel {
         "seed={seed}: never tested ActionMenuOverlay adversarial probes"
     );
     eprintln!(
-        "[monkey seed={seed}] states={} edges={} depth={} g1={}/{} g2={}/{} g3={}/{} \
-         zombie_blocked={} overlay_paste={} overlay_click={} ooo={} corrupt={} restarts={} geom_audits={}",
+        "[monkey seed={seed}] states={} edges={} depth={} g1={}/{} g2={}/{} g3={}/{} g4={}/{} g5={}/{} \
+         decl_edges=({}/{}/{}/{}/{}) zombie_blocked={} overlay_paste={} overlay_click={} ooo={} corrupt={} restarts={} geom_audits={}",
         report.unique_states,
         report.unique_edges,
         report.max_compound_depth,
@@ -1521,6 +1947,30 @@ fn run_smart_monkey_seed(seed: u64, steps: usize) -> ShadowModel {
         G2Node::ALL.len(),
         env.shadow.seen_g3.len(),
         G3Node::ALL.len(),
+        env.shadow.seen_g4.len(),
+        G4Node::ALL.len(),
+        env.shadow.seen_g5.len(),
+        G5Node::ALL.len(),
+        env.shadow
+            .hit_declared_edges
+            .get(&SubgraphId::G1SurfaceModal)
+            .map_or(0, BTreeSet::len),
+        env.shadow
+            .hit_declared_edges
+            .get(&SubgraphId::G2FocusOverlay)
+            .map_or(0, BTreeSet::len),
+        env.shadow
+            .hit_declared_edges
+            .get(&SubgraphId::G3ImeLifecycle)
+            .map_or(0, BTreeSet::len),
+        env.shadow
+            .hit_declared_edges
+            .get(&SubgraphId::G4ClipboardMemory)
+            .map_or(0, BTreeSet::len),
+        env.shadow
+            .hit_declared_edges
+            .get(&SubgraphId::G5ExtAsyncTickets)
+            .map_or(0, BTreeSet::len),
         env.shadow.zombie_commits_blocked,
         env.shadow.overlay_paste_probes,
         env.shadow.overlay_row_click_probes,
@@ -1534,10 +1984,11 @@ fn run_smart_monkey_seed(seed: u64, steps: usize) -> ShadowModel {
 
 #[test]
 fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let steps: usize = std::env::var("SAKANA_MONKEY_STEPS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(500);
+        .unwrap_or(600);
 
     if let Ok(raw) = std::env::var("SAKANA_MONKEY_SEED")
         && let Ok(seed) = raw.parse::<u64>()
@@ -1549,6 +2000,9 @@ fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
     let mut union_g1 = BTreeSet::new();
     let mut union_g2 = BTreeSet::new();
     let mut union_g3 = BTreeSet::new();
+    let mut union_g4 = BTreeSet::new();
+    let mut union_g5 = BTreeSet::new();
+    let mut union_declared: DeclaredEdgeCatalog = BTreeMap::new();
     let mut total_overlay_paste = 0usize;
     let mut total_overlay_click = 0usize;
     let mut total_ooo = 0usize;
@@ -1562,6 +2016,11 @@ fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
         union_g1.extend(shadow.seen_g1);
         union_g2.extend(shadow.seen_g2);
         union_g3.extend(shadow.seen_g3);
+        union_g4.extend(shadow.seen_g4);
+        union_g5.extend(shadow.seen_g5);
+        for (sg, edges) in shadow.hit_declared_edges {
+            union_declared.entry(sg).or_default().extend(edges);
+        }
         union_g1_edges.extend(shadow.seen_g1_edges);
         union_g2_edges.extend(shadow.seen_g2_edges);
         total_overlay_paste += shadow.overlay_paste_probes;
@@ -1586,6 +2045,18 @@ fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
         G3Node::ALL.len(),
         "union G3 missed nodes: {union_g3:?}"
     );
+    assert_eq!(
+        union_g4.len(),
+        G4Node::ALL.len(),
+        "union G4 missed nodes: {union_g4:?}"
+    );
+    assert!(
+        union_g5.contains(&G5Node::Dormant)
+            && union_g5.contains(&G5Node::QueryPending)
+            && union_g5.contains(&G5Node::Activating)
+            && union_g5.contains(&G5Node::StaleDiscarded),
+        "union G5 missed core live nodes: {union_g5:?}"
+    );
     assert!(
         union_g1_edges.len() >= 18,
         "union G1 edge coverage too shallow ({}): {union_g1_edges:?}",
@@ -1595,6 +2066,75 @@ fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
         union_g2_edges.len() >= 14,
         "union G2 edge coverage too shallow ({}): {union_g2_edges:?}",
         union_g2_edges.len()
+    );
+
+    let catalog = declared_edge_catalog();
+    let mut total_hit = 0usize;
+    let mut total_decl = 0usize;
+    let mut summary_parts = Vec::new();
+    for sg in [
+        SubgraphId::G1SurfaceModal,
+        SubgraphId::G2FocusOverlay,
+        SubgraphId::G3ImeLifecycle,
+        SubgraphId::G4ClipboardMemory,
+        SubgraphId::G5ExtAsyncTickets,
+    ] {
+        let decl = &catalog[&sg];
+        let hit = union_declared.get(&sg).map_or(0, BTreeSet::len);
+        total_hit += hit;
+        total_decl += decl.len();
+        summary_parts.push(format!("{}:{hit}/{}", sg.code(), decl.len()));
+        let missed: Vec<_> = decl
+            .iter()
+            .filter(|e| !union_declared.get(&sg).is_some_and(|s| s.contains(*e)))
+            .collect();
+        if !missed.is_empty() {
+            eprintln!(
+                "[declared-edge-missed {}] ({}): {missed:?}",
+                sg.code(),
+                missed.len()
+            );
+        }
+    }
+    eprintln!(
+        "[declared-edge-summary] {} | TOTAL={total_hit}/{total_decl}",
+        summary_parts.join(" ")
+    );
+
+    let g1_decl_hit = union_declared
+        .get(&SubgraphId::G1SurfaceModal)
+        .map_or(0, BTreeSet::len);
+    let g2_decl_hit = union_declared
+        .get(&SubgraphId::G2FocusOverlay)
+        .map_or(0, BTreeSet::len);
+    let g3_decl_hit = union_declared
+        .get(&SubgraphId::G3ImeLifecycle)
+        .map_or(0, BTreeSet::len);
+    let g4_decl_hit = union_declared
+        .get(&SubgraphId::G4ClipboardMemory)
+        .map_or(0, BTreeSet::len);
+    let g5_decl_hit = union_declared
+        .get(&SubgraphId::G5ExtAsyncTickets)
+        .map_or(0, BTreeSet::len);
+    assert!(
+        g1_decl_hit >= 35,
+        "G1 declared-edge coverage too shallow: {g1_decl_hit}/41"
+    );
+    assert!(
+        g2_decl_hit >= 25,
+        "G2 declared-edge coverage too shallow: {g2_decl_hit}/32"
+    );
+    assert!(
+        g3_decl_hit >= 11,
+        "G3 declared-edge coverage too shallow: {g3_decl_hit}/13"
+    );
+    assert_eq!(
+        g4_decl_hit, 11,
+        "G4 declared-edge coverage must hit all 11/11 declared edges, got {g4_decl_hit}/11"
+    );
+    assert!(
+        g5_decl_hit >= 7,
+        "G5 declared-edge coverage too shallow in random walk: {g5_decl_hit}/9"
     );
     assert!(
         total_overlaps_checked > 0,
@@ -1606,6 +2146,7 @@ fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
 
 #[test]
 fn l4_targeted_cross_modal_stale_rows_and_settings_isolation() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("targeted-cross-modal");
     // 1. 打开应用搜索并完成查询，此时展示应用结果
     env.execute(MonkeyOp::OpenSession, "open app");
@@ -1650,6 +2191,7 @@ fn l4_targeted_cross_modal_stale_rows_and_settings_isolation() {
 
 #[test]
 fn l3_clipboard_favorites_sync_and_cold_restart_persistence() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("sync-cold-restart");
     // 1. 打开设置页关闭 force_english，验证持久化跨冷重启存活
     env.execute(MonkeyOp::OpenSettings, "open settings");
@@ -1685,6 +2227,7 @@ fn l3_clipboard_favorites_sync_and_cold_restart_persistence() {
 
 #[test]
 fn l3_inline_prompt_alias_edit_clear_and_bidirectional_sync() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("inline-prompt-alias");
     // 1. 打开剪贴板，置顶首条记录并打开“设置别名”行内输入浮层
     env.execute(MonkeyOp::OpenWithClipboard, "open clipboard");
@@ -1779,6 +2322,7 @@ fn l3_inline_prompt_alias_edit_clear_and_bidirectional_sync() {
 
 #[test]
 fn l4_corrupt_persistent_files_never_overwritten_on_live_writes() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("corrupt-non-overwrite");
     let settings_file = env.storage_root.join("settings.tsv");
     let pinned_file = env.storage_root.join("favorites/pinned.toml");
@@ -1823,6 +2367,7 @@ fn l4_corrupt_persistent_files_never_overwritten_on_live_writes() {
 
 #[test]
 fn l5_l0_script_timeout_recovery_keeps_launcher_usable() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("ext-timeout");
     std::fs::write(
         env.storage_root.join("extensions/slow.toml"),
@@ -1864,10 +2409,200 @@ timeout_ms = 200
         !env.rt.state.core.session().unwrap().activation_in_flight,
         "activation_in_flight must reset after script timeout"
     );
+    assert!(
+        env.shadow.seen_g5.contains(&G5Node::ScriptTimedOut),
+        "G5 ScriptTimedOut node must be recorded on timeout: {:?}",
+        env.shadow.seen_g5
+    );
+    let g5_edges = env
+        .shadow
+        .hit_declared_edges
+        .get(&SubgraphId::G5ExtAsyncTickets)
+        .expect("G5 edges recorded");
+    assert!(g5_edges.contains(&(
+        "Activating".into(),
+        "script_timeout".into(),
+        "ScriptTimedOut".into()
+    )));
+    assert!(g5_edges.contains(&(
+        "ScriptTimedOut".into(),
+        "return_dormant".into(),
+        "Dormant".into()
+    )));
 
     // 超时后立刻切回应用搜索仍完全正常
     env.execute(MonkeyOp::SetQuery(1), "recover search notes");
     env.execute(MonkeyOp::PumpAsyncInOrder, "pump notes after timeout");
     assert_eq!(env.rt.state.g1_node(), G1Node::SearchApp);
     assert!(!env.rt.state.rows.is_empty());
+}
+
+/// 生成 >=256 KiB 的高熵 PNG，用于验证 macOS ObjC `NSPasteboard` 大图流式直落盘（`StagedFile`）。
+#[cfg(target_os = "macos")]
+fn high_entropy_spill_png_bytes() -> Vec<u8> {
+    let mut img = image::RgbaImage::new(384, 384);
+    let mut rng = DeterministicRng::new(0x5A4A_B10B);
+    for px in img.pixels_mut() {
+        let v = rng.next_u64();
+        *px = image::Rgba([
+            (v & 0xff) as u8,
+            ((v >> 8) & 0xff) as u8,
+            ((v >> 16) & 0xff) as u8,
+            255,
+        ]);
+    }
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    img.write_to(&mut cursor, image::ImageFormat::Png)
+        .expect("encode high-entropy spill png");
+    assert!(
+        out.len() >= pasteboard::IMAGE_SPILL_THRESHOLD_BYTES,
+        "spill PNG must exceed 256 KiB threshold, got {}",
+        out.len()
+    );
+    out
+}
+
+#[test]
+fn l5_macos_native_bridge_headless_runtime_seam() {
+    let _pb_exclusive = PASTEBOARD_RWLOCK.write().unwrap_or_else(|e| e.into_inner());
+
+    let mut env = LiveMonkeyEnv::new("native-bridge-seam");
+
+    // 1. launch 安全校验（即使在 dry_run 下也必须严格拦截危险协议与非法路径）
+    assert!(sakana_macos::launch::open_url("javascript:alert(1)", None).is_err());
+    assert!(sakana_macos::launch::open_url("https://example.com\n--evil", None).is_err());
+    assert!(sakana_macos::launch::open_path(Path::new("")).is_err());
+    assert!(sakana_macos::launch::open_path(Path::new("a\0b")).is_err());
+    assert!(sakana_macos::launch::open_path(Path::new("-rf")).is_ok());
+
+    // 2. IME / AX / Malloc 原生桥接安全调用（不抢焦、不弹系统权限框、不发送真实 Cmd+V）
+    let saved_ime = SavedInputSource::switch_to_english();
+    if let Some(s) = saved_ime {
+        s.restore();
+    }
+    let _ax_trusted = sakana_macos::paste::is_accessibility_trusted();
+    assert!(!sakana_macos::malloc::should_reexec(true, false, false));
+
+    // 3. 250ms 自写静默窗门控（防止自身写回剪贴板触发回环捕获）
+    pasteboard::mark_self_write();
+    assert!(pasteboard::within_self_write_window());
+    env.clip_handle.capture_if_changed();
+    env.harvest_transitions("self_write_window_skip");
+    let g4_edges = env
+        .shadow
+        .hit_declared_edges
+        .get(&SubgraphId::G4ClipboardMemory)
+        .expect("G4 edges after skip");
+    assert!(g4_edges.contains(&(
+        "ChangeDetected".into(),
+        "skip_private_or_same".into(),
+        "Idle".into()
+    )));
+
+    // 4. 在无头 Rune Runtime 下跑真实剪贴板多模态写入 -> 捕获 -> 渲染 -> 粘贴回流接缝
+    #[cfg(target_os = "macos")]
+    {
+        let prev_text = match pasteboard::capture_snapshot(&env.storage_root.join("prev-stage")) {
+            Some(ClipboardCapture::Text(t)) => Some(t),
+            _ => None,
+        };
+        let wait_silence = || std::thread::sleep(std::time::Duration::from_millis(270));
+
+        // 4a. 文本（含中文与 Emoji）往返真实 NSPasteboard -> ClipboardHandle -> 无头 Rune 渲染
+        let token = format!("sakana-macos-seam-文本-🚀-{}", std::process::id());
+        let cc_before = pasteboard::change_count();
+        pasteboard::write_text(&token).expect("NSPasteboard write_text");
+        assert!(pasteboard::change_count() > cc_before);
+        assert!(!pasteboard::is_concealed());
+        wait_silence();
+        env.clip_handle.capture_if_changed();
+
+        env.rt.update(|s, tx| {
+            s.dispatch_core_event(
+                CoreEvent::Host(HostEvent::OpenWithInput(format!("c {token}"))),
+                tx,
+            );
+        });
+        env.execute(MonkeyOp::PumpAsyncInOrder, "query macos pasteboard text");
+        assert_eq!(env.rt.state.rows.len(), 1);
+        assert!(env.rt.state.rows[0].title.contains("sakana-macos-seam"));
+
+        // 4b. 小图 PNG 往返真实 NSPasteboard（NSImage/TIFFRepresentation -> InMemory 捕获）
+        let small_png = sample_png_bytes(16, 180, 240);
+        pasteboard::write_image_png_bytes(&small_png).expect("NSPasteboard write small PNG");
+        wait_silence();
+        env.clip_handle.capture_if_changed();
+
+        // 4c. >256 KiB 大图 PNG 往返真实 NSPasteboard（ObjC 直接流式落盘 StagedFile！）
+        let spill_png = high_entropy_spill_png_bytes();
+        pasteboard::write_image_png_bytes(&spill_png).expect("NSPasteboard write spill PNG");
+        wait_silence();
+        let stage_dir = env.storage_root.join("objc-spill-stage");
+        let captured = pasteboard::capture_snapshot(&stage_dir)
+            .expect("macOS NSPasteboard must capture >256KiB PNG");
+        match &captured {
+            ClipboardCapture::Image {
+                payload: CapturedImagePayload::StagedFile(p),
+                width,
+                height,
+                ..
+            } => {
+                assert!(p.exists(), "ObjC spill file must exist on disk");
+                assert_eq!((*width, *height), (384, 384));
+            }
+            other => panic!("expected ObjC StagedFile spill for >=256KiB PNG, got {other:?}"),
+        }
+        env.clip_handle
+            .record_capture(captured)
+            .expect("record spilled image");
+
+        // 4d. 文件列表往返真实 NSPasteboard
+        let sample_file = env.storage_root.join("pasteboard-sample.txt");
+        std::fs::write(&sample_file, "hello").unwrap();
+        let file_str = sample_file.to_string_lossy().into_owned();
+        pasteboard::write_files(std::slice::from_ref(&file_str)).expect("NSPasteboard write_files");
+        wait_silence();
+        env.clip_handle.capture_if_changed();
+
+        env.rt.update(|s, tx| {
+            s.dispatch_core_event(
+                CoreEvent::Host(HostEvent::OpenWithInput("c @file".into())),
+                tx,
+            );
+        });
+        env.execute(MonkeyOp::PumpAsyncInOrder, "query macos pasteboard files");
+        assert!(
+            env.rt
+                .state
+                .rows
+                .iter()
+                .any(|r| r.title.contains("pasteboard-sample.txt")),
+            "macOS NSPasteboard file URL capture must render in headless Rune Runtime"
+        );
+
+        // 4e. 真实 macOS /System/Applications 只读扫描验证
+        let sys_apps = sakana_macos::apps::discover_apps(&[PathBuf::from("/System/Applications")]);
+        assert!(
+            !sys_apps.is_empty(),
+            "/System/Applications scan should find macOS system apps"
+        );
+
+        if let Some(orig) = prev_text {
+            let _ = pasteboard::write_text(&orig);
+        }
+    }
+
+    // 5. 验证在无头 Runtime 下激活剪贴板条目的 PasteToPreviousApp 宿主回流接线
+    env.execute(MonkeyOp::OpenWithClipboard, "open clip for paste handoff");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump clip for paste handoff");
+    assert!(!env.rt.state.rows.is_empty());
+    let probes_before = env.paste_handoff_probes.load(Ordering::Relaxed);
+    env.execute(MonkeyOp::KeyEnter, "activate clip item");
+    env.execute(MonkeyOp::PumpAsyncInOrder, "pump clip paste handoff");
+    assert_eq!(env.rt.state.g1_node(), G1Node::Hidden);
+    assert!(
+        env.paste_handoff_probes.load(Ordering::Relaxed) > probes_before,
+        "PasteToPreviousApp native handoff hook must fire on clipboard activation"
+    );
 }

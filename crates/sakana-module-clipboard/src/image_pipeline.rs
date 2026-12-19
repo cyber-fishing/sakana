@@ -44,6 +44,14 @@ fn decode_bounded_image(encoded: &[u8]) -> Result<DynamicImage, String> {
     reader.decode().map_err(|e| format!("解码图片失败: {e}"))
 }
 
+/// 短命缩略图子进程执行结果（用于 G4 真实状态投影与边覆盖审计）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbHelperOutcome {
+    NotUsed,
+    Succeeded,
+    FallbackOrError,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedImage {
     pub content_hash: String,
@@ -53,6 +61,7 @@ pub struct PreparedImage {
     pub width: u32,
     pub height: u32,
     pub file_size: u64,
+    pub thumb_helper: ThumbHelperOutcome,
 }
 
 /// 在子进程入口被 `sakana --helper-image-thumb <src> <dst_img> <dst_preview> <dst_icon>` 调用。
@@ -78,7 +87,20 @@ pub fn prepare_captured_image(
     hint_width: u32,
     hint_height: u32,
 ) -> Result<PreparedImage, String> {
-    std::fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
+    prepare_captured_image_with_helper(media_dir, id, payload, hint_width, hint_height, None)
+        .map_err(|(_, e)| e)
+}
+
+/// 同 [`prepare_captured_image`]，支持显式指定 `--helper-image-thumb` 可执行文件并在错误时返回是否进入过子进程分支。
+pub fn prepare_captured_image_with_helper(
+    media_dir: &Path,
+    id: &str,
+    payload: CapturedImagePayload,
+    hint_width: u32,
+    hint_height: u32,
+    helper_exe: Option<&Path>,
+) -> Result<PreparedImage, (ThumbHelperOutcome, String)> {
+    std::fs::create_dir_all(media_dir).map_err(|e| (ThumbHelperOutcome::NotUsed, e.to_string()))?;
     let image_path = media_dir.join(format!("{id}.png"));
     let preview_path = media_dir.join(format!("{id}_preview.png"));
     let icon_path = media_dir.join(format!("{id}_icon.png"));
@@ -89,21 +111,33 @@ pub fn prepare_captured_image(
     };
 
     let content_hash = match (&source_path, &raw_opt) {
-        (Some(p), _) => sha256_file(p)?,
+        (Some(p), _) => sha256_file(p).map_err(|e| (ThumbHelperOutcome::NotUsed, e))?,
         (None, Some(b)) => sha256_bytes(b),
-        _ => return Err("空图片载荷".into()),
+        _ => return Err((ThumbHelperOutcome::NotUsed, "空图片载荷".into())),
     };
 
     let is_large = u64::from(hint_width) * u64::from(hint_height) >= LARGE_IMAGE_PIXELS;
+    let mut thumb_helper = ThumbHelperOutcome::NotUsed;
     let res = if is_large && let Some(stage_p) = &source_path {
-        run_subprocess_helper(stage_p, &image_path, &preview_path, &icon_path).or_else(|_| {
-            let bytes = std::fs::read(stage_p).map_err(|e| e.to_string())?;
-            write_image_variants(&bytes, &image_path, &preview_path, &icon_path)
-        })
+        match run_subprocess_helper(helper_exe, stage_p, &image_path, &preview_path, &icon_path) {
+            Ok(dims) => {
+                thumb_helper = ThumbHelperOutcome::Succeeded;
+                Ok(dims)
+            }
+            Err(_) => {
+                thumb_helper = ThumbHelperOutcome::FallbackOrError;
+                std::fs::read(stage_p)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        write_image_variants(&bytes, &image_path, &preview_path, &icon_path)
+                    })
+            }
+        }
     } else if let Some(bytes) = raw_opt {
         write_image_variants(&bytes, &image_path, &preview_path, &icon_path)
     } else if let Some(stage_p) = &source_path {
-        let bytes = std::fs::read(stage_p).map_err(|e| e.to_string())?;
+        let bytes =
+            std::fs::read(stage_p).map_err(|e| (ThumbHelperOutcome::NotUsed, e.to_string()))?;
         write_image_variants(&bytes, &image_path, &preview_path, &icon_path)
     } else {
         Err("空图片载荷".into())
@@ -113,7 +147,7 @@ pub fn prepare_captured_image(
         let _ = std::fs::remove_file(p);
     }
 
-    let (width, height, file_size) = res?;
+    let (width, height, file_size) = res.map_err(|e| (thumb_helper, e))?;
     Ok(PreparedImage {
         content_hash,
         image_path,
@@ -122,16 +156,21 @@ pub fn prepare_captured_image(
         width,
         height,
         file_size,
+        thumb_helper,
     })
 }
 
 fn run_subprocess_helper(
+    helper_exe: Option<&Path>,
     src: &Path,
     dst_img: &Path,
     dst_preview: &Path,
     dst_icon: &Path,
 ) -> Result<(u32, u32, u64), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = match helper_exe {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
     let mut child = Command::new(exe)
         .arg(HELPER_FLAG)
         .arg(src)
@@ -302,5 +341,87 @@ impl ThumbLru {
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_png(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(color));
+        let mut out = Vec::new();
+        let mut cursor = Cursor::new(&mut out);
+        img.write_to(&mut cursor, ImageFormat::Png).unwrap();
+        out
+    }
+
+    #[test]
+    fn image_thumb_helper_and_lru_eviction_work_deterministically() {
+        assert!(run_image_thumb_helper(&[]).is_err());
+
+        let dir = std::env::temp_dir().join(format!("sakana-img-pipe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("wide.png");
+        let dst_img = dir.join("img.png");
+        let dst_prev = dir.join("prev.png");
+        let dst_icon = dir.join("icon.png");
+        std::fs::write(&src, encode_png(480, 240, [10, 120, 220, 255])).unwrap();
+        run_image_thumb_helper(&[
+            src.to_string_lossy().into_owned(),
+            dst_img.to_string_lossy().into_owned(),
+            dst_prev.to_string_lossy().into_owned(),
+            dst_icon.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(dst_img.exists() && dst_prev.exists() && dst_icon.exists());
+
+        // 缩容 MEMORY_THUMB_CAP = 4 下的真实 LRU 淘汰
+        let mut lru = ThumbLru::default();
+        let mut paths = Vec::new();
+        for i in 0..5u8 {
+            let p = dir.join(format!("slot-{i}.png"));
+            std::fs::write(&p, encode_png(80, 80, [i * 40, 80, 160, 255])).unwrap();
+            paths.push(p);
+        }
+        for p in &paths[..4] {
+            assert!(lru.load_or_get(p, ICON_THUMB_SIZE).is_some());
+        }
+        // 刷新 slot-0 使其成为最新，插入 slot-4 应淘汰最久未用的 slot-1
+        assert!(lru.load_or_get(&paths[0], ICON_THUMB_SIZE).is_some());
+        assert!(lru.load_or_get(&paths[4], ICON_THUMB_SIZE).is_some());
+        assert_eq!(lru.map.len(), MEMORY_THUMB_CAP);
+        assert!(lru.map.contains_key(&paths[0]));
+        assert!(!lru.map.contains_key(&paths[1]));
+        lru.clear();
+        assert!(lru.map.is_empty());
+
+        // StagedFile 准备 + 损坏字节报错
+        let staged = dir.join("staged.png");
+        std::fs::write(&staged, encode_png(16, 16, [200, 40, 80, 255])).unwrap();
+        let prepared = prepare_captured_image(
+            &dir.join("media"),
+            "p1",
+            CapturedImagePayload::StagedFile(staged.clone()),
+            16,
+            16,
+        )
+        .unwrap();
+        assert_eq!((prepared.width, prepared.height), (16, 16));
+        assert!(!staged.exists());
+        assert!(
+            prepare_captured_image(
+                &dir.join("media"),
+                "bad",
+                CapturedImagePayload::InMemory(b"bad".to_vec()),
+                4,
+                4,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

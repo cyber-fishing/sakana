@@ -20,6 +20,9 @@
 // ---------------------------------------------------------------------------
 
 void *sakana_ime_switch_to_english(void) {
+    if (![NSThread isMainThread]) {
+        return NULL;
+    }
     TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
     if (current == NULL) {
         return NULL;
@@ -49,7 +52,9 @@ void sakana_ime_restore(void *saved_source) {
         return;
     }
     TISInputSourceRef src = (TISInputSourceRef)saved_source;
-    (void)TISSelectInputSource(src);
+    if ([NSThread isMainThread]) {
+        (void)TISSelectInputSource(src);
+    }
     CFRelease(src);
 }
 

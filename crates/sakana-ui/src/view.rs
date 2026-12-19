@@ -442,7 +442,7 @@ fn inline_prompt_overlay(s: &LauncherState, prompt: &InlinePromptModel, p: &Pale
         .grow(1.0)
         .color(p.text)
         .placeholder(prompt.placeholder.as_ref(), p.text_muted)
-        .on_edit(|st: &mut LauncherState| &mut st.prompt_edit)
+        .on_edit(|st: &mut LauncherState| st.prompt_edit_mut())
         .on_input_key(|st: &mut LauncherState, ev: &KeyEvent, tx: &mut Tx| {
             st.handle_input_key(ev, tx)
         })

@@ -52,6 +52,14 @@ def main() -> int:
             print(f"FAIL: --verify-state-graph missing [OK] {code}:\n{sg_out}", file=sys.stderr)
             return 1
 
+    bridge_out = subprocess.check_output([str(binary), "--verify-macos-bridge"], text=True).strip()
+    if not bridge_out.startswith("[OK] native-bridge:"):
+        print(f"FAIL: unexpected --verify-macos-bridge output: {bridge_out!r}", file=sys.stderr)
+        return 1
+    if sys.platform == "darwin" and "sys_apps=0" in bridge_out:
+        print(f"FAIL: macOS /System/Applications scan returned 0 apps: {bridge_out!r}", file=sys.stderr)
+        return 1
+
     with tempfile.TemporaryDirectory(prefix="sakana-smoke-") as tmp:
         tmp_dir = pathlib.Path(tmp)
         src = tmp_dir / "src.png"

@@ -10,7 +10,10 @@ pub mod db;
 pub mod image_pipeline;
 
 use db::{ClipKind, ClipRecord, ClipboardDb, now_millis};
-use image_pipeline::{ICON_THUMB_SIZE, PREVIEW_MAX_WIDTH, ThumbLru, prepare_captured_image};
+use image_pipeline::{
+    ICON_THUMB_SIZE, PREVIEW_MAX_WIDTH, ThumbHelperOutcome, ThumbLru,
+    prepare_captured_image_with_helper,
+};
 use sakana_macos::launch;
 use sakana_macos::pasteboard::{self, ClipboardCapture};
 use sakana_protocol::*;
@@ -19,10 +22,44 @@ use sakana_util_common::favorites_store::{
     retain_favorite_image, stable_content_id,
 };
 use sakana_util_common::{matcher, pinyin_index, url};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+const G4_TRACE_CAPACITY: usize = 128;
+
+/// 剪贴板 `G4` 真实生命周期状态投影（零依赖 `sakana-core`，与 `catalog.rs` 节点名一一对应）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClipboardG4State {
+    Idle,
+    ChangeDetected,
+    Capturing,
+    ThumbSubprocess,
+    Trimmed,
+}
+
+impl ClipboardG4State {
+    #[must_use]
+    pub const fn node_id(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::ChangeDetected => "ChangeDetected",
+            Self::Capturing => "Capturing",
+            Self::ThumbSubprocess => "ThumbSubprocess",
+            Self::Trimmed => "Trimmed",
+        }
+    }
+}
+
+/// 剪贴板 `G4` 真实运行时跃迁记录（供全栈猴子测试与 `catalog.rs` 逐边对账）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardG4Transition {
+    pub from: ClipboardG4State,
+    pub action: &'static str,
+    pub to: ClipboardG4State,
+}
 
 const SETTING_TEXT_DAYS: &str = "text_retention_days";
 const SETTING_IMAGE_DAYS: &str = "image_retention_days";
@@ -74,6 +111,21 @@ struct SharedState {
     thumbs: ThumbLru,
     last_pinned_rev: u64,
     last_pinned_mtime: Option<SystemTime>,
+    g4_state: ClipboardG4State,
+    g4_trace: VecDeque<ClipboardG4Transition>,
+    thumb_helper_exe: Option<PathBuf>,
+}
+
+impl SharedState {
+    fn transition_g4(&mut self, action: &'static str, to: ClipboardG4State) {
+        let from = self.g4_state;
+        if self.g4_trace.len() >= G4_TRACE_CAPACITY {
+            self.g4_trace.pop_front();
+        }
+        self.g4_trace
+            .push_back(ClipboardG4Transition { from, action, to });
+        self.g4_state = to;
+    }
 }
 
 /// 供编排层（Rune `App::on_clipboard_change` / 休眠钩子）安全调用的轻量句柄。
@@ -84,39 +136,78 @@ pub struct ClipboardHandle {
 }
 
 impl ClipboardHandle {
+    /// 读取当前剪贴板 `G4` 实时状态投影。
+    pub fn g4_state(&self) -> ClipboardG4State {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .g4_state
+    }
+
+    /// 取走并清空自上次采集以来记录的 `G4` 真实跃迁。
+    pub fn drain_g4_transitions(&self) -> Vec<ClipboardG4Transition> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.g4_trace.drain(..).collect()
+    }
+
+    /// 供集成/猴子测试显式指向 `sakana` 主二进制以端到端演练 `--helper-image-thumb` 子进程。
+    pub fn set_thumb_helper_exe(&self, exe: Option<PathBuf>) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.thumb_helper_exe = exe;
+    }
+
     /// 当 OS 剪贴板变更计数前进且不在自身写回静默窗内时，捕获并落盘一条记录。
     pub fn capture_if_changed(&self) {
+        let stage_dir = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.transition_g4("clipboard_changed", ClipboardG4State::ChangeDetected);
+            g.stage_dir.clone()
+        };
         if pasteboard::within_self_write_window() {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
             return;
         }
         let cc = pasteboard::change_count();
         if cc != 0 {
             let prev = self.last_change_count.swap(cc, Ordering::Relaxed);
             if prev == cc {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
                 return;
             }
         }
-        let stage_dir = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.stage_dir.clone()
-        };
         let Some(capture) = pasteboard::capture_snapshot(&stage_dir) else {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
             return;
         };
-        let _ = self.record_capture(capture);
+        let _ = self.record_capture_from_detected(capture);
     }
 
     /// 将一条已捕获的快照写入 SQLite 并按策略清理过期条目（单测可直接驱动）。
     pub fn record_capture(&self, capture: ClipboardCapture) -> Result<String, String> {
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.transition_g4("clipboard_changed", ClipboardG4State::ChangeDetected);
+        }
+        self.record_capture_from_detected(capture)
+    }
+
+    fn record_capture_from_detected(&self, capture: ClipboardCapture) -> Result<String, String> {
         let now = now_millis();
-        let (media_dir, cfg) = {
-            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (g.media_dir.clone(), g.config)
+        let (media_dir, cfg, helper_exe) = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.transition_g4("begin_capture", ClipboardG4State::Capturing);
+            (g.media_dir.clone(), g.config, g.thumb_helper_exe.clone())
         };
 
+        let mut thumb_helper_outcome = ThumbHelperOutcome::NotUsed;
         let rec = match capture {
             ClipboardCapture::Text(text) => {
                 if text.trim().is_empty() {
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.transition_g4("capture_failed", ClipboardG4State::Idle);
                     return Err("忽略纯空白文本".into());
                 }
                 let hash = image_pipeline::sha256_bytes(text.as_bytes());
@@ -140,6 +231,8 @@ impl ClipboardHandle {
             }
             ClipboardCapture::Files(paths) => {
                 if paths.is_empty() {
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.transition_g4("capture_failed", ClipboardG4State::Idle);
                     return Err("空文件列表".into());
                 }
                 let joined = paths.join("\n");
@@ -177,7 +270,33 @@ impl ClipboardHandle {
                 ..
             } => {
                 let tmp_id = format!("img-{now}");
-                let prepared = prepare_captured_image(&media_dir, &tmp_id, payload, width, height)?;
+                let prepared = match prepare_captured_image_with_helper(
+                    &media_dir,
+                    &tmp_id,
+                    payload,
+                    width,
+                    height,
+                    helper_exe.as_deref(),
+                ) {
+                    Ok(p) => p,
+                    Err((outcome, err)) => {
+                        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        match outcome {
+                            ThumbHelperOutcome::NotUsed => {
+                                g.transition_g4("capture_failed", ClipboardG4State::Idle);
+                            }
+                            ThumbHelperOutcome::Succeeded | ThumbHelperOutcome::FallbackOrError => {
+                                g.transition_g4(
+                                    "spawn_thumb_helper",
+                                    ClipboardG4State::ThumbSubprocess,
+                                );
+                                g.transition_g4("thumb_timeout_or_error", ClipboardG4State::Idle);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+                thumb_helper_outcome = prepared.thumb_helper;
                 let id = format!("clip-img-{}", &prepared.content_hash[..16]);
                 ClipRecord {
                     id,
@@ -204,11 +323,18 @@ impl ClipboardHandle {
             }
         };
 
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(db) = guard.db.as_ref() else {
+            guard.transition_g4("capture_failed", ClipboardG4State::Idle);
             return Err("剪贴板数据库未初始化".into());
         };
-        let (id, inserted) = db.upsert_dedup(&rec)?;
+        let (id, inserted) = match db.upsert_dedup(&rec) {
+            Ok(v) => v,
+            Err(e) => {
+                guard.transition_g4("capture_failed", ClipboardG4State::Idle);
+                return Err(e);
+            }
+        };
         if !inserted && rec.kind == ClipKind::Image {
             // 重复图片直接清掉刚生成的新临时产物。
             for p in [&rec.image_path, &rec.preview_path, &rec.icon_path]
@@ -224,6 +350,19 @@ impl ClipboardHandle {
         if let Ok(excess) = db.enforce_max_count(cfg.max_items) {
             remove_files(&excess.paths);
         }
+        match thumb_helper_outcome {
+            ThumbHelperOutcome::NotUsed => {
+                guard.transition_g4("commit_small_or_text", ClipboardG4State::Idle);
+            }
+            ThumbHelperOutcome::Succeeded => {
+                guard.transition_g4("spawn_thumb_helper", ClipboardG4State::ThumbSubprocess);
+                guard.transition_g4("thumb_done", ClipboardG4State::Idle);
+            }
+            ThumbHelperOutcome::FallbackOrError => {
+                guard.transition_g4("spawn_thumb_helper", ClipboardG4State::ThumbSubprocess);
+                guard.transition_g4("thumb_timeout_or_error", ClipboardG4State::Idle);
+            }
+        }
         Ok(id)
     }
 
@@ -233,6 +372,9 @@ impl ClipboardHandle {
         guard.thumbs.clear();
         if let Some(db) = guard.db.as_ref() {
             db.shrink_memory();
+        }
+        if guard.g4_state == ClipboardG4State::Idle {
+            guard.transition_g4("trim_memory", ClipboardG4State::Trimmed);
         }
     }
 }
@@ -253,6 +395,9 @@ impl ClipboardModule {
             thumbs: ThumbLru::default(),
             last_pinned_rev: 0,
             last_pinned_mtime: None,
+            g4_state: ClipboardG4State::Idle,
+            g4_trace: VecDeque::with_capacity(G4_TRACE_CAPACITY),
+            thumb_helper_exe: None,
         }));
         Self {
             descriptor: ModuleDescriptor {
@@ -562,6 +707,9 @@ impl LauncherModule for ClipboardModule {
             let tokens: Vec<String> = q_lower.split_whitespace().map(str::to_owned).collect();
             let (recent_rows, full_db_rows) = {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.g4_state == ClipboardG4State::Trimmed {
+                    guard.transition_g4("resume_idle", ClipboardG4State::Idle);
+                }
                 sync_pinned_changes_into_db(&mut guard);
                 let Some(db) = guard.db.as_ref() else {
                     return Ok(QueryResponse { items: Vec::new() });
@@ -920,6 +1068,7 @@ impl LauncherModule for ClipboardModule {
                             g.last_pinned_rev = favorites_store::pinned_revision();
                             g.last_pinned_mtime = file_mtime(&pinned_path(&fav_dir));
                             ModuleOutcome::keep_open_and_refresh()
+                                .with_trace_action("toggle_pin_favorite")
                         }
                         Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
                     }
@@ -959,6 +1108,7 @@ impl LauncherModule for ClipboardModule {
                             g.last_pinned_rev = favorites_store::pinned_revision();
                             g.last_pinned_mtime = file_mtime(&pinned_path(&fav_dir));
                             ModuleOutcome::keep_open_and_refresh()
+                                .with_trace_action("delete_clip_item")
                         }
                         Err(e) => ModuleOutcome::failed(ModuleError::Io(e)),
                     }

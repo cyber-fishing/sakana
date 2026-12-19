@@ -18,7 +18,7 @@ mod usage;
 pub use effects::CoreEffect;
 pub use event::{ActivationTicket, CoreEvent, HostEvent, QueryTicket};
 pub use registry::{ModuleRegistry, RegistryError};
-pub use session::{ActionMenuState, InlinePromptState, SessionId, SessionState};
+pub use session::{ActionMenuState, ActivationOrigin, InlinePromptState, SessionId, SessionState};
 pub use settings::{
     ApplyHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HOTKEY, KEY_START_ON_BOOT,
     NotifyDndMode, OpenPath, SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
@@ -256,6 +256,7 @@ impl Core {
             return;
         }
         let from = self.g1_node();
+        let from_g2 = self.g2_core_node();
         let id = SessionId(self.next_session_id);
         self.next_session_id += 1;
         let Some(default_module) = self.registry.default_module().cloned() else {
@@ -271,6 +272,13 @@ impl Core {
             self.g1_node(),
             vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
         );
+        self.record_g2(
+            "user",
+            from_g2,
+            "focus_search",
+            G2Node::SearchInput,
+            Vec::new(),
+        );
         self.effects.push(CoreEffect::ShowLauncher);
         self.effects.push(CoreEffect::FocusInput);
         // 空查询——打开后由 Module 决定空查询展示什么(usage Top Apps 等)。
@@ -279,10 +287,12 @@ impl Core {
 
     pub fn close_session(&mut self) {
         let from = self.g1_node();
+        let from_g2 = self.g2_core_node();
         if self.session.take().is_some() {
             self.visible = false;
             self.focused = false;
             self.record_g1("user", from, "close_or_blur", G1Node::Hidden, Vec::new());
+            self.record_g2("user", from_g2, "deactivate", G2Node::Inactive, Vec::new());
             self.effects.push(CoreEffect::HideLauncher);
         }
     }
@@ -352,45 +362,73 @@ impl Core {
     /// 打开并预填指定前缀（如托盘直达剪贴板 `"c "` 或收藏夹 `"f "`）。
     pub fn open_with_input(&mut self, prefix: String) {
         let from = self.g1_node();
+        let from_g2 = self.g2_core_node();
         let was_visible = self.visible;
-        self.settings_view = None;
-        if self.session.is_none() {
-            let id = SessionId(self.next_session_id);
-            self.next_session_id += 1;
+        let (target_module, query) = if prefix.is_empty() {
             let Some(default_module) = self.registry.default_module().cloned() else {
                 return;
             };
-            self.session = Some(SessionState::new(id, default_module));
+            (default_module, String::new())
+        } else {
+            self.route(&prefix)
+        };
+
+        self.settings_view = None;
+        if let Some(s) = self.session.as_mut() {
+            self.visible = true;
+            self.focused = true;
+            self.effects.push(CoreEffect::FocusInput);
+            if s.raw_input != prefix || s.active_module != target_module {
+                s.raw_input = prefix;
+                s.active_module = target_module.clone();
+                s.generation += 1;
+                s.results.clear();
+                s.selected = None;
+                s.error = None;
+                s.action_menu = None;
+                s.inline_prompt = None;
+            }
+        } else {
+            let id = SessionId(self.next_session_id);
+            self.next_session_id += 1;
+            let mut sess = SessionState::new(id, target_module.clone());
+            sess.raw_input = prefix;
+            self.session = Some(sess);
             self.visible = true;
             self.focused = true;
             if !was_visible {
                 self.effects.push(CoreEffect::ShowLauncher);
             }
             self.effects.push(CoreEffect::FocusInput);
-        } else {
-            self.visible = true;
-            self.focused = true;
-            self.effects.push(CoreEffect::FocusInput);
         }
-        if prefix.is_empty() {
-            self.record_g1(
+
+        let to = self.g1_node();
+        let g1_action = g1_transition_action(from, to);
+        self.record_g1(
+            "host",
+            from,
+            g1_action,
+            to,
+            vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+        );
+        if from_g2 == G2Node::Inactive {
+            self.record_g2(
                 "host",
-                from,
-                "open_session",
-                self.g1_node(),
-                vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+                from_g2,
+                "focus_search",
+                G2Node::SearchInput,
+                Vec::new(),
             );
-            self.run_query();
-        } else {
-            self.input_changed(prefix);
-            self.record_g1(
+        } else if from_g2 == G2Node::SettingsNav {
+            self.record_g2(
                 "host",
-                from,
-                "open_with_prefix",
-                self.g1_node(),
-                vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+                from_g2,
+                "switch_to_search",
+                G2Node::SearchInput,
+                Vec::new(),
             );
         }
+        self.run_query_with(target_module, query);
     }
 
     /// 第二实例请求 show / focus。
@@ -432,6 +470,7 @@ impl Core {
             return;
         }
         let from = self.g1_node();
+        let from_g2 = self.g2_core_node();
         self.session = None;
         self.settings_view = Some(SettingsViewState::default());
         if !self.visible {
@@ -446,6 +485,12 @@ impl Core {
             G1Node::Settings,
             vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
         );
+        let g2_action = if from_g2 == G2Node::Inactive {
+            "focus_settings"
+        } else {
+            "open_settings"
+        };
+        self.record_g2("user", from_g2, g2_action, G2Node::SettingsNav, Vec::new());
         self.effects.push(CoreEffect::FocusInput);
     }
 
@@ -458,6 +503,13 @@ impl Core {
                 G1Node::Settings,
                 "dismiss_settings",
                 G1Node::Hidden,
+                Vec::new(),
+            );
+            self.record_g2(
+                "user",
+                G2Node::SettingsNav,
+                "deactivate",
+                G2Node::Inactive,
                 Vec::new(),
             );
             self.effects.push(CoreEffect::HideLauncher);
@@ -478,12 +530,26 @@ impl Core {
         if let Some(view) = self.settings_view.as_mut() {
             let max = self.settings.row_count().saturating_sub(1);
             view.selected = (view.selected + 1).min(max);
+            self.record_g2(
+                "user",
+                G2Node::SettingsNav,
+                "settings_nav_or_toggle",
+                G2Node::SettingsNav,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S2Settings)],
+            );
         }
     }
 
     pub fn settings_select_prev(&mut self) {
         if let Some(view) = self.settings_view.as_mut() {
             view.selected = view.selected.saturating_sub(1);
+            self.record_g2(
+                "user",
+                G2Node::SettingsNav,
+                "settings_nav_or_toggle",
+                G2Node::SettingsNav,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S2Settings)],
+            );
         }
     }
 
@@ -507,7 +573,24 @@ impl Core {
         ) {
             return Err(reason.to_string());
         }
-        self.apply_setting(key, candidate)
+        let res = self.apply_setting(key, candidate);
+        if res.is_ok() {
+            self.record_g1(
+                "ui",
+                G1Node::Settings,
+                "apply_setting",
+                G1Node::Settings,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S2Settings)],
+            );
+            self.record_g2(
+                "ui",
+                G2Node::SettingsNav,
+                "settings_nav_or_toggle",
+                G2Node::SettingsNav,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S2Settings)],
+            );
+        }
+        res
     }
 
     /// UI 侧行内文本设置写入门控：仅在 `G1 == Settings` 下放行。
@@ -521,7 +604,17 @@ impl Core {
         ) {
             return Err(reason.to_string());
         }
-        self.apply_setting_text(key, text)
+        let res = self.apply_setting_text(key, text);
+        if res.is_ok() {
+            self.record_g1(
+                "ui",
+                G1Node::Settings,
+                "apply_setting",
+                G1Node::Settings,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S2Settings)],
+            );
+        }
+        res
     }
 
     /// UI 侧打开路径设置门控：仅在 `G1 == Settings` 下放行。
@@ -535,6 +628,16 @@ impl Core {
         ) {
             return Err(reason.to_string());
         }
+        self.record_g1(
+            "ui",
+            G1Node::Settings,
+            "open_setting_path",
+            G1Node::Settings,
+            vec![StoreOp::new(
+                StoreAccess::AsyncCommit,
+                StoreId::S6HostSystem,
+            )],
+        );
         self.open_setting_path(key)
     }
 
@@ -674,6 +777,7 @@ impl Core {
             return;
         }
         // route 读 settings(生效触发词,§128),先算再借 session。
+        let from_g1 = self.g1_node();
         let (module_id, query) = self.route(&input);
         {
             let s = self.session.as_mut().expect("checked above");
@@ -690,6 +794,22 @@ impl Core {
             s.action_menu = None;
             s.inline_prompt = None;
         }
+        let to_g1 = self.g1_node();
+        let g1_action = g1_transition_action(from_g1, to_g1);
+        self.record_g1(
+            "user",
+            from_g1,
+            g1_action,
+            to_g1,
+            vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+        );
+        self.record_g2(
+            "user",
+            G2Node::SearchInput,
+            "type_or_nav",
+            G2Node::SearchInput,
+            vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+        );
         self.run_query_with(module_id, query);
     }
 
@@ -750,6 +870,13 @@ impl Core {
             Some(i) => (i + 1).min(s.results.len() - 1),
             None => 0,
         });
+        self.record_g2(
+            "user",
+            G2Node::SearchInput,
+            "type_or_nav",
+            G2Node::SearchInput,
+            vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+        );
     }
 
     pub fn select_prev(&mut self) {
@@ -775,6 +902,13 @@ impl Core {
             Some(i) => i.saturating_sub(1),
             None => 0,
         });
+        self.record_g2(
+            "user",
+            G2Node::SearchInput,
+            "type_or_nav",
+            G2Node::SearchInput,
+            vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+        );
     }
 
     // ------------------------------------------------------------------
@@ -852,6 +986,13 @@ impl Core {
             return;
         };
         menu.selected = (menu.selected + 1).min(menu.actions.len().saturating_sub(1));
+        self.record_g2(
+            "user",
+            G2Node::ActionMenuOverlay,
+            "menu_nav",
+            G2Node::ActionMenuOverlay,
+            vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+        );
     }
 
     pub fn action_menu_select_prev(&mut self) {
@@ -859,6 +1000,13 @@ impl Core {
             return;
         };
         menu.selected = menu.selected.saturating_sub(1);
+        self.record_g2(
+            "user",
+            G2Node::ActionMenuOverlay,
+            "menu_nav",
+            G2Node::ActionMenuOverlay,
+            vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+        );
     }
 
     /// 菜单的 UI 行模型(Core 出模型,UI 只渲染,同设置页)。
@@ -941,20 +1089,16 @@ impl Core {
             return;
         };
         s.activation_in_flight = true;
+        s.activation_origin = ActivationOrigin::InlinePromptOverlay;
         s.pending_activation_item = Some((prompt.item.clone(), prompt.item_title.clone()));
-        self.graph_trace.record(TransitionEntry {
-            subgraph: SubgraphId::G2FocusOverlay,
-            actor: "user".to_owned(),
-            from_node: G2Node::InlinePromptOverlay.node_id().to_owned(),
-            action: "prompt_submit".to_owned(),
-            to_node: G2Node::SearchInput.node_id().to_owned(),
-            outcome: TransitionOutcome::Allowed,
-            effects: vec![
-                StoreOp::new(StoreAccess::Write, StoreId::S4Clipboard),
-                StoreOp::new(StoreAccess::Write, StoreId::S5Favorites),
-            ],
-        });
         let fut = module.submit_prompt(&prompt.item, prompt.submit_action, text);
+        self.record_g5(
+            "user",
+            G5Node::Dormant,
+            "dispatch_activate",
+            G5Node::Activating,
+            vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+        );
         let tx = self.event_tx.clone();
         self.spawner.spawn(Box::pin(async move {
             let outcome = fut.await;
@@ -1084,6 +1228,13 @@ impl Core {
         };
         // 创建 Future 必须 < 1 ms、不得触碰 IO;真正的执行在 executor 上。
         let fut = module.query(ctx);
+        self.record_g5(
+            &format!("module:{}", ticket.module_id),
+            G5Node::Dormant,
+            "dispatch_query",
+            G5Node::QueryPending,
+            vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+        );
         let tx = self.event_tx.clone();
         self.spawner.spawn(Box::pin(async move {
             let result = fut.await;
@@ -1103,7 +1254,7 @@ impl Core {
         {
             return;
         }
-        self.activate_with(ActionId::PRIMARY);
+        self.activate_with(ActionId::PRIMARY, ActivationOrigin::SearchInput);
     }
 
     /// Enter on 动作菜单:以菜单选中的 ActionId 激活当前选中项。
@@ -1118,10 +1269,10 @@ impl Core {
         let Some(action) = menu.actions.get(menu.selected).map(|a| a.id) else {
             return;
         };
-        self.activate_with(action);
+        self.activate_with(action, ActivationOrigin::ActionMenuOverlay);
     }
 
-    fn activate_with(&mut self, action: ActionId) {
+    fn activate_with(&mut self, action: ActionId, origin: ActivationOrigin) {
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -1144,8 +1295,16 @@ impl Core {
         };
         let item_title = module.present(&item).title;
         s.activation_in_flight = true;
+        s.activation_origin = origin;
         s.pending_activation_item = Some((item.clone(), item_title));
         let fut = module.activate(&item, action);
+        self.record_g5(
+            "user",
+            G5Node::Dormant,
+            "dispatch_activate",
+            G5Node::Activating,
+            vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+        );
         let tx = self.event_tx.clone();
         self.spawner.spawn(Box::pin(async move {
             let outcome = fut.await;
@@ -1179,7 +1338,22 @@ impl Core {
     }
 
     fn on_query_completed(&mut self, ticket: &QueryTicket, result: QueryResult) -> bool {
+        let actor = format!("module:{}", ticket.module_id);
         let Some(s) = self.session.as_mut() else {
+            self.record_g5(
+                &actor,
+                G5Node::QueryPending,
+                "discard_stale_ticket",
+                G5Node::StaleDiscarded,
+                Vec::new(),
+            );
+            self.record_g5(
+                &actor,
+                G5Node::StaleDiscarded,
+                "return_dormant",
+                G5Node::Dormant,
+                Vec::new(),
+            );
             return false;
         };
         // 四项全部匹配才接受。epoch 与 registry 当前值比较——
@@ -1190,15 +1364,20 @@ impl Core {
             || ticket.module_epoch != current_epoch
             || ticket.generation != s.generation
         {
-            self.graph_trace.record(TransitionEntry {
-                subgraph: SubgraphId::G5ExtAsyncTickets,
-                actor: format!("module:{}", ticket.module_id),
-                from_node: G5Node::QueryPending.node_id().to_owned(),
-                action: "discard_stale_ticket".to_owned(),
-                to_node: G5Node::StaleDiscarded.node_id().to_owned(),
-                outcome: TransitionOutcome::Denied("stale query ticket".to_owned()),
-                effects: Vec::new(),
-            });
+            self.record_g5(
+                &actor,
+                G5Node::QueryPending,
+                "discard_stale_ticket",
+                G5Node::StaleDiscarded,
+                Vec::new(),
+            );
+            self.record_g5(
+                &actor,
+                G5Node::StaleDiscarded,
+                "return_dormant",
+                G5Node::Dormant,
+                Vec::new(),
+            );
             return false;
         }
         match result {
@@ -1222,6 +1401,13 @@ impl Core {
         // 结果集在菜单/行内输入打开期间被替换:旧快照作废——关掉。
         s.action_menu = None;
         s.inline_prompt = None;
+        self.record_g5(
+            &actor,
+            G5Node::QueryPending,
+            "commit_fresh_query",
+            G5Node::Dormant,
+            vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+        );
         true
     }
 
@@ -1230,60 +1416,270 @@ impl Core {
         ticket: &ActivationTicket,
         outcome: ModuleOutcome,
     ) -> bool {
+        let actor = format!("module:{}", ticket.module_id);
         // usage 总是记录(激活真实发生过)。
         if let Some(req) = &outcome.usage {
             self.usage.record(&ticket.module_id, req);
         }
         // session 处置只对发起它的那个 session 生效。
         let Some(s) = self.session.as_mut() else {
+            self.record_g5(
+                &actor,
+                G5Node::Activating,
+                "activation_stale",
+                G5Node::StaleDiscarded,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S3Usage)],
+            );
+            self.record_g5(
+                &actor,
+                G5Node::StaleDiscarded,
+                "return_dormant",
+                G5Node::Dormant,
+                Vec::new(),
+            );
             return false;
         };
         if ticket.session_id != s.id {
+            self.record_g5(
+                &actor,
+                G5Node::Activating,
+                "activation_stale",
+                G5Node::StaleDiscarded,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S3Usage)],
+            );
+            self.record_g5(
+                &actor,
+                G5Node::StaleDiscarded,
+                "return_dormant",
+                G5Node::Dormant,
+                Vec::new(),
+            );
             return false;
         }
         s.activation_in_flight = false;
+        let origin = std::mem::take(&mut s.activation_origin);
         let pending_item = s.pending_activation_item.take();
         // epoch 失配(模块 reload 换过实例):处置是旧实例激活的意图,
         // 不落到当前实例上;flag 已复位、usage 已记录(§96 三元绑定)。
         let current_epoch = self.registry.epoch(&ticket.module_id).unwrap_or(u64::MAX);
         if ticket.module_epoch != current_epoch {
+            self.record_g5(
+                &actor,
+                G5Node::Activating,
+                "activation_stale",
+                G5Node::StaleDiscarded,
+                vec![StoreOp::new(StoreAccess::Write, StoreId::S3Usage)],
+            );
+            self.record_g5(
+                &actor,
+                G5Node::StaleDiscarded,
+                "return_dormant",
+                G5Node::Dormant,
+                Vec::new(),
+            );
             return true;
         }
+        let from_g1 = self.g1_node();
         match &outcome.status {
             OutcomeStatus::Success => {
+                self.record_g5(
+                    &actor,
+                    G5Node::Activating,
+                    "activation_ok",
+                    G5Node::Dormant,
+                    vec![
+                        StoreOp::new(StoreAccess::Write, StoreId::S3Usage),
+                        StoreOp::new(StoreAccess::AsyncCommit, StoreId::S6HostSystem),
+                    ],
+                );
                 if let Some(prompt) = outcome.prompt {
                     if let Some((item, item_title)) = pending_item {
-                        s.action_menu = None;
-                        s.inline_prompt = Some(InlinePromptState {
-                            item,
-                            item_title,
-                            title: prompt.title,
-                            placeholder: prompt.placeholder,
-                            initial_value: prompt.initial_value,
-                            submit_action: prompt.submit_action,
-                        });
-                        self.graph_trace.record(TransitionEntry {
-                            subgraph: SubgraphId::G2FocusOverlay,
-                            actor: format!("module:{}", ticket.module_id),
-                            from_node: G2Node::SearchInput.node_id().to_owned(),
-                            action: "open_inline_prompt".to_owned(),
-                            to_node: G2Node::InlinePromptOverlay.node_id().to_owned(),
-                            outcome: TransitionOutcome::Allowed,
-                            effects: vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
-                        });
+                        if let Some(s) = self.session.as_mut() {
+                            s.action_menu = None;
+                            s.inline_prompt = Some(InlinePromptState {
+                                item,
+                                item_title,
+                                title: prompt.title,
+                                placeholder: prompt.placeholder,
+                                initial_value: prompt.initial_value,
+                                submit_action: prompt.submit_action,
+                            });
+                        }
+                        match origin {
+                            ActivationOrigin::ActionMenuOverlay => {
+                                self.record_g2(
+                                    &actor,
+                                    G2Node::ActionMenuOverlay,
+                                    "menu_activate",
+                                    G2Node::InlinePromptOverlay,
+                                    vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+                                );
+                            }
+                            ActivationOrigin::SearchInput
+                            | ActivationOrigin::InlinePromptOverlay => {
+                                self.record_g2(
+                                    &actor,
+                                    G2Node::SearchInput,
+                                    "open_inline_prompt",
+                                    G2Node::InlinePromptOverlay,
+                                    vec![StoreOp::new(StoreAccess::Read, StoreId::S1Session)],
+                                );
+                            }
+                        }
                     }
                 } else if outcome.session == SessionDisposition::Close {
-                    self.close_session();
+                    if self.session.take().is_some() {
+                        self.visible = false;
+                        self.focused = false;
+                        let g1_action = g1_activate_close_action(from_g1);
+                        self.record_g1(
+                            &actor,
+                            from_g1,
+                            g1_action,
+                            G1Node::Hidden,
+                            vec![
+                                StoreOp::new(StoreAccess::Write, StoreId::S3Usage),
+                                StoreOp::new(StoreAccess::AsyncCommit, StoreId::S6HostSystem),
+                            ],
+                        );
+                        match origin {
+                            ActivationOrigin::ActionMenuOverlay => {
+                                self.record_g2(
+                                    &actor,
+                                    G2Node::ActionMenuOverlay,
+                                    "menu_activate",
+                                    G2Node::Inactive,
+                                    vec![StoreOp::new(
+                                        StoreAccess::AsyncCommit,
+                                        StoreId::S6HostSystem,
+                                    )],
+                                );
+                            }
+                            ActivationOrigin::InlinePromptOverlay => {
+                                self.record_g2(
+                                    &actor,
+                                    G2Node::InlinePromptOverlay,
+                                    "prompt_submit",
+                                    G2Node::Inactive,
+                                    vec![StoreOp::new(
+                                        StoreAccess::AsyncCommit,
+                                        StoreId::S6HostSystem,
+                                    )],
+                                );
+                            }
+                            ActivationOrigin::SearchInput => {
+                                self.record_g2(
+                                    &actor,
+                                    G2Node::SearchInput,
+                                    "deactivate",
+                                    G2Node::Inactive,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        self.effects.push(CoreEffect::HideLauncher);
+                    }
                     if outcome.post_close == PostCloseAction::Paste {
                         self.effects.push(CoreEffect::PasteToPreviousApp);
                     }
-                } else if outcome.refresh_query {
-                    self.run_query();
+                } else {
+                    if let Some(action) = outcome.trace_action {
+                        self.record_g1(&actor, from_g1, action, from_g1, Vec::new());
+                    }
+                    match origin {
+                        ActivationOrigin::ActionMenuOverlay => {
+                            self.record_g2(
+                                &actor,
+                                G2Node::ActionMenuOverlay,
+                                "menu_activate",
+                                G2Node::SearchInput,
+                                vec![StoreOp::new(
+                                    StoreAccess::AsyncCommit,
+                                    StoreId::S6HostSystem,
+                                )],
+                            );
+                        }
+                        ActivationOrigin::InlinePromptOverlay => {
+                            self.record_g2(
+                                &actor,
+                                G2Node::InlinePromptOverlay,
+                                "prompt_submit",
+                                G2Node::SearchInput,
+                                vec![
+                                    StoreOp::new(StoreAccess::Write, StoreId::S4Clipboard),
+                                    StoreOp::new(StoreAccess::Write, StoreId::S5Favorites),
+                                ],
+                            );
+                        }
+                        ActivationOrigin::SearchInput => {}
+                    }
+                    if outcome.refresh_query {
+                        self.run_query();
+                    }
                 }
             }
             OutcomeStatus::Failed(e) => {
+                let err_text = e.to_string();
+                let is_timeout =
+                    err_text.contains("超时") || err_text.to_ascii_lowercase().contains("timeout");
+                if is_timeout {
+                    self.record_g5(
+                        &actor,
+                        G5Node::Activating,
+                        "script_timeout",
+                        G5Node::ScriptTimedOut,
+                        vec![StoreOp::new(
+                            StoreAccess::AsyncCommit,
+                            StoreId::S6HostSystem,
+                        )],
+                    );
+                    self.record_g5(
+                        &actor,
+                        G5Node::ScriptTimedOut,
+                        "return_dormant",
+                        G5Node::Dormant,
+                        Vec::new(),
+                    );
+                } else {
+                    self.record_g5(
+                        &actor,
+                        G5Node::Activating,
+                        "activation_ok",
+                        G5Node::Dormant,
+                        vec![StoreOp::new(
+                            StoreAccess::AsyncCommit,
+                            StoreId::S6HostSystem,
+                        )],
+                    );
+                }
+                match origin {
+                    ActivationOrigin::ActionMenuOverlay => {
+                        self.record_g2(
+                            &actor,
+                            G2Node::ActionMenuOverlay,
+                            "menu_activate",
+                            G2Node::SearchInput,
+                            vec![StoreOp::new(
+                                StoreAccess::AsyncCommit,
+                                StoreId::S6HostSystem,
+                            )],
+                        );
+                    }
+                    ActivationOrigin::InlinePromptOverlay => {
+                        self.record_g2(
+                            &actor,
+                            G2Node::InlinePromptOverlay,
+                            "prompt_submit",
+                            G2Node::SearchInput,
+                            Vec::new(),
+                        );
+                    }
+                    ActivationOrigin::SearchInput => {}
+                }
                 // 失败默认 KeepOpen + 错误展示。
-                s.error = Some(e.clone());
+                if let Some(s) = self.session.as_mut() {
+                    s.error = Some(e.clone());
+                }
             }
         }
         true
@@ -1372,9 +1768,23 @@ impl Core {
         }
     }
 
+    /// 当前 `G5` 零常驻扩展与异步票据状态投影（真实运行时单源）。
+    pub fn g5_node(&self) -> G5Node {
+        match self.session.as_ref() {
+            Some(s) if s.activation_in_flight => G5Node::Activating,
+            Some(s) if s.results_pending => G5Node::QueryPending,
+            _ => G5Node::Dormant,
+        }
+    }
+
     /// 有界状态图跃迁轨迹只读视图。
     pub fn graph_trace(&self) -> &TransitionTrace {
         &self.graph_trace
+    }
+
+    /// 供 UI 层记录 `G2` 瞬态浮层与 `G3` IME 生命周期的真实跃迁（共享 128 槽有界轨迹环）。
+    pub fn record_transition(&mut self, entry: TransitionEntry) {
+        self.graph_trace.record(entry);
     }
 
     fn core_scope_ctx(&self) -> AccessScopeContext {
@@ -1402,6 +1812,44 @@ impl Core {
     ) {
         self.graph_trace.record(TransitionEntry {
             subgraph: SubgraphId::G1SurfaceModal,
+            actor: actor.to_owned(),
+            from_node: from.node_id().to_owned(),
+            action: action.to_owned(),
+            to_node: to.node_id().to_owned(),
+            outcome: TransitionOutcome::Allowed,
+            effects,
+        });
+    }
+
+    fn record_g2(
+        &mut self,
+        actor: &str,
+        from: G2Node,
+        action: &str,
+        to: G2Node,
+        effects: Vec<StoreOp>,
+    ) {
+        self.graph_trace.record(TransitionEntry {
+            subgraph: SubgraphId::G2FocusOverlay,
+            actor: actor.to_owned(),
+            from_node: from.node_id().to_owned(),
+            action: action.to_owned(),
+            to_node: to.node_id().to_owned(),
+            outcome: TransitionOutcome::Allowed,
+            effects,
+        });
+    }
+
+    fn record_g5(
+        &mut self,
+        actor: &str,
+        from: G5Node,
+        action: &str,
+        to: G5Node,
+        effects: Vec<StoreOp>,
+    ) {
+        self.graph_trace.record(TransitionEntry {
+            subgraph: SubgraphId::G5ExtAsyncTickets,
             actor: actor.to_owned(),
             from_node: from.node_id().to_owned(),
             action: action.to_owned(),
@@ -1453,6 +1901,34 @@ impl Core {
             .module_mut(&id)
             .ok_or_else(|| ModuleError::InvalidState(format!("module {id} vanished")))?
             .load(ctx)
+    }
+}
+
+fn g1_transition_action(from: G1Node, to: G1Node) -> &'static str {
+    match (from, to) {
+        (G1Node::Hidden | G1Node::Settings, G1Node::SearchApp) => "open_session",
+        (G1Node::Hidden | G1Node::Settings, G1Node::SearchClipboard) => "open_with_clipboard",
+        (G1Node::Hidden | G1Node::Settings, G1Node::SearchFavorites) => "open_with_favorites",
+        (G1Node::Hidden | G1Node::Settings, G1Node::SearchExt) => "open_with_ext",
+        (_, G1Node::Settings) => "open_settings",
+        (a, b) if a.is_search() && a == b => "edit_query",
+        (_, G1Node::SearchApp) => "switch_app",
+        (_, G1Node::SearchClipboard) => "switch_clipboard",
+        (_, G1Node::SearchFavorites) => "switch_favorites",
+        (_, G1Node::SearchExt) => "switch_ext",
+        (G1Node::Settings, G1Node::Hidden) => "dismiss_settings",
+        (_, G1Node::Hidden) => "close_or_blur",
+    }
+}
+
+fn g1_activate_close_action(from: G1Node) -> &'static str {
+    match from {
+        G1Node::SearchApp => "activate_app",
+        G1Node::SearchClipboard => "paste_or_copy",
+        G1Node::SearchFavorites => "activate_favorite",
+        G1Node::SearchExt => "invoke_ext",
+        G1Node::Settings => "dismiss_settings",
+        G1Node::Hidden => "close_or_blur",
     }
 }
 
