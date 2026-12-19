@@ -365,3 +365,75 @@ int sakana_send_cmd_v(void) {
     CFRelease(up);
     return 1;
 }
+
+// ---------------------------------------------------------------------------
+// 4. NSWorkspace 原生应用/文件图标提取（100% 兼容 Assets.car / Sequoia 图标）
+// ---------------------------------------------------------------------------
+
+int sakana_workspace_icon_png(
+    const char *file_path,
+    int target_px,
+    uint8_t **out_data,
+    size_t *out_len
+) {
+    if (file_path == NULL || target_px <= 0 || out_data == NULL || out_len == NULL) {
+        return 0;
+    }
+    *out_data = NULL;
+    *out_len = 0;
+
+    @autoreleasepool {
+        @try {
+            NSString *path = [NSString stringWithUTF8String:file_path];
+            if (path == nil || [path length] == 0) {
+                return 0;
+            }
+            NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
+            if (icon == nil) {
+                return 0;
+            }
+            int px = target_px > 512 ? 512 : target_px;
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:NULL
+                              pixelsWide:px
+                              pixelsHigh:px
+                           bitsPerSample:8
+                         samplesPerPixel:4
+                                hasAlpha:YES
+                                isPlanar:NO
+                          colorSpaceName:NSCalibratedRGBColorSpace
+                             bytesPerRow:0
+                            bitsPerPixel:0];
+            if (rep == nil) {
+                return 0;
+            }
+            rep.size = NSMakeSize((CGFloat)px, (CGFloat)px);
+            [NSGraphicsContext saveGraphicsState];
+            NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            [NSGraphicsContext setCurrentContext:ctx];
+            [ctx setImageInterpolation:NSImageInterpolationHigh];
+            [icon drawInRect:NSMakeRect(0, 0, (CGFloat)px, (CGFloat)px)
+                    fromRect:NSZeroRect
+                   operation:NSCompositingOperationSourceOver
+                    fraction:1.0];
+            [NSGraphicsContext restoreGraphicsState];
+
+            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            if (png == nil || [png length] == 0) {
+                return 0;
+            }
+            size_t len = [png length];
+            uint8_t *buf = (uint8_t *)malloc(len);
+            if (buf == NULL) {
+                return 0;
+            }
+            memcpy(buf, [png bytes], len);
+            *out_data = buf;
+            *out_len = len;
+            return 1;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
+    }
+}
