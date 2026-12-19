@@ -381,8 +381,8 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
                 value: SettingValue::Enum("paste".into()),
             },
             sakana_core::SettingsRow {
-                key: Arc::from("module.clipboard.retention_days"),
-                label: Arc::from("保留天数"),
+                key: Arc::from("module.clipboard.text_retention_days"),
+                label: Arc::from("文本保留天数"),
                 description: None,
                 kind: SettingKind::Integer { min: 1, max: 365 },
                 value: SettingValue::Integer(30),
@@ -721,9 +721,16 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
         )))
     }));
 
-    let mut rt = Runtime::new(
-        state,
-        crate::settings_window_view,
+    let mut rt = rune::App::new(rune::AppSpec {
+        on_key: Some(|s: &mut crate::SettingsWindowState, ev, tx| s.handle_key(ev, tx)),
+        ..rune::AppSpec::without_init(
+            "sakana-settings-test",
+            (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+            crate::settings_window_view,
+        )
+    })
+    .with_state(state)
+    .headless_runtime(
         (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
         Env {
             system_dark: true,
@@ -764,7 +771,7 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
         rt.state.diagnostics.clipboard_total,
         rt.state.diagnostics.clipboard_favorites
     );
-    click_key_sw(&mut rt, "sw-setting-module.clipboard.retention_days");
+    click_key_sw(&mut rt, "sw-setting-module.clipboard.text_retention_days");
     rt.frame(0.18);
     rt.state.inline_edit_mut().text = "bad-int".into();
     rt.update(|s, tx| {
@@ -862,6 +869,174 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
         cmd_w.mods.cmd = true;
         assert!(s.handle_key(&cmd_w, tx));
     });
+}
+
+#[test]
+fn headless_settings_async_pending_form_preservation_and_fav_focus_exclusivity() {
+    let mut state = crate::SettingsWindowState::new(
+        crate::SettingsWindowMode::Settings,
+        sample_settings_model(),
+        sample_diagnostics(true),
+    );
+    let pending_tickets: Arc<Mutex<Vec<(u64, crate::SettingsAction)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let pq = Arc::clone(&pending_tickets);
+    state.set_ticketed_action_handler(Box::new(move |ticket, act| {
+        pq.lock().unwrap().push((ticket, act));
+        Ok(crate::SettingsActionOutcome::Pending)
+    }));
+
+    let mut rt = rune::App::new(rune::AppSpec {
+        on_key: Some(|s: &mut crate::SettingsWindowState, ev, tx| s.handle_key(ev, tx)),
+        ..rune::AppSpec::without_init(
+            "sakana-settings-test",
+            (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+            crate::settings_window_view,
+        )
+    })
+    .with_state(state)
+    .headless_runtime(
+        (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // 1. 双窗异步 Pending 模式：行内编辑校验失败时必须保留编辑框与用户输入，成功回执后才关闭
+    click_key_sw(&mut rt, "sw-tab-clipboard");
+    rt.frame(0.05);
+    click_key_sw(&mut rt, "sw-setting-module.clipboard.text_retention_days");
+    rt.frame(0.08);
+    rt.state.inline_edit_mut().text = "not-an-int".into();
+    click_key_sw(&mut rt, "sw-edit-save");
+    rt.frame(0.1);
+    assert!(
+        rt.state.editing_setting.is_some(),
+        "Pending inline edit must stay open until async reply arrives"
+    );
+    let (bad_ticket, _) = pending_tickets.lock().unwrap().pop().expect("queued edit");
+    assert!(
+        rt.state
+            .apply_refresh_result_for_ticket(bad_ticket, Err("请输入 1–365 之间的整数".into()))
+    );
+    rt.frame(0.12);
+    assert_eq!(
+        rt.state
+            .editing_setting
+            .as_ref()
+            .map(|(_, e)| e.text.as_str()),
+        Some("not-an-int"),
+        "async validation Err must preserve user's typed text in inline edit box"
+    );
+    assert!(rt.state.error.is_some());
+
+    rt.state.inline_edit_mut().text = "90".into();
+    click_key_sw(&mut rt, "sw-edit-save");
+    let (ok_ticket, _) = pending_tickets
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("queued ok edit");
+    assert!(rt.state.apply_refresh_result_for_ticket(
+        ok_ticket,
+        Ok(crate::SettingsRefreshPayload {
+            model: sample_settings_model(),
+            diagnostics: sample_diagnostics(true),
+            notice: Some("设置已保存并生效".into()),
+        }),
+    ));
+    assert!(
+        rt.state.editing_setting.is_none(),
+        "async Ok reply must close inline edit box"
+    );
+
+    // 2. 自定义收藏 3 个输入框单光标互斥 + Esc 不得关闭设置窗 + Pending 失败保留表单
+    click_key_sw(&mut rt, "sw-tab-favorites");
+    rt.frame(0.15);
+    for key in [
+        "sw-fav-title",
+        "sw-fav-alias",
+        "sw-fav-target",
+        "sw-fav-title",
+    ] {
+        click_key_sw(&mut rt, key);
+        rt.frame(0.18);
+        let focused_cnt = usize::from(rt.state.fav_title.focused)
+            + usize::from(rt.state.fav_target.focused)
+            + usize::from(rt.state.fav_alias.focused);
+        assert_eq!(
+            focused_cnt, 1,
+            "clicking {key} must keep exactly one favorite input focused"
+        );
+    }
+
+    // 聚焦输入框时按 Esc：仅失焦（不关闭设置窗），保留已填草稿
+    rt.state.fav_title.text = "保留草稿".into();
+    rt.state.fav_target.text = "https://example.com".into();
+    rt.state.fav_alias.text = "draft".into();
+    rt.update(|s, tx| {
+        assert!(s.handle_key(&KeyEvent::from(Key::Escape), tx));
+    });
+    assert!(!rt.state.has_fav_input_focus());
+    assert_eq!(rt.state.fav_title.text, "保留草稿");
+
+    // 异步 Pending 提交失败时必须保留表单输入，成功后才清空
+    click_key_sw(&mut rt, "sw-fav-add");
+    assert_eq!(
+        rt.state.fav_title.text, "保留草稿",
+        "Pending favorite submit must preserve form while in flight"
+    );
+    let (fav_err_ticket, _) = pending_tickets.lock().unwrap().pop().expect("queued fav");
+    assert!(
+        rt.state
+            .apply_refresh_result_for_ticket(fav_err_ticket, Err("custom.toml 写入受阻".into()))
+    );
+    assert_eq!(rt.state.fav_title.text, "保留草稿");
+    assert_eq!(rt.state.fav_target.text, "https://example.com");
+    assert_eq!(rt.state.fav_alias.text, "draft");
+
+    // 按 Enter 从聚焦框再次提交并收到异步 Ok 回执 -> 表单清空
+    rt.frame(0.19);
+    click_key_sw(&mut rt, "sw-fav-target");
+    rt.frame(0.2);
+    assert!(
+        rt.state.fav_target.focused,
+        "sw-fav-target must be focused after click"
+    );
+    rt.key(KeyEvent::from(Key::Text("/x".into())));
+    rt.frame(0.01);
+    assert_eq!(rt.state.fav_target.text, "https://example.com/x");
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.01);
+    let (fav_ok_ticket, _) = pending_tickets
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("queued fav ok");
+    assert!(rt.state.apply_refresh_result_for_ticket(
+        fav_ok_ticket,
+        Ok(crate::SettingsRefreshPayload {
+            model: sample_settings_model(),
+            diagnostics: sample_diagnostics(true),
+            notice: Some("已添加到统一收藏夹".into()),
+        }),
+    ));
+    assert!(rt.state.fav_title.text.is_empty());
+    assert!(rt.state.fav_target.text.is_empty());
+    assert!(rt.state.fav_alias.text.is_empty());
+    assert!(!rt.state.has_fav_input_focus());
+
+    // 编辑现有收藏时按 Esc 取消编辑，而非关闭窗口
+    click_key_sw(&mut rt, "sw-fav-edit-0");
+    rt.frame(0.22);
+    assert!(rt.state.editing_custom_favorite.is_some());
+    rt.update(|s, tx| {
+        assert!(s.handle_key(&KeyEvent::from(Key::Escape), tx));
+    });
+    assert!(rt.state.editing_custom_favorite.is_none());
+    assert!(!rt.state.has_fav_input_focus());
 }
 
 #[test]

@@ -3595,106 +3595,138 @@ fn l5_settings_center_full_workflow_monkey() {
     let diag0 = build_dual_window_diag(&app_trim, &clip_handle, &fav_handle, &ext_handle, true);
     let mut sw_state = SettingsWindowState::new(SettingsWindowMode::Settings, model0, diag0);
 
-    let sc = Rc::clone(&shared_core);
-    let ah = app_trim.clone();
-    let ch = clip_handle.clone();
-    let fh = fav_handle.clone();
-    let eh = ext_handle.clone();
-    sw_state.set_action_handler(Box::new(move |action| {
-        let mut force_fav = false;
-        let notice = match action {
-            SettingsAction::ApplySetting { key, value } => {
-                sc.borrow_mut().apply_setting(&key, value)?;
-                Some("已保存".into())
-            }
-            SettingsAction::ApplySettingText { key, text } => {
-                sc.borrow_mut().apply_setting_text(&key, &text)?;
-                Some("已保存".into())
-            }
-            SettingsAction::RescanApps => {
-                let _ = ah.rescan_now();
-                Some("已重扫应用".into())
-            }
-            SettingsAction::RescanFavorites | SettingsAction::RefreshDiagnostics => {
-                force_fav = true;
-                Some("已刷新".into())
-            }
-            SettingsAction::ClearClipboardNonFavorites => {
-                let _ = ch.clear_non_favorites()?;
-                Some("已清理非收藏".into())
-            }
-            SettingsAction::AddCustomFavorite(draft) => {
-                let fav_dir = fh.fav_dir();
-                favorites_store::upsert_custom(
-                    &fav_dir,
-                    CustomFavorite {
-                        title: draft.title,
-                        kind: match draft.kind {
-                            CustomFavKind::Url => FavoriteKind::Url,
-                            CustomFavKind::Path => FavoriteKind::Path,
-                            CustomFavKind::Snippet => FavoriteKind::Snippet,
-                        },
-                        target: draft.target,
-                        alias: (!draft.alias.is_empty()).then_some(draft.alias),
-                        browser: None,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                force_fav = true;
-                Some("已添加收藏".into())
-            }
-            SettingsAction::UpdateCustomFavorite {
-                old_title,
-                old_target,
-                draft,
-            } => {
-                let fav_dir = fh.fav_dir();
-                favorites_store::replace_custom(
-                    &fav_dir,
-                    &old_title,
-                    &old_target,
-                    CustomFavorite {
-                        title: draft.title,
-                        kind: match draft.kind {
-                            CustomFavKind::Url => FavoriteKind::Url,
-                            CustomFavKind::Path => FavoriteKind::Path,
-                            CustomFavKind::Snippet => FavoriteKind::Snippet,
-                        },
-                        target: draft.target,
-                        alias: (!draft.alias.is_empty()).then_some(draft.alias),
-                        browser: None,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                force_fav = true;
-                Some("已更新收藏".into())
-            }
-            SettingsAction::RemoveCustomFavorite { title, target } => {
-                let fav_dir = fh.fav_dir();
-                favorites_store::remove_custom(&fav_dir, &title, &target)
-                    .map_err(|e| e.to_string())?;
-                force_fav = true;
-                Some("已删除收藏".into())
-            }
-            SettingsAction::CompleteOnboarding { .. } => {
-                sc.borrow_mut().set_onboarding_completed(true);
-                None
-            }
-            SettingsAction::SetHotkeyCapture(_)
-            | SettingsAction::OpenSettingPath { .. }
-            | SettingsAction::OpenAccessibilitySettings
-            | SettingsAction::OpenFullDiskAccessSettings => None,
+    // 使用与真实双窗宿主（main.rs）完全一致的票据化异步 Pending 队列，覆盖异步回执与乱序栅栏。
+    type PendingReply = (u64, Result<SettingsRefreshPayload, String>);
+    let action_queue: Arc<Mutex<VecDeque<(u64, SettingsAction)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let reply_queue: Arc<Mutex<VecDeque<PendingReply>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let aq_for_sw = Arc::clone(&action_queue);
+    sw_state.set_ticketed_action_handler(Box::new(move |ticket, action| {
+        if !matches!(action, SettingsAction::SetHotkeyCapture(_)) {
+            aq_for_sw.lock().unwrap().push_back((ticket, action));
+        }
+        Ok(SettingsActionOutcome::Pending)
+    }));
+
+    let run_one_action = |fail_fav_write: bool| -> bool {
+        let Some((ticket, action)) = action_queue.lock().unwrap().pop_front() else {
+            return false;
         };
-        let model = sc.borrow().settings_snapshot();
-        let diagnostics = build_dual_window_diag(&ah, &ch, &fh, &eh, force_fav);
-        Ok(SettingsActionOutcome::Applied(Box::new(
-            SettingsRefreshPayload {
+        let res: Result<SettingsRefreshPayload, String> = (|| {
+            let mut force_fav = false;
+            let notice = match action {
+                SettingsAction::ApplySetting { key, value } => {
+                    shared_core.borrow_mut().apply_setting(&key, value)?;
+                    Some("已保存".into())
+                }
+                SettingsAction::ApplySettingText { key, text } => {
+                    shared_core.borrow_mut().apply_setting_text(&key, &text)?;
+                    Some("已保存".into())
+                }
+                SettingsAction::RescanApps => {
+                    let _ = app_trim.rescan_now();
+                    Some("已重扫应用".into())
+                }
+                SettingsAction::RescanFavorites | SettingsAction::RefreshDiagnostics => {
+                    force_fav = true;
+                    Some("已刷新".into())
+                }
+                SettingsAction::ClearClipboardNonFavorites => {
+                    let _ = clip_handle.clear_non_favorites()?;
+                    Some("已清理非收藏".into())
+                }
+                SettingsAction::AddCustomFavorite(draft) => {
+                    if fail_fav_write {
+                        return Err("模拟自定义收藏写入失败".into());
+                    }
+                    let fav_dir = fav_handle.fav_dir();
+                    favorites_store::upsert_custom(
+                        &fav_dir,
+                        CustomFavorite {
+                            title: draft.title,
+                            kind: match draft.kind {
+                                CustomFavKind::Url => FavoriteKind::Url,
+                                CustomFavKind::Path => FavoriteKind::Path,
+                                CustomFavKind::Snippet => FavoriteKind::Snippet,
+                            },
+                            target: draft.target,
+                            alias: (!draft.alias.is_empty()).then_some(draft.alias),
+                            browser: None,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    force_fav = true;
+                    Some("已添加收藏".into())
+                }
+                SettingsAction::UpdateCustomFavorite {
+                    old_title,
+                    old_target,
+                    draft,
+                } => {
+                    if fail_fav_write {
+                        return Err("模拟自定义收藏更新失败".into());
+                    }
+                    let fav_dir = fav_handle.fav_dir();
+                    favorites_store::replace_custom(
+                        &fav_dir,
+                        &old_title,
+                        &old_target,
+                        CustomFavorite {
+                            title: draft.title,
+                            kind: match draft.kind {
+                                CustomFavKind::Url => FavoriteKind::Url,
+                                CustomFavKind::Path => FavoriteKind::Path,
+                                CustomFavKind::Snippet => FavoriteKind::Snippet,
+                            },
+                            target: draft.target,
+                            alias: (!draft.alias.is_empty()).then_some(draft.alias),
+                            browser: None,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    force_fav = true;
+                    Some("已更新收藏".into())
+                }
+                SettingsAction::RemoveCustomFavorite { title, target } => {
+                    let fav_dir = fav_handle.fav_dir();
+                    favorites_store::remove_custom(&fav_dir, &title, &target)
+                        .map_err(|e| e.to_string())?;
+                    force_fav = true;
+                    Some("已删除收藏".into())
+                }
+                SettingsAction::CompleteOnboarding { .. } => {
+                    shared_core.borrow_mut().set_onboarding_completed(true);
+                    None
+                }
+                SettingsAction::SetHotkeyCapture(_)
+                | SettingsAction::OpenSettingPath { .. }
+                | SettingsAction::OpenAccessibilitySettings
+                | SettingsAction::OpenFullDiskAccessSettings => None,
+            };
+            let model = shared_core.borrow().settings_snapshot();
+            let diagnostics = build_dual_window_diag(
+                &app_trim,
+                &clip_handle,
+                &fav_handle,
+                &ext_handle,
+                force_fav,
+            );
+            Ok(SettingsRefreshPayload {
                 model,
                 diagnostics,
                 notice,
-            },
-        )))
-    }));
+            })
+        })();
+        reply_queue.lock().unwrap().push_back((ticket, res));
+        true
+    };
+
+    let drain_all_sync = |rt: &mut Runtime<SettingsWindowState>| {
+        while run_one_action(false) {}
+        while let Some((ticket, res)) = reply_queue.lock().unwrap().pop_front() {
+            let _ = rt.state.apply_refresh_result_for_ticket(ticket, res);
+        }
+    };
 
     let chrome = settings_window_titlebar().mac_chrome(Chrome::DEFAULT);
     let insets = ChromeInsets::new(chrome.titlebar_inset(), 0.0, SETTINGS_TITLEBAR_HEIGHT);
@@ -3707,9 +3739,72 @@ fn l5_settings_center_full_workflow_monkey() {
     rt.set_chrome_insets(insets);
     rt.frame(0.0);
 
+    // 确定性双窗异步回归探针 1：行内编辑真实键 `module.clipboard.text_retention_days`
+    // 异步校验失败必须保留编辑框和原输入，修正后异步成功才关闭并写入 Core。
+    rt.update(|sw, tx| {
+        sw.select_tab(SettingsTab::Clipboard);
+        sw.begin_inline_edit("module.clipboard.text_retention_days", "not-a-number", tx);
+        sw.commit_inline_edit(tx);
+    });
+    assert!(
+        rt.state.editing_setting.is_some(),
+        "Pending inline edit must stay open until async reply"
+    );
+    drain_all_sync(&mut rt);
+    assert_eq!(
+        rt.state
+            .editing_setting
+            .as_ref()
+            .map(|(_, e)| e.text.as_str()),
+        Some("not-a-number"),
+        "async validation Err must preserve user's typed text"
+    );
+    assert!(rt.state.error.is_some());
+    rt.update(|sw, tx| {
+        sw.inline_edit_mut().text = "45".into();
+        sw.commit_inline_edit(tx);
+    });
+    drain_all_sync(&mut rt);
+    assert!(rt.state.editing_setting.is_none());
+    assert!(rt.state.error.is_none());
+
+    // 确定性双窗异步回归探针 2：自定义收藏异步写入失败必须保留表单内容，且三框切换单光标互斥
+    rt.update(|sw, _| sw.select_tab(SettingsTab::Favorites));
+    rt.frame(0.02);
+    for key in ["sw-fav-title", "sw-fav-alias", "sw-fav-target"] {
+        click_sw_key(&mut rt, key);
+        rt.frame(0.02);
+        let focused = usize::from(rt.state.fav_title.focused)
+            + usize::from(rt.state.fav_target.focused)
+            + usize::from(rt.state.fav_alias.focused);
+        assert_eq!(
+            focused, 1,
+            "clicking {key} must maintain single-cursor focus exclusivity"
+        );
+    }
+    rt.state.fav_title.text = "异步失败保留测试".into();
+    rt.state.fav_target.text = "https://example.org/keep".into();
+    rt.state.fav_alias.text = "keepme".into();
+    rt.state.submit_custom_favorite();
+    assert!(run_one_action(true));
+    while let Some((t, r)) = reply_queue.lock().unwrap().pop_front() {
+        let _ = rt.state.apply_refresh_result_for_ticket(t, r);
+    }
+    assert_eq!(
+        rt.state.fav_title.text, "异步失败保留测试",
+        "async custom favorite write Err must preserve form inputs"
+    );
+    assert!(rt.state.error.is_some());
+    // 聚焦表单时按 Esc 仅失焦/取消编辑，不关闭设置窗
+    rt.update(|sw, tx| {
+        assert!(sw.handle_key(&KeyEvent::from(Key::Escape), tx));
+    });
+    assert!(!rt.state.has_fav_input_focus());
+    rt.state.cancel_edit_custom_favorite();
+
     let mut rng = DeterministicRng::new(0x5E77_1C65);
     for step in 0..350 {
-        match rng.next_usize(12) {
+        match rng.next_usize(15) {
             0..=2 => {
                 // 点击 5 个侧栏标签页
                 let tab = SettingsTab::ALL[rng.next_usize(SettingsTab::ALL.len())];
@@ -3739,7 +3834,7 @@ fn l5_settings_center_full_workflow_monkey() {
                 });
             }
             4 => {
-                // 剪贴板枚举与非法/合法整数设置校验
+                // 剪贴板枚举与真实整数键（text_retention_days / image_retention_days / max_items）校验
                 let choice = if rng.next_usize(2) == 0 {
                     "paste"
                 } else {
@@ -3749,13 +3844,19 @@ fn l5_settings_center_full_workflow_monkey() {
                     key: "module.clipboard.primary_action".into(),
                     value: SettingValue::Enum(choice.into()),
                 });
-                let bad_or_good = if rng.next_usize(2) == 0 {
-                    "not-a-number"
-                } else {
-                    "45"
+                let real_int_keys = [
+                    "module.clipboard.text_retention_days",
+                    "module.clipboard.image_retention_days",
+                    "module.clipboard.max_items",
+                ];
+                let int_key = real_int_keys[rng.next_usize(real_int_keys.len())];
+                let val_text = match rng.next_usize(3) {
+                    0 => "not-a-number",
+                    1 => "45",
+                    _ => "500",
                 };
                 rt.update(|sw, tx| {
-                    sw.begin_inline_edit("module.clipboard.retention_days", bad_or_good, tx);
+                    sw.begin_inline_edit(int_key, val_text, tx);
                     sw.commit_inline_edit(tx);
                 });
             }
@@ -3799,10 +3900,11 @@ fn l5_settings_center_full_workflow_monkey() {
                 }
             }
             8 => {
-                // 清理剪贴板非收藏历史，硬断言收藏项永不被删除
+                // 清理剪贴板非收藏历史，排空后硬断言收藏项永不被删除
                 let _ = rt
                     .state
                     .dispatch(SettingsAction::ClearClipboardNonFavorites);
+                drain_all_sync(&mut rt);
                 let stats = clip_handle.stats();
                 assert!(
                     stats.favorite_count >= 1,
@@ -3823,16 +3925,67 @@ fn l5_settings_center_full_workflow_monkey() {
                 let target_step = OnboardingStep::ALL[rng.next_usize(4)];
                 rt.update(|sw, _| sw.set_step(target_step));
             }
+            11 => {
+                // 切到收藏页并随机点击 3 个表单框 + 按 Esc 探针
+                rt.update(|sw, _| {
+                    sw.mode = SettingsWindowMode::Settings;
+                    sw.select_tab(SettingsTab::Favorites);
+                });
+                rt.frame(1.0 / 60.0);
+                let field_keys = ["sw-fav-title", "sw-fav-alias", "sw-fav-target"];
+                let fk = field_keys[rng.next_usize(field_keys.len())];
+                click_sw_key(&mut rt, fk);
+                if rng.next_usize(2) == 0 {
+                    rt.update(|sw, tx| {
+                        let _ = sw.handle_key(&KeyEvent::from(Key::Escape), tx);
+                    });
+                }
+            }
+            12..=13 => {
+                // 模拟双窗异步队列执行（含随机 LIFO 乱序回推与偶发收藏写入失败）
+                let _ = run_one_action(rng.next_usize(10) == 0);
+                let reply = {
+                    let mut q = reply_queue.lock().unwrap();
+                    if q.is_empty() {
+                        None
+                    } else if rng.next_usize(3) == 0 {
+                        q.pop_back()
+                    } else {
+                        q.pop_front()
+                    }
+                };
+                if let Some((ticket, res)) = reply {
+                    let _ = rt.state.apply_refresh_result_for_ticket(ticket, res);
+                }
+            }
             _ => {
                 // 验证浅/深色切换渲染无崩溃
                 rt.frame(1.0 / 60.0);
             }
         }
+
+        // 每步硬断言：全窗口同时最多只有 1 个文本输入框持有 focused 光标！
+        let focused_inputs = usize::from(rt.state.fav_title.focused)
+            + usize::from(rt.state.fav_target.focused)
+            + usize::from(rt.state.fav_alias.focused)
+            + usize::from(
+                rt.state
+                    .editing_setting
+                    .as_ref()
+                    .is_some_and(|(_, e)| e.focused),
+            );
+        assert!(
+            focused_inputs <= 1,
+            "step {step}: multiple text inputs focused simultaneously ({focused_inputs})"
+        );
+
         if step % 20 == 0 {
             rt.frame(1.0 / 60.0);
             assert_settings_window_chrome_healthy(&rt, &format!("settings-workflow step {step}"));
         }
     }
+
+    drain_all_sync(&mut rt);
 
     // 最终添加一条确定性自定义收藏，验证 Core 启动器 "f " 检索立即可见！
     rt.state
@@ -3843,6 +3996,7 @@ fn l5_settings_center_full_workflow_monkey() {
             alias: "finalcheck".into(),
         }))
         .expect("add final custom favorite");
+    drain_all_sync(&mut rt);
 
     {
         let mut core_mut = shared_core.borrow_mut();

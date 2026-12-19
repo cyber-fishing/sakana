@@ -276,6 +276,19 @@ pub type SettingsActionHandler =
 pub type SettingsTicketedActionHandler =
     Box<dyn FnMut(u64, SettingsAction) -> Result<SettingsActionOutcome, String>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingFormSubmission {
+    InlineEdit { ticket: u64 },
+    CustomFavorite { ticket: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FavInputField {
+    Title,
+    Target,
+    Alias,
+}
+
 pub struct SettingsWindowState {
     pub mode: SettingsWindowMode,
     pub active_tab: SettingsTab,
@@ -292,6 +305,7 @@ pub struct SettingsWindowState {
     pub notice: Option<String>,
     pub error: Option<String>,
     action_seq: u64,
+    pending_submission: Option<PendingFormSubmission>,
     hotkey_capture_suspended: bool,
     hotkey_swallow_key: Option<PhysicalKeyCode>,
     handler: Option<SettingsTicketedActionHandler>,
@@ -319,6 +333,7 @@ impl SettingsWindowState {
             notice: None,
             error: None,
             action_seq: 0,
+            pending_submission: None,
             hotkey_capture_suspended: false,
             hotkey_swallow_key: None,
             handler: None,
@@ -358,6 +373,63 @@ impl SettingsWindowState {
         self.sync_hotkey_capture_suspension();
     }
 
+    pub fn clear_fav_input_focus(&mut self) {
+        self.fav_title.focused = false;
+        self.fav_target.focused = false;
+        self.fav_alias.focused = false;
+    }
+
+    pub fn has_fav_input_focus(&self) -> bool {
+        self.fav_title.focused || self.fav_target.focused || self.fav_alias.focused
+    }
+
+    fn focus_fav_field(&mut self, field: FavInputField, tx: &mut Tx) {
+        self.exit_hotkey_capture(false);
+        if self.editing_setting.is_some() {
+            self.editing_setting = None;
+            self.pending_submission = None;
+        }
+        self.clear_fav_input_focus();
+        let key = match field {
+            FavInputField::Title => {
+                self.fav_title.focused = true;
+                "sw-fav-title"
+            }
+            FavInputField::Target => {
+                self.fav_target.focused = true;
+                "sw-fav-target"
+            }
+            FavInputField::Alias => {
+                self.fav_alias.focused = true;
+                "sw-fav-alias"
+            }
+        };
+        tx.focus(key, false);
+    }
+
+    fn complete_pending_submission(&mut self, ticket: u64) {
+        let Some(pending) = self.pending_submission else {
+            return;
+        };
+        match pending {
+            PendingFormSubmission::InlineEdit { ticket: t } if t == ticket => {
+                self.editing_setting = None;
+                self.pending_submission = None;
+            }
+            PendingFormSubmission::CustomFavorite { ticket: t } if t == ticket => {
+                self.editing_custom_favorite = None;
+                self.fav_title.clear();
+                self.fav_target.clear();
+                self.fav_alias.clear();
+                self.clear_fav_input_focus();
+                self.pending_submission = None;
+            }
+            _ => {
+                self.pending_submission = None;
+            }
+        }
+    }
+
     pub fn sync_snapshot(
         &mut self,
         model: SettingsModel,
@@ -366,6 +438,8 @@ impl SettingsWindowState {
     ) {
         self.action_seq = self.action_seq.saturating_add(1);
         self.exit_hotkey_capture(false);
+        self.clear_fav_input_focus();
+        self.pending_submission = None;
         self.model = model;
         self.diagnostics = diagnostics;
         if let Some(m) = mode {
@@ -398,28 +472,36 @@ impl SettingsWindowState {
     pub fn select_tab(&mut self, tab: SettingsTab) {
         self.active_tab = tab;
         self.exit_hotkey_capture(false);
+        self.clear_fav_input_focus();
         self.editing_setting = None;
+        self.pending_submission = None;
         self.error = None;
     }
 
     pub fn set_step(&mut self, step: OnboardingStep) {
         self.mode = SettingsWindowMode::Onboarding(step);
         self.exit_hotkey_capture(false);
+        self.clear_fav_input_focus();
         self.editing_setting = None;
+        self.pending_submission = None;
         self.error = None;
     }
 
     pub fn start_onboarding(&mut self) {
         self.mode = SettingsWindowMode::Onboarding(OnboardingStep::WelcomePermissions);
         self.exit_hotkey_capture(true);
+        self.clear_fav_input_focus();
         self.editing_setting = None;
+        self.pending_submission = None;
         self.error = None;
     }
 
     pub fn on_window_closed(&mut self, tx: &mut Tx) {
         self.exit_hotkey_capture(true);
+        self.clear_fav_input_focus();
         self.hotkey_swallow_key = None;
         self.editing_setting = None;
+        self.pending_submission = None;
         tx.blur();
     }
 
@@ -432,7 +514,9 @@ impl SettingsWindowState {
     }
 
     pub fn toggle_hotkey_capture(&mut self, key: &str, tx: &mut Tx) {
+        self.clear_fav_input_focus();
         self.editing_setting = None;
+        self.pending_submission = None;
         self.error = None;
         if self.capturing_hotkey_key.as_deref() == Some(key) {
             self.exit_hotkey_capture(true);
@@ -448,6 +532,8 @@ impl SettingsWindowState {
 
     pub fn begin_inline_edit(&mut self, key: &str, current: &str, tx: &mut Tx) {
         self.exit_hotkey_capture(false);
+        self.clear_fav_input_focus();
+        self.pending_submission = None;
         self.error = None;
         let mut edit = TextEdit::new(current);
         edit.focused = true;
@@ -457,27 +543,36 @@ impl SettingsWindowState {
 
     pub fn cancel_inline_edit(&mut self, tx: &mut Tx) {
         self.editing_setting = None;
+        self.pending_submission = None;
         tx.blur();
     }
 
     pub fn commit_inline_edit(&mut self, tx: &mut Tx) {
-        let Some((key, edit)) = self.editing_setting.take() else {
+        let Some((key, edit)) = self.editing_setting.as_ref() else {
             return;
         };
+        let key = key.clone();
         let text_val = edit.text.clone();
-        tx.blur();
+        let next_ticket = self.action_seq.saturating_add(1);
+        self.pending_submission = Some(PendingFormSubmission::InlineEdit {
+            ticket: next_ticket,
+        });
         if self
             .dispatch(SettingsAction::ApplySettingText {
-                key: key.clone(),
+                key,
                 text: text_val,
             })
             .is_err()
         {
-            // 校验失败保留编辑框让用户修正
-            let mut restored = edit;
-            restored.focused = true;
-            self.editing_setting = Some((key, restored));
+            // 同步校验失败保留编辑框让用户修正
+            self.pending_submission = None;
+            if let Some((_, ref mut edit)) = self.editing_setting {
+                edit.focused = true;
+            }
             tx.focus_when_shown("sw-edit-input", false);
+        } else if self.editing_setting.is_none() {
+            // 同步 Applied 已关闭编辑框；双窗 Pending 模式保留编辑框至异步回执确认。
+            tx.blur();
         }
     }
 
@@ -491,7 +586,9 @@ impl SettingsWindowState {
 
     pub fn begin_edit_custom_favorite(&mut self, item: &CustomFavoriteItemView, tx: &mut Tx) {
         self.exit_hotkey_capture(false);
+        self.clear_fav_input_focus();
         self.editing_setting = None;
+        self.pending_submission = None;
         self.error = None;
         self.editing_custom_favorite = Some((item.title.clone(), item.target.clone()));
         self.fav_kind = item.kind;
@@ -504,9 +601,11 @@ impl SettingsWindowState {
 
     pub fn cancel_edit_custom_favorite(&mut self) {
         self.editing_custom_favorite = None;
+        self.pending_submission = None;
         self.fav_title.clear();
         self.fav_target.clear();
         self.fav_alias.clear();
+        self.clear_fav_input_focus();
         self.error = None;
     }
 
@@ -533,16 +632,19 @@ impl SettingsWindowState {
         } else {
             SettingsAction::AddCustomFavorite(draft)
         };
-        if self.dispatch(action).is_ok() {
-            self.editing_custom_favorite = None;
-            self.fav_title.clear();
-            self.fav_target.clear();
-            self.fav_alias.clear();
+        let next_ticket = self.action_seq.saturating_add(1);
+        self.pending_submission = Some(PendingFormSubmission::CustomFavorite {
+            ticket: next_ticket,
+        });
+        if self.dispatch(action).is_err() {
+            self.pending_submission = None;
         }
     }
 
     pub fn complete_onboarding(&mut self, open_launcher: bool, tx: &mut Tx) {
         self.exit_hotkey_capture(true);
+        self.clear_fav_input_focus();
+        self.pending_submission = None;
         let _ = self.dispatch(SettingsAction::CompleteOnboarding { open_launcher });
         self.mode = SettingsWindowMode::Settings;
         self.editing_setting = None;
@@ -553,7 +655,8 @@ impl SettingsWindowState {
         let _ = self.apply_refresh_result_for_ticket(self.action_seq, res);
     }
 
-    /// 带单调票据栅栏的异步刷新回执：过期票据直接丢弃，防止旧快照覆盖新热键或新设置。
+    /// 带单调票据栅栏的异步刷新回执：过期票据直接丢弃，防止旧快照覆盖新热键或新设置；
+    /// 表单提交在收到 `Ok` 后才关闭/清空，`Err` 时保留用户输入供原地修正。
     pub fn apply_refresh_result_for_ticket(
         &mut self,
         ticket: u64,
@@ -568,9 +671,18 @@ impl SettingsWindowState {
                 self.diagnostics = payload.diagnostics;
                 self.notice = payload.notice;
                 self.error = None;
+                self.complete_pending_submission(ticket);
             }
             Err(err) => {
                 self.error = Some(err);
+                if let Some(PendingFormSubmission::InlineEdit { ticket: t }) =
+                    self.pending_submission
+                    && t == ticket
+                    && let Some((_, ref mut edit)) = self.editing_setting
+                {
+                    edit.focused = true;
+                }
+                self.pending_submission = None;
             }
         }
         true
@@ -588,6 +700,7 @@ impl SettingsWindowState {
         self.action_seq = self.action_seq.saturating_add(1);
         let ticket = self.action_seq;
         let Some(mut handler) = self.handler.take() else {
+            self.complete_pending_submission(ticket);
             return Ok(());
         };
         let res = handler(ticket, action);
@@ -602,6 +715,7 @@ impl SettingsWindowState {
                 Ok(())
             }
             Err(err) => {
+                self.pending_submission = None;
                 self.error = Some(err.clone());
                 Err(err)
             }
@@ -672,6 +786,32 @@ impl SettingsWindowState {
         }
     }
 
+    fn submit_fav_from_input(&mut self, tx: &mut Tx) {
+        self.submit_custom_favorite();
+        if self.error.is_none() && self.pending_submission.is_none() {
+            tx.blur();
+        }
+    }
+
+    fn handle_fav_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        match ev.key {
+            Key::Escape => {
+                if self.editing_custom_favorite.is_some() {
+                    self.cancel_edit_custom_favorite();
+                } else {
+                    self.clear_fav_input_focus();
+                }
+                tx.blur();
+                true
+            }
+            Key::Enter => {
+                self.submit_fav_from_input(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(target_key) = self.capturing_hotkey_key.clone() {
             if ev.key == Key::Escape {
@@ -702,6 +842,16 @@ impl SettingsWindowState {
         }
 
         if ev.key == Key::Escape {
+            if self.editing_custom_favorite.is_some() {
+                self.cancel_edit_custom_favorite();
+                tx.blur();
+                return true;
+            }
+            if self.has_fav_input_focus() {
+                self.clear_fav_input_focus();
+                tx.blur();
+                return true;
+            }
             if matches!(self.mode, SettingsWindowMode::Settings) {
                 self.exit_hotkey_capture(true);
                 tx.close_window();
@@ -1919,6 +2069,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
     let is_editing_fav = s.editing_custom_favorite.is_some();
     let mut submit_row = row().w_full().gap(8.0).center_y().child(form_input(
         "sw-fav-target",
+        FavInputField::Target,
         &s.fav_target,
         s.fav_kind.placeholder(),
         p,
@@ -1973,6 +2124,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                 .gap(8.0)
                 .child(form_input(
                     "sw-fav-title",
+                    FavInputField::Title,
                     &s.fav_title,
                     "标题（如：公司内网）",
                     p,
@@ -1980,6 +2132,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                 ))
                 .child(form_input(
                     "sw-fav-alias",
+                    FavInputField::Alias,
                     &s.fav_alias,
                     "检索别名（可选，如 oa）",
                     p,
@@ -2011,6 +2164,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
 
 fn form_input(
     key: &'static str,
+    field: FavInputField,
     edit: &TextEdit,
     placeholder: &str,
     p: &Palette,
@@ -2024,7 +2178,13 @@ fn form_input(
         .color(p.text)
         .grow(1.0)
         .min_w(0.0)
-        .on_edit(accessor);
+        .on_edit(accessor)
+        .on_input_key(|st: &mut SettingsWindowState, ev: &KeyEvent, tx: &mut Tx| {
+            st.handle_fav_input_key(ev, tx)
+        })
+        .on_submit(|st: &mut SettingsWindowState, tx: &mut Tx| {
+            st.submit_fav_from_input(tx);
+        });
     row()
         .grow(1.0)
         .min_w(0.0)
@@ -2033,10 +2193,9 @@ fn form_input(
         .radius(7.0)
         .center_y()
         .fill(p.window_bg)
-        .border(1.0, p.border)
+        .border(1.0, if edit.focused { p.accent } else { p.border })
         .on_press(move |st: &mut SettingsWindowState, tx: &mut Tx| {
-            accessor(st).focused = true;
-            tx.focus(key, false);
+            st.focus_fav_field(field, tx);
         })
         .child(inner)
 }
@@ -2087,7 +2246,10 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                                 |st: &mut SettingsWindowState, ev: &KeyEvent, tx: &mut Tx| {
                                     st.handle_key(ev, tx)
                                 },
-                            ),
+                            )
+                            .on_submit(|st: &mut SettingsWindowState, tx: &mut Tx| {
+                                st.commit_inline_edit(tx);
+                            }),
                     ),
             )
             .child(accent_button("sw-edit-save", "保存", p, |st, tx| {
