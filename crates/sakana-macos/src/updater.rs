@@ -16,11 +16,11 @@ pub fn check_now() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: 设置动作由 Rune 主线程执行；C 函数不保留 Rust 指针。
-        return match unsafe { sakana_updater_check_now() } {
+        match unsafe { sakana_updater_check_now() } {
             1 => Ok(()),
             2 => Err("上一次更新检查尚未结束，请稍候".to_string()),
             _ => Err("自动更新仅在配置完整的 macOS 正式 app 包中可用".to_string()),
-        };
+        }
     }
     #[cfg(not(target_os = "macos"))]
     Err("自动更新目前仅支持 macOS 正式版".to_string())
