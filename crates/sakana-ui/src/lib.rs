@@ -19,7 +19,8 @@ pub use settings_window::{
     BrowserSourceInfo, CustomFavKind, CustomFavoriteDraft, CustomFavoriteItemView, OnboardingStep,
     SETTINGS_TITLEBAR_HEIGHT, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsAction,
     SettingsActionHandler, SettingsActionOutcome, SettingsDiagnostics, SettingsRefreshPayload,
-    SettingsTab, SettingsWindowMode, SettingsWindowState, settings_window_view,
+    SettingsTab, SettingsTicketedActionHandler, SettingsWindowMode, SettingsWindowState,
+    settings_window_view,
 };
 pub use state::{
     EffectContext, EffectHandler, LauncherState, VISIBLE_ROWS, WINDOW_HEIGHT, WINDOW_WIDTH,

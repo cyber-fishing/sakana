@@ -6,11 +6,12 @@
 //!   （`SettingsActionHandler`）与宿主通信；
 //! - 全界面 100% 支持鼠标点击与键盘操作，并可完全在 Rune 无头 `Runtime` 中进行几何与交互审计。
 
-use crate::state::key_event_to_hotkey;
+use crate::state::{is_modifier_physical_key, key_event_to_hotkey, physical_key_to_hotkey};
 use crate::theme::{Palette, format_hotkey_display};
 use rune::tok::TextStyle;
 use rune::{
-    Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input,
+    Color, Cx, El, Key, KeyEvent, PhysicalInput, PhysicalKeyCode, ScrollSpec, TextEdit, Tx, col,
+    el, row, spacer, text, text_input,
 };
 use sakana_core::{
     KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY, KEY_LOG_FILE,
@@ -249,6 +250,8 @@ pub enum SettingsAction {
     CompleteOnboarding {
         open_launcher: bool,
     },
+    /// 进入/退出热键录制时挂起或恢复本应用已注册的全局热键，消除 Carbon 截获竞争。
+    SetHotkeyCapture(bool),
 }
 
 /// 宿主动作执行结果：返回最新设置模型、实时诊断快照与可选状态提示。
@@ -269,6 +272,10 @@ pub enum SettingsActionOutcome {
 pub type SettingsActionHandler =
     Box<dyn FnMut(SettingsAction) -> Result<SettingsActionOutcome, String>>;
 
+/// 带单调版本票据的双窗动作处理器：用于丢弃乱序/陈旧的异步回推快照。
+pub type SettingsTicketedActionHandler =
+    Box<dyn FnMut(u64, SettingsAction) -> Result<SettingsActionOutcome, String>>;
+
 pub struct SettingsWindowState {
     pub mode: SettingsWindowMode,
     pub active_tab: SettingsTab,
@@ -284,7 +291,10 @@ pub struct SettingsWindowState {
     pub fav_alias: TextEdit,
     pub notice: Option<String>,
     pub error: Option<String>,
-    handler: Option<SettingsActionHandler>,
+    action_seq: u64,
+    hotkey_capture_suspended: bool,
+    hotkey_swallow_key: Option<PhysicalKeyCode>,
+    handler: Option<SettingsTicketedActionHandler>,
 }
 
 impl SettingsWindowState {
@@ -308,12 +318,44 @@ impl SettingsWindowState {
             fav_alias: TextEdit::new(""),
             notice: None,
             error: None,
+            action_seq: 0,
+            hotkey_capture_suspended: false,
+            hotkey_swallow_key: None,
             handler: None,
         }
     }
 
-    pub fn set_action_handler(&mut self, handler: SettingsActionHandler) {
+    pub fn set_action_handler(&mut self, mut handler: SettingsActionHandler) {
+        self.handler = Some(Box::new(move |_ticket, action| handler(action)));
+    }
+
+    pub fn set_ticketed_action_handler(&mut self, handler: SettingsTicketedActionHandler) {
         self.handler = Some(handler);
+    }
+
+    pub fn current_action_seq(&self) -> u64 {
+        self.action_seq
+    }
+
+    fn sync_hotkey_capture_suspension(&mut self) {
+        let want = self.capturing_hotkey_key.is_some();
+        if want == self.hotkey_capture_suspended {
+            return;
+        }
+        self.hotkey_capture_suspended = want;
+        let Some(mut handler) = self.handler.take() else {
+            return;
+        };
+        let _ = handler(self.action_seq, SettingsAction::SetHotkeyCapture(want));
+        self.handler = Some(handler);
+    }
+
+    fn exit_hotkey_capture(&mut self, clear_notice: bool) {
+        self.capturing_hotkey_key = None;
+        if clear_notice {
+            self.notice = None;
+        }
+        self.sync_hotkey_capture_suspension();
     }
 
     pub fn sync_snapshot(
@@ -322,53 +364,90 @@ impl SettingsWindowState {
         diagnostics: SettingsDiagnostics,
         mode: Option<SettingsWindowMode>,
     ) {
+        self.action_seq = self.action_seq.saturating_add(1);
+        self.exit_hotkey_capture(false);
         self.model = model;
         self.diagnostics = diagnostics;
         if let Some(m) = mode {
             self.mode = m;
         }
-        self.capturing_hotkey_key = None;
         self.editing_setting = None;
         self.error = None;
     }
 
+    /// 冷启动引导同步：若用户已开始切步骤、改动设置或正在录制热键，绝不回滚其步骤或打断录制；
+    /// 若冷启动有初始热键冲突告警，在引导页顶部温和提示用户前往「2 快捷键」重新录制。
+    pub fn sync_snapshot_initial(
+        &mut self,
+        model: SettingsModel,
+        diagnostics: SettingsDiagnostics,
+        boot_warning: Option<String>,
+    ) {
+        if self.action_seq > 0 || self.capturing_hotkey_key.is_some() {
+            return;
+        }
+        self.model = model;
+        self.diagnostics = diagnostics;
+        if let Some(warn) = boot_warning
+            && self.error.is_none()
+        {
+            self.error = Some(warn);
+        }
+    }
+
     pub fn select_tab(&mut self, tab: SettingsTab) {
         self.active_tab = tab;
-        self.capturing_hotkey_key = None;
+        self.exit_hotkey_capture(false);
         self.editing_setting = None;
         self.error = None;
     }
 
     pub fn set_step(&mut self, step: OnboardingStep) {
         self.mode = SettingsWindowMode::Onboarding(step);
-        self.capturing_hotkey_key = None;
+        self.exit_hotkey_capture(false);
         self.editing_setting = None;
         self.error = None;
     }
 
     pub fn start_onboarding(&mut self) {
         self.mode = SettingsWindowMode::Onboarding(OnboardingStep::WelcomePermissions);
-        self.capturing_hotkey_key = None;
+        self.exit_hotkey_capture(true);
         self.editing_setting = None;
-        self.notice = None;
         self.error = None;
+    }
+
+    pub fn on_window_closed(&mut self, tx: &mut Tx) {
+        self.exit_hotkey_capture(true);
+        self.hotkey_swallow_key = None;
+        self.editing_setting = None;
+        tx.blur();
+    }
+
+    pub fn on_window_focus_lost(&mut self, tx: &mut Tx) {
+        if self.capturing_hotkey_key.is_some() {
+            self.exit_hotkey_capture(true);
+            self.hotkey_swallow_key = None;
+            tx.blur();
+        }
     }
 
     pub fn toggle_hotkey_capture(&mut self, key: &str, tx: &mut Tx) {
         self.editing_setting = None;
         self.error = None;
         if self.capturing_hotkey_key.as_deref() == Some(key) {
-            self.capturing_hotkey_key = None;
-            self.notice = None;
+            self.exit_hotkey_capture(true);
+            tx.blur();
         } else {
             self.capturing_hotkey_key = Some(key.to_string());
+            self.hotkey_swallow_key = None;
             self.notice = Some("请按下新的全局组合键（需含 ⌘ / ⌃ / ⌥），按 Esc 取消".into());
-            tx.blur();
+            self.sync_hotkey_capture_suspension();
+            tx.focus("sw-root", false);
         }
     }
 
     pub fn begin_inline_edit(&mut self, key: &str, current: &str, tx: &mut Tx) {
-        self.capturing_hotkey_key = None;
+        self.exit_hotkey_capture(false);
         self.error = None;
         let mut edit = TextEdit::new(current);
         edit.focused = true;
@@ -411,7 +490,7 @@ impl SettingsWindowState {
     }
 
     pub fn begin_edit_custom_favorite(&mut self, item: &CustomFavoriteItemView, tx: &mut Tx) {
-        self.capturing_hotkey_key = None;
+        self.exit_hotkey_capture(false);
         self.editing_setting = None;
         self.error = None;
         self.editing_custom_favorite = Some((item.title.clone(), item.target.clone()));
@@ -463,14 +542,26 @@ impl SettingsWindowState {
     }
 
     pub fn complete_onboarding(&mut self, open_launcher: bool, tx: &mut Tx) {
+        self.exit_hotkey_capture(true);
         let _ = self.dispatch(SettingsAction::CompleteOnboarding { open_launcher });
         self.mode = SettingsWindowMode::Settings;
-        self.capturing_hotkey_key = None;
         self.editing_setting = None;
         tx.close_window();
     }
 
     pub fn apply_refresh_result(&mut self, res: Result<SettingsRefreshPayload, String>) {
+        let _ = self.apply_refresh_result_for_ticket(self.action_seq, res);
+    }
+
+    /// 带单调票据栅栏的异步刷新回执：过期票据直接丢弃，防止旧快照覆盖新热键或新设置。
+    pub fn apply_refresh_result_for_ticket(
+        &mut self,
+        ticket: u64,
+        res: Result<SettingsRefreshPayload, String>,
+    ) -> bool {
+        if ticket < self.action_seq {
+            return false;
+        }
         match res {
             Ok(payload) => {
                 self.model = payload.model;
@@ -482,21 +573,28 @@ impl SettingsWindowState {
                 self.error = Some(err);
             }
         }
+        true
     }
 
     pub fn dispatch(&mut self, action: SettingsAction) -> Result<(), String> {
+        if matches!(action, SettingsAction::SetHotkeyCapture(_)) {
+            let Some(mut handler) = self.handler.take() else {
+                return Ok(());
+            };
+            let res = handler(self.action_seq, action);
+            self.handler = Some(handler);
+            return res.map(|_| ());
+        }
+        self.action_seq = self.action_seq.saturating_add(1);
+        let ticket = self.action_seq;
         let Some(mut handler) = self.handler.take() else {
             return Ok(());
         };
-        let res = handler(action);
+        let res = handler(ticket, action);
         self.handler = Some(handler);
         match res {
             Ok(SettingsActionOutcome::Applied(payload)) => {
-                let payload = *payload;
-                self.model = payload.model;
-                self.diagnostics = payload.diagnostics;
-                self.notice = payload.notice;
-                self.error = None;
+                let _ = self.apply_refresh_result_for_ticket(ticket, Ok(*payload));
                 Ok(())
             }
             Ok(SettingsActionOutcome::Pending) => {
@@ -510,19 +608,81 @@ impl SettingsWindowState {
         }
     }
 
+    fn commit_captured_hotkey(&mut self, target_key: String, hk: Hotkey, tx: &mut Tx) {
+        // 先派发 ApplySetting（此时仍处于录制挂起态，便于宿主在 FIFO 队列中先改期望热键再恢复），
+        // 再统一退出录制并恢复全部全局热键。
+        let _ = self.dispatch(SettingsAction::ApplySetting {
+            key: target_key,
+            value: SettingValue::Hotkey(hk),
+        });
+        self.exit_hotkey_capture(false);
+        tx.blur();
+    }
+
+    /// 物理键捕获路径：在 macOS `Option+键` 转成死键/特殊字符前直接提取物理键码（如 `⌥ Space`、`⌥⇧V`），
+    /// 并吞掉触发键的重复与松键事件。
+    pub fn handle_physical_input(&mut self, ev: &PhysicalInput, tx: &mut Tx) -> bool {
+        match *ev {
+            PhysicalInput::FocusLost => {
+                if self.capturing_hotkey_key.is_some() {
+                    self.exit_hotkey_capture(true);
+                    self.hotkey_swallow_key = None;
+                    return true;
+                }
+                false
+            }
+            PhysicalInput::Modifiers(_) => self.capturing_hotkey_key.is_some(),
+            PhysicalInput::Key {
+                key,
+                mods,
+                pressed,
+                repeat,
+                ..
+            } => {
+                if self.hotkey_swallow_key == Some(key) {
+                    if !pressed {
+                        self.hotkey_swallow_key = None;
+                    }
+                    return true;
+                }
+                let Some(target_key) = self.capturing_hotkey_key.clone() else {
+                    return false;
+                };
+                if !pressed || repeat || is_modifier_physical_key(key) {
+                    return true;
+                }
+                self.hotkey_swallow_key = Some(key);
+                if key == PhysicalKeyCode::Escape
+                    && !mods.ctrl
+                    && !mods.alt
+                    && !mods.cmd
+                    && !mods.logo
+                {
+                    self.exit_hotkey_capture(true);
+                    tx.blur();
+                    return true;
+                }
+                if let Some(hk) = physical_key_to_hotkey(key, mods) {
+                    self.commit_captured_hotkey(target_key, hk, tx);
+                } else {
+                    self.error = Some("全局热键至少需要包含 ⌘ / ⌃ / ⌥ 修饰键".into());
+                }
+                true
+            }
+        }
+    }
+
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(target_key) = self.capturing_hotkey_key.clone() {
             if ev.key == Key::Escape {
-                self.capturing_hotkey_key = None;
-                self.notice = None;
+                self.exit_hotkey_capture(true);
+                tx.blur();
                 return true;
             }
             if let Some(hk) = key_event_to_hotkey(ev) {
-                self.capturing_hotkey_key = None;
-                let _ = self.dispatch(SettingsAction::ApplySetting {
-                    key: target_key,
-                    value: SettingValue::Hotkey(hk),
-                });
+                self.commit_captured_hotkey(target_key, hk, tx);
+            } else {
+                self.error = Some("全局热键至少需要包含 ⌘ / ⌃ / ⌥ 修饰键".into());
             }
             return true;
         }
@@ -543,6 +703,7 @@ impl SettingsWindowState {
 
         if ev.key == Key::Escape {
             if matches!(self.mode, SettingsWindowMode::Settings) {
+                self.exit_hotkey_capture(true);
                 tx.close_window();
                 return true;
             }
@@ -554,6 +715,7 @@ impl SettingsWindowState {
             || ((ev.mods.cmd || ev.mods.ctrl)
                 && matches!(ev.key, Key::Text(ref t) if t.eq_ignore_ascii_case("w")))
         {
+            self.exit_hotkey_capture(true);
             tx.close_window();
             return true;
         }
@@ -612,6 +774,12 @@ pub fn settings_window_view(s: &SettingsWindowState, cx: &mut Cx<SettingsWindowS
         .w_full()
         .h_full()
         .fill(p.window_bg)
+        .focusable(true)
+        .on_physical_input(
+            |st: &mut SettingsWindowState, ev: &PhysicalInput, tx: &mut Tx| {
+                st.handle_physical_input(ev, tx)
+            },
+        )
         .child(body)
 }
 

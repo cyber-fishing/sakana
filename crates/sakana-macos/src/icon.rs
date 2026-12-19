@@ -68,10 +68,24 @@ pub fn workspace_icon_png(path: &Path, target_px: u32) -> Option<Vec<u8>> {
     }
 }
 
+/// 校验解码后的 RGBA8 图标包含至少一个可见像素（防止全透明空白图污染磁盘缓存并阻断回退）。
+pub fn has_visible_pixels(icon: &IconImage) -> bool {
+    if icon.width == 0 || icon.height == 0 {
+        return false;
+    }
+    let expected = (icon.width as usize)
+        .checked_mul(icon.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected != Some(icon.rgba.len()) {
+        return false;
+    }
+    icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0)
+}
+
 /// 统一提取应用 RGBA8 图标：
 /// - macOS：优先 `NSWorkspace iconForFile(bundle_path)`（100% 覆盖 `Assets.car` 系统应用与现代 App），
-///   失败时回退 `.icns`；
-/// - 其他平台：直接解析 `.icns` / PNG 兜底路径。
+///   若返回空或全透明像素则回退 `.icns`；
+/// - 其他平台：直接解析 `.icns` / PNG 兜底路径，同样过滤全透明无效图标。
 pub fn load_app_icon_rgba(
     bundle_path: &Path,
     icns_fallback: Option<&Path>,
@@ -79,15 +93,19 @@ pub fn load_app_icon_rgba(
 ) -> Option<IconImage> {
     if let Some(png) = workspace_icon_png(bundle_path, target_size)
         && let Some(icon) = icns::decode_and_resize_rgba(&png, target_size)
+        && has_visible_pixels(&icon)
     {
         return Some(icon);
     }
-    icns_fallback.and_then(|p| icns::load_icon_rgba(p, target_size))
+    icns_fallback
+        .and_then(|p| icns::load_icon_rgba(p, target_size))
+        .filter(has_visible_pixels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn missing_paths_and_zero_size_return_none_safely() {
@@ -96,5 +114,15 @@ mod tests {
         assert!(
             load_app_icon_rgba(Path::new("/nonexistent/sakana-missing.app"), None, 64).is_none()
         );
+    }
+
+    #[test]
+    fn rejects_all_transparent_icons_and_accepts_visible_ones() {
+        let blank = IconImage::new(Arc::from(vec![0u8; 4 * 4 * 4]), 4, 4);
+        assert!(!has_visible_pixels(&blank));
+        let mut visible = vec![0u8; 4 * 4 * 4];
+        visible[3] = 255;
+        let ok = IconImage::new(Arc::from(visible), 4, 4);
+        assert!(has_visible_pixels(&ok));
     }
 }

@@ -155,16 +155,26 @@ impl AppIconStore {
         }
         #[cfg(not(target_os = "macos"))]
         icns_path?;
-        if guard.in_flight.insert(cache_key.to_string()) {
-            drop(guard);
-            if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                let _ = tx.send(IconTask {
-                    item_id,
-                    cache_key: cache_key.to_string(),
-                    bundle_path: bundle_path.to_path_buf(),
-                    icns_path: icns_path.map(Path::to_path_buf),
-                });
-            }
+        if guard.in_flight.contains(cache_key) {
+            return None;
+        }
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        guard.in_flight.insert(cache_key.to_string());
+        drop(guard);
+        if tx
+            .send(IconTask {
+                item_id,
+                cache_key: cache_key.to_string(),
+                bundle_path: bundle_path.to_path_buf(),
+                icns_path: icns_path.map(Path::to_path_buf),
+            })
+            .is_err()
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .remove(cache_key);
         }
         None
     }
@@ -185,11 +195,15 @@ fn load_or_extract(
     icns_path: Option<&Path>,
 ) -> Option<IconImage> {
     let cached = cache_file_path(cache_dir, cache_key);
-    if cached.is_file()
-        && let Ok(bytes) = std::fs::read(&cached)
-        && let Some(icon) = icns::decode_and_resize_rgba(&bytes, ICON_SIZE)
-    {
-        return Some(icon);
+    if cached.is_file() {
+        if let Ok(bytes) = std::fs::read(&cached)
+            && let Some(icon) = icns::decode_and_resize_rgba(&bytes, ICON_SIZE)
+            && icon::has_visible_pixels(&icon)
+        {
+            return Some(icon);
+        }
+        // 自动淘汰旧版留下的损坏/全透明空白磁盘缓存，避免永久卡死在无图状态。
+        let _ = std::fs::remove_file(&cached);
     }
     let icon = icon::load_app_icon_rgba(bundle_path, icns_path, ICON_SIZE)?;
     if let Some(img) = RgbaImage::from_raw(icon.width, icon.height, icon.rgba.to_vec()) {

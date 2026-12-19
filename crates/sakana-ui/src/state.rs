@@ -5,7 +5,7 @@
 
 use crate::icon_cache::PixelCache;
 use futures::StreamExt;
-use rune::{Ime, Key, KeyEvent, Mods, Pixels, TextEdit, Tx, Waker};
+use rune::{Ime, Key, KeyEvent, Mods, PhysicalKeyCode, Pixels, TextEdit, Tx, Waker};
 use sakana_core::{
     ActionMenuModel, Core, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, InlinePromptModel,
     KEY_HOTKEY, SettingsModel, StoreAccess, StoreId, StoreOp, SubgraphId, TransitionEntry,
@@ -53,6 +53,8 @@ pub struct LauncherState {
     clipboard_hook: Option<Box<dyn Fn()>>,
     trim_hook: Option<Box<dyn Fn()>>,
     open_settings_window_hook: Option<Box<dyn Fn()>>,
+    hotkey_capture_hook: Option<Box<dyn Fn(bool)>>,
+    hotkey_capture_suspended: bool,
     dynamic_resize: bool,
     last_window_height: f32,
     wheel_accum: f32,
@@ -97,6 +99,8 @@ impl LauncherState {
             clipboard_hook: None,
             trim_hook: None,
             open_settings_window_hook: None,
+            hotkey_capture_hook: None,
+            hotkey_capture_suspended: false,
             dynamic_resize: false,
             last_window_height: WINDOW_HEIGHT,
             wheel_accum: 0.0,
@@ -149,6 +153,21 @@ impl LauncherState {
     /// 宿主双窗模式注入：按下 `⌘,` 或点击底栏「设置」时隐藏启动器并唤起独立设置窗口。
     pub fn set_open_settings_window_hook(&mut self, hook: Box<dyn Fn()>) {
         self.open_settings_window_hook = Some(hook);
+    }
+
+    /// 宿主热键录制挂起回调：进入/退出紧凑设置热键录制时暂停/恢复全局热键，防止 Carbon 截获。
+    pub fn set_hotkey_capture_hook(&mut self, hook: Box<dyn Fn(bool)>) {
+        self.hotkey_capture_hook = Some(hook);
+    }
+
+    fn sync_hotkey_capture_hook(&mut self) {
+        let want = self.capturing_hotkey && self.core.is_visible() && self.core.in_settings();
+        if want != self.hotkey_capture_suspended {
+            self.hotkey_capture_suspended = want;
+            if let Some(cb) = self.hotkey_capture_hook.as_ref() {
+                cb(want);
+            }
+        }
     }
 
     pub fn request_open_settings(&mut self, tx: &mut Tx) {
@@ -638,6 +657,7 @@ impl LauncherState {
             self.editing_setting = None;
         }
         self.sync_focus_and_ime();
+        self.sync_hotkey_capture_hook();
         if self.dynamic_resize && self.core.is_visible() {
             let target_h = self.desired_window_height();
             if (target_h - self.last_window_height).abs() > 1.0 {
@@ -1116,6 +1136,7 @@ impl LauncherState {
         if self.capturing_hotkey {
             if ev.key == Key::Escape {
                 self.capturing_hotkey = false;
+                self.sync_hotkey_capture_hook();
                 self.record_ui_g2(
                     G2Node::HotkeyCapture,
                     "cancel_hotkey_capture",
@@ -1125,7 +1146,6 @@ impl LauncherState {
                 return true;
             }
             if let Some(hk) = key_event_to_hotkey(ev) {
-                self.capturing_hotkey = false;
                 let target_key = self
                     .core
                     .settings_model()
@@ -1145,6 +1165,8 @@ impl LauncherState {
                 let _ = self
                     .core
                     .apply_setting_from_ui(&target_key, SettingValue::Hotkey(hk));
+                self.capturing_hotkey = false;
+                self.sync_hotkey_capture_hook();
                 self.after_core_change(true, tx);
             }
             return true;
@@ -1226,6 +1248,7 @@ impl LauncherState {
             }
             SettingKind::Hotkey => {
                 self.capturing_hotkey = true;
+                self.sync_hotkey_capture_hook();
                 self.record_ui_g2(
                     G2Node::SettingsNav,
                     "begin_hotkey_capture",
@@ -1324,9 +1347,120 @@ impl LauncherState {
     }
 }
 
+pub(crate) fn is_modifier_physical_key(key: PhysicalKeyCode) -> bool {
+    matches!(
+        key,
+        PhysicalKeyCode::ShiftLeft
+            | PhysicalKeyCode::ShiftRight
+            | PhysicalKeyCode::ControlLeft
+            | PhysicalKeyCode::ControlRight
+            | PhysicalKeyCode::AltLeft
+            | PhysicalKeyCode::AltRight
+            | PhysicalKeyCode::SuperLeft
+            | PhysicalKeyCode::SuperRight
+            | PhysicalKeyCode::CapsLock
+    )
+}
+
+/// 将 Rune 物理按键事件直接映射为 `sakana_protocol::Hotkey`：
+/// 彻底绕过 macOS `Option+键` 死键/符号映射（如 `⌥ Space` -> U+00A0、`⌥⇧V` -> `◊`）。
+pub(crate) fn physical_key_to_hotkey(key: PhysicalKeyCode, mods: Mods) -> Option<Hotkey> {
+    use PhysicalKeyCode as P;
+    let proto_key = match key {
+        P::Space => ProtoKey::Space,
+        P::Tab => ProtoKey::Tab,
+        P::Enter | P::NumpadEnter => ProtoKey::Enter,
+        P::Backspace => ProtoKey::Backspace,
+        P::Delete => ProtoKey::Delete,
+        P::Insert => ProtoKey::Insert,
+        P::ArrowUp => ProtoKey::Up,
+        P::ArrowDown => ProtoKey::Down,
+        P::ArrowLeft => ProtoKey::Left,
+        P::ArrowRight => ProtoKey::Right,
+        P::Home => ProtoKey::Home,
+        P::End => ProtoKey::End,
+        P::PageUp => ProtoKey::PageUp,
+        P::PageDown => ProtoKey::PageDown,
+        P::F1 => ProtoKey::F1,
+        P::F2 => ProtoKey::F2,
+        P::F3 => ProtoKey::F3,
+        P::F4 => ProtoKey::F4,
+        P::F5 => ProtoKey::F5,
+        P::F6 => ProtoKey::F6,
+        P::F7 => ProtoKey::F7,
+        P::F8 => ProtoKey::F8,
+        P::F9 => ProtoKey::F9,
+        P::F10 => ProtoKey::F10,
+        P::F11 => ProtoKey::F11,
+        P::F12 => ProtoKey::F12,
+        P::KeyA => ProtoKey::Char('a'),
+        P::KeyB => ProtoKey::Char('b'),
+        P::KeyC => ProtoKey::Char('c'),
+        P::KeyD => ProtoKey::Char('d'),
+        P::KeyE => ProtoKey::Char('e'),
+        P::KeyF => ProtoKey::Char('f'),
+        P::KeyG => ProtoKey::Char('g'),
+        P::KeyH => ProtoKey::Char('h'),
+        P::KeyI => ProtoKey::Char('i'),
+        P::KeyJ => ProtoKey::Char('j'),
+        P::KeyK => ProtoKey::Char('k'),
+        P::KeyL => ProtoKey::Char('l'),
+        P::KeyM => ProtoKey::Char('m'),
+        P::KeyN => ProtoKey::Char('n'),
+        P::KeyO => ProtoKey::Char('o'),
+        P::KeyP => ProtoKey::Char('p'),
+        P::KeyQ => ProtoKey::Char('q'),
+        P::KeyR => ProtoKey::Char('r'),
+        P::KeyS => ProtoKey::Char('s'),
+        P::KeyT => ProtoKey::Char('t'),
+        P::KeyU => ProtoKey::Char('u'),
+        P::KeyV => ProtoKey::Char('v'),
+        P::KeyW => ProtoKey::Char('w'),
+        P::KeyX => ProtoKey::Char('x'),
+        P::KeyY => ProtoKey::Char('y'),
+        P::KeyZ => ProtoKey::Char('z'),
+        P::Digit0 => ProtoKey::Char('0'),
+        P::Digit1 => ProtoKey::Char('1'),
+        P::Digit2 => ProtoKey::Char('2'),
+        P::Digit3 => ProtoKey::Char('3'),
+        P::Digit4 => ProtoKey::Char('4'),
+        P::Digit5 => ProtoKey::Char('5'),
+        P::Digit6 => ProtoKey::Char('6'),
+        P::Digit7 => ProtoKey::Char('7'),
+        P::Digit8 => ProtoKey::Char('8'),
+        P::Digit9 => ProtoKey::Char('9'),
+        P::Minus => ProtoKey::Char('-'),
+        P::Equal => ProtoKey::Char('='),
+        P::BracketLeft => ProtoKey::Char('['),
+        P::BracketRight => ProtoKey::Char(']'),
+        P::Backslash => ProtoKey::Char('\\'),
+        P::Semicolon => ProtoKey::Char(';'),
+        P::Quote => ProtoKey::Char('\''),
+        P::Backquote => ProtoKey::Char('`'),
+        P::Comma => ProtoKey::Char(','),
+        P::Period => ProtoKey::Char('.'),
+        P::Slash => ProtoKey::Char('/'),
+        _ => return None,
+    };
+    let is_mac = cfg!(any(target_os = "macos", target_os = "ios"));
+    let modifiers = ProtoModifiers {
+        ctrl: mods.ctrl || (!is_mac && mods.cmd),
+        alt: mods.alt,
+        shift: mods.shift,
+        super_key: mods.logo || (is_mac && mods.cmd),
+    };
+    if !(modifiers.ctrl || modifiers.alt || modifiers.super_key) {
+        return None;
+    }
+    Some(Hotkey {
+        modifiers,
+        key: proto_key,
+    })
+}
+
 pub(crate) fn key_event_to_hotkey(ev: &KeyEvent) -> Option<Hotkey> {
     let key = match &ev.key {
-        Key::Text(t) if t == " " => ProtoKey::Space,
+        Key::Text(t) if t == " " || t == "\u{00a0}" => ProtoKey::Space,
         Key::Command(' ') => ProtoKey::Space,
         Key::Command(ch) if ch.is_ascii_graphic() => ProtoKey::Char(ch.to_ascii_lowercase()),
         Key::Tab => ProtoKey::Tab,
