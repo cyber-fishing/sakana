@@ -38,9 +38,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// 进程级全局剪贴板隔离锁：普通全栈测试共享读锁并行执行，
+/// `l5_macos_native_bridge_headless_runtime_seam` 独占写锁避免并行测试刷新 `NSPasteboard` 或 250ms 静默窗。
+static PASTEBOARD_RWLOCK: RwLock<()> = RwLock::new(());
 
 struct TempDirGuard {
     path: PathBuf,
@@ -1981,6 +1984,7 @@ fn run_smart_monkey_seed(seed: u64, steps: usize) -> ShadowModel {
 
 #[test]
 fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let steps: usize = std::env::var("SAKANA_MONKEY_STEPS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2142,6 +2146,7 @@ fn l3_l4_l5_smart_coverage_guided_monkey_full_stack() {
 
 #[test]
 fn l4_targeted_cross_modal_stale_rows_and_settings_isolation() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("targeted-cross-modal");
     // 1. 打开应用搜索并完成查询，此时展示应用结果
     env.execute(MonkeyOp::OpenSession, "open app");
@@ -2186,6 +2191,7 @@ fn l4_targeted_cross_modal_stale_rows_and_settings_isolation() {
 
 #[test]
 fn l3_clipboard_favorites_sync_and_cold_restart_persistence() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("sync-cold-restart");
     // 1. 打开设置页关闭 force_english，验证持久化跨冷重启存活
     env.execute(MonkeyOp::OpenSettings, "open settings");
@@ -2221,6 +2227,7 @@ fn l3_clipboard_favorites_sync_and_cold_restart_persistence() {
 
 #[test]
 fn l3_inline_prompt_alias_edit_clear_and_bidirectional_sync() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("inline-prompt-alias");
     // 1. 打开剪贴板，置顶首条记录并打开“设置别名”行内输入浮层
     env.execute(MonkeyOp::OpenWithClipboard, "open clipboard");
@@ -2315,6 +2322,7 @@ fn l3_inline_prompt_alias_edit_clear_and_bidirectional_sync() {
 
 #[test]
 fn l4_corrupt_persistent_files_never_overwritten_on_live_writes() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("corrupt-non-overwrite");
     let settings_file = env.storage_root.join("settings.tsv");
     let pinned_file = env.storage_root.join("favorites/pinned.toml");
@@ -2359,6 +2367,7 @@ fn l4_corrupt_persistent_files_never_overwritten_on_live_writes() {
 
 #[test]
 fn l5_l0_script_timeout_recovery_keeps_launcher_usable() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
     let mut env = LiveMonkeyEnv::new("ext-timeout");
     std::fs::write(
         env.storage_root.join("extensions/slow.toml"),
@@ -2456,8 +2465,7 @@ fn high_entropy_spill_png_bytes() -> Vec<u8> {
 
 #[test]
 fn l5_macos_native_bridge_headless_runtime_seam() {
-    static PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
-    let _pb_guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _pb_exclusive = PASTEBOARD_RWLOCK.write().unwrap_or_else(|e| e.into_inner());
 
     let mut env = LiveMonkeyEnv::new("native-bridge-seam");
 
