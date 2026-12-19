@@ -11,9 +11,10 @@ mod icon_cache;
 
 use icon_cache::AppIconStore;
 use sakana_macos::apps::{self, DiscoveredApp};
-use sakana_macos::{launch, pasteboard};
+use sakana_macos::{launch, pasteboard, process};
 use sakana_protocol::*;
 use sakana_util_common::{matcher, pinyin_index, url, usage_bonus};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,12 +23,14 @@ const SETTING_EXTRA_DIRS: &str = "extra_dirs";
 const ACTION_REVEAL: ActionId = ActionId(1);
 const ACTION_COPY_PATH: ActionId = ActionId(2);
 const ACTION_REFRESH_CATALOG: ActionId = ActionId(3);
+const ACTION_QUIT_APP: ActionId = ActionId(4);
 const LAZY_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 struct AppEntry {
     id: u64,
     item_key: String,
+    bundle_id: Option<String>,
     display_name: Arc<str>,
     subtitle: Arc<str>,
     aliases: Vec<String>,
@@ -40,8 +43,22 @@ struct AppEntry {
 
 #[derive(Clone, Debug)]
 enum AppItemPayload {
-    App(Arc<AppEntry>),
-    OpenUrl { url: String, domain: String },
+    App {
+        entry: Arc<AppEntry>,
+        is_running: bool,
+    },
+    OpenUrl {
+        url: String,
+        domain: String,
+    },
+    CalcResult {
+        expression: String,
+        formatted: String,
+    },
+    WebSearch {
+        query: String,
+        url: String,
+    },
 }
 
 struct CatalogState {
@@ -301,6 +318,7 @@ fn build_entries(discovered: Vec<DiscoveredApp>) -> Vec<Arc<AppEntry>> {
             Arc::new(AppEntry {
                 id,
                 item_key,
+                bundle_id: app.bundle_id.map(|b| b.to_ascii_lowercase()),
                 display_name: Arc::from(app.display_name),
                 subtitle: Arc::from(subtitle),
                 aliases: app.aliases,
@@ -335,12 +353,197 @@ fn parse_extra_dirs(raw: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// 零依赖本地算式求值器（支持 `+ - * / % ^`、括号与负号；要求至少包含一个运算符，避免纯数字误触发）。
+fn eval_math_expression(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let has_op = trimmed
+        .bytes()
+        .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'^'));
+    if !has_op {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| {
+        b.is_ascii_digit()
+            || matches!(
+                b,
+                b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'(' | b')' | b'.' | b' ' | b'\t'
+            )
+    }) {
+        return None;
+    }
+    let mut parser = MathParser {
+        bytes: trimmed.as_bytes(),
+        pos: 0,
+    };
+    let val = parser.parse_expr()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() || !val.is_finite() {
+        return None;
+    }
+    if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
+        Some(format!("{}", val.round() as i64))
+    } else {
+        let s = format!("{val:.6}");
+        Some(s.trim_end_matches('0').trim_end_matches('.').to_string())
+    }
+}
+
+struct MathParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl MathParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_expr(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_term()?;
+        while let Some(op) = self.peek() {
+            match op {
+                b'+' => {
+                    self.pos += 1;
+                    lhs += self.parse_term()?;
+                }
+                b'-' => {
+                    self.pos += 1;
+                    lhs -= self.parse_term()?;
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_power()?;
+        while let Some(op) = self.peek() {
+            match op {
+                b'*' => {
+                    self.pos += 1;
+                    lhs *= self.parse_power()?;
+                }
+                b'/' => {
+                    self.pos += 1;
+                    let rhs = self.parse_power()?;
+                    if rhs == 0.0 {
+                        return None;
+                    }
+                    lhs /= rhs;
+                }
+                b'%' => {
+                    self.pos += 1;
+                    let rhs = self.parse_power()?;
+                    if rhs == 0.0 {
+                        return None;
+                    }
+                    lhs %= rhs;
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_power(&mut self) -> Option<f64> {
+        let base = self.parse_unary()?;
+        if self.peek() == Some(b'^') {
+            self.pos += 1;
+            let exp = self.parse_unary()?;
+            return Some(base.powf(exp));
+        }
+        Some(base)
+    }
+
+    fn parse_unary(&mut self) -> Option<f64> {
+        match self.peek()? {
+            b'+' => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            b'-' => {
+                self.pos += 1;
+                Some(-self.parse_unary()?)
+            }
+            b'(' => {
+                self.pos += 1;
+                let inner = self.parse_expr()?;
+                if self.peek() != Some(b')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(inner)
+            }
+            _ => self.parse_number(),
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        self.skip_ws();
+        let start = self.pos;
+        let mut saw_dot = false;
+        let mut saw_digit = false;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'0'..=b'9' => {
+                    saw_digit = true;
+                    self.pos += 1;
+                }
+                b'.' if !saw_dot => {
+                    saw_dot = true;
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        if !saw_digit {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse::<f64>()
+            .ok()
+    }
+}
+
+fn encode_search_query(q: &str) -> String {
+    let mut out = String::with_capacity(q.len());
+    for b in q.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn search_catalog(
     entries: &[Arc<AppEntry>],
     usage: Option<&UsageReader>,
+    running: &HashSet<String>,
     query: &str,
     limit: usize,
 ) -> Vec<ModuleItem> {
+    let is_running_of = |e: &AppEntry| {
+        e.bundle_id
+            .as_deref()
+            .is_some_and(|bid| running.contains(bid))
+    };
+
     let trimmed = query.trim();
     if trimmed.is_empty() {
         let mut ranked: Vec<(i32, &Arc<AppEntry>)> = entries
@@ -357,20 +560,44 @@ fn search_catalog(
         ranked.truncate(limit);
         return ranked
             .into_iter()
-            .map(|(_, e)| ModuleItem::new(ItemId(e.id), AppItemPayload::App(Arc::clone(e))))
+            .map(|(score, e)| {
+                ModuleItem::new(
+                    ItemId(e.id),
+                    AppItemPayload::App {
+                        entry: Arc::clone(e),
+                        is_running: is_running_of(e),
+                    },
+                )
+                .with_score(score)
+            })
             .collect();
     }
 
     let mut out = Vec::new();
+    if let Some(formatted) = eval_math_expression(trimmed) {
+        out.push(
+            ModuleItem::new(
+                ItemId(2),
+                AppItemPayload::CalcResult {
+                    expression: trimmed.to_string(),
+                    formatted,
+                },
+            )
+            .with_score(260),
+        );
+    }
     if url::is_http_url(trimmed) {
         let domain = url::extract_domain(trimmed);
-        out.push(ModuleItem::new(
-            ItemId(1),
-            AppItemPayload::OpenUrl {
-                url: trimmed.to_string(),
-                domain,
-            },
-        ));
+        out.push(
+            ModuleItem::new(
+                ItemId(1),
+                AppItemPayload::OpenUrl {
+                    url: trimmed.to_string(),
+                    domain,
+                },
+            )
+            .with_score(240),
+        );
     }
 
     let q_lower = trimmed.to_lowercase();
@@ -401,11 +628,35 @@ fn search_catalog(
     });
     let remaining = limit.saturating_sub(out.len());
     scored.truncate(remaining);
-    out.extend(
-        scored
-            .into_iter()
-            .map(|(_, e)| ModuleItem::new(ItemId(e.id), AppItemPayload::App(Arc::clone(e)))),
-    );
+    out.extend(scored.into_iter().map(|(score, e)| {
+        ModuleItem::new(
+            ItemId(e.id),
+            AppItemPayload::App {
+                entry: Arc::clone(e),
+                is_running: is_running_of(e),
+            },
+        )
+        // 全局混搜时给予应用轻微加权，确保应用匹配不被大量书签淹没
+        .with_score(score + 15)
+    }));
+
+    // 零命中兜底：负分条目仅在全模块混搜均无正向命中时保留展示。
+    if out.is_empty() {
+        let search_url = format!(
+            "https://www.google.com/search?q={}",
+            encode_search_query(trimmed)
+        );
+        out.push(
+            ModuleItem::new(
+                ItemId(3),
+                AppItemPayload::WebSearch {
+                    query: trimmed.to_string(),
+                    url: search_url,
+                },
+            )
+            .with_score(-1000),
+        );
+    }
     out
 }
 
@@ -493,14 +744,21 @@ impl LauncherModule for AppModule {
         Box::pin(async move {
             catalog.maybe_spawn_lazy_refresh();
             let entries = catalog.snapshot_or_wait();
-            let items = search_catalog(&entries, usage.as_ref(), &ctx.query, ctx.result_limit);
+            let running = process::running_bundle_ids();
+            let items = search_catalog(
+                &entries,
+                usage.as_ref(),
+                &running,
+                &ctx.query,
+                ctx.result_limit,
+            );
             Ok(QueryResponse { items })
         })
     }
 
     fn present(&self, item: &ModuleItem) -> ResultPresentation {
         match item.downcast_ref::<AppItemPayload>() {
-            Some(AppItemPayload::App(entry)) => {
+            Some(AppItemPayload::App { entry, is_running }) => {
                 let mut pres = ResultPresentation::new(Arc::clone(&entry.display_name));
                 pres.subtitle = Some(Arc::clone(&entry.subtitle));
                 pres.glyph = Some(Arc::from("⌘"));
@@ -512,6 +770,11 @@ impl LauncherModule for AppModule {
                 ) {
                     pres.icon = Some(ResultIcon::Raster(icon));
                 }
+                if *is_running {
+                    pres.badges.push(ResultBadge {
+                        text: Arc::from("运行中"),
+                    });
+                }
                 pres.accessory = Some(ResultAccessory::Text(Arc::from("应用")));
                 pres
             }
@@ -522,36 +785,75 @@ impl LauncherModule for AppModule {
                 pres.accessory = Some(ResultAccessory::Text(Arc::from("链接")));
                 pres
             }
+            Some(AppItemPayload::CalcResult {
+                expression,
+                formatted,
+            }) => {
+                let mut pres = ResultPresentation::new(format!("= {formatted}"));
+                pres.subtitle = Some(Arc::from(format!("{expression}  ·  回车粘贴结果")));
+                pres.glyph = Some(Arc::from("="));
+                pres.badges.push(ResultBadge {
+                    text: Arc::from("计算"),
+                });
+                pres
+            }
+            Some(AppItemPayload::WebSearch { query, url }) => {
+                let mut pres = ResultPresentation::new(format!("在浏览器中搜索「{query}」"));
+                pres.subtitle = Some(Arc::from(url.as_str()));
+                pres.glyph = Some(Arc::from("⌕"));
+                pres.badges.push(ResultBadge {
+                    text: Arc::from("网页搜索"),
+                });
+                pres
+            }
             None => ResultPresentation::new("(无效应用项)"),
         }
     }
 
     fn actions(&self, item: &ModuleItem) -> Vec<ActionDescriptor> {
         match item.downcast_ref::<AppItemPayload>() {
-            Some(AppItemPayload::App(_)) => vec![
-                ActionDescriptor::primary("打开"),
-                ActionDescriptor {
-                    id: ACTION_REVEAL,
-                    label: "在 Finder 中显示".into(),
-                    shortcut: None,
-                },
-                ActionDescriptor {
-                    id: ACTION_COPY_PATH,
-                    label: "复制路径".into(),
-                    shortcut: None,
-                },
-                ActionDescriptor {
+            Some(AppItemPayload::App { entry, is_running }) => {
+                let mut list = vec![
+                    ActionDescriptor::primary("打开"),
+                    ActionDescriptor {
+                        id: ACTION_REVEAL,
+                        label: "在 Finder 中显示".into(),
+                        shortcut: Some(Shortcut::cmd(Key::Char('r'))),
+                    },
+                    ActionDescriptor {
+                        id: ACTION_COPY_PATH,
+                        label: "复制路径".into(),
+                        shortcut: Some(Shortcut::cmd(Key::Char('c'))),
+                    },
+                ];
+                if *is_running && entry.bundle_id.is_some() {
+                    list.push(ActionDescriptor {
+                        id: ACTION_QUIT_APP,
+                        label: "退出应用".into(),
+                        shortcut: Some(Shortcut::cmd(Key::Char('q'))),
+                    });
+                }
+                list.push(ActionDescriptor {
                     id: ACTION_REFRESH_CATALOG,
                     label: "刷新应用列表".into(),
                     shortcut: None,
-                },
-            ],
-            Some(AppItemPayload::OpenUrl { .. }) => vec![
+                });
+                list
+            }
+            Some(AppItemPayload::OpenUrl { .. } | AppItemPayload::WebSearch { .. }) => vec![
                 ActionDescriptor::primary("在默认浏览器打开"),
                 ActionDescriptor {
                     id: ACTION_COPY_PATH,
                     label: "复制链接".into(),
-                    shortcut: None,
+                    shortcut: Some(Shortcut::cmd(Key::Char('c'))),
+                },
+            ],
+            Some(AppItemPayload::CalcResult { .. }) => vec![
+                ActionDescriptor::primary("粘贴计算结果"),
+                ActionDescriptor {
+                    id: ACTION_COPY_PATH,
+                    label: "仅复制结果".into(),
+                    shortcut: Some(Shortcut::cmd(Key::Char('c'))),
                 },
             ],
             None => Vec::new(),
@@ -570,7 +872,18 @@ impl LauncherModule for AppModule {
                 return ModuleOutcome::keep_open_and_refresh();
             }
             match payload {
-                AppItemPayload::App(entry) => {
+                AppItemPayload::App { entry, .. } => {
+                    if action == ACTION_QUIT_APP {
+                        let Some(bid) = entry.bundle_id.as_deref() else {
+                            return ModuleOutcome::failed(ModuleError::InvalidState(
+                                "缺少应用 Bundle ID".into(),
+                            ));
+                        };
+                        return match process::quit_app(bid) {
+                            Ok(()) => ModuleOutcome::keep_open_and_refresh(),
+                            Err(msg) => ModuleOutcome::failed(ModuleError::Io(msg)),
+                        };
+                    }
                     let res = match action {
                         ActionId::PRIMARY => launch::open_path(&entry.bundle_path),
                         ACTION_REVEAL => launch::reveal_in_finder(&entry.bundle_path),
@@ -590,13 +903,22 @@ impl LauncherModule for AppModule {
                         Err(msg) => ModuleOutcome::failed(ModuleError::Io(msg)),
                     }
                 }
-                AppItemPayload::OpenUrl { url, .. } => {
+                AppItemPayload::OpenUrl { url, .. } | AppItemPayload::WebSearch { url, .. } => {
                     let res = match action {
                         ActionId::PRIMARY => launch::open_url(&url, None),
                         ACTION_COPY_PATH => pasteboard::write_text(&url),
                         _ => Err("不支持的动作".into()),
                     };
                     match res {
+                        Ok(()) => ModuleOutcome::success(SessionDisposition::Close, None),
+                        Err(msg) => ModuleOutcome::failed(ModuleError::Io(msg)),
+                    }
+                }
+                AppItemPayload::CalcResult { formatted, .. } => {
+                    match pasteboard::write_text(&formatted) {
+                        Ok(()) if action == ActionId::PRIMARY => {
+                            ModuleOutcome::close_and_paste(None)
+                        }
                         Ok(()) => ModuleOutcome::success(SessionDisposition::Close, None),
                         Err(msg) => ModuleOutcome::failed(ModuleError::Io(msg)),
                     }
@@ -629,17 +951,48 @@ mod tests {
             },
         ]);
 
-        let by_initials = search_catalog(&apps, None, "bwl", 10);
+        let running = HashSet::from(["com.apple.notes".to_string()]);
+        let by_initials = search_catalog(&apps, None, &running, "bwl", 10);
         assert_eq!(by_initials.len(), 1);
+        assert!(matches!(
+            by_initials[0].downcast_ref::<AppItemPayload>(),
+            Some(AppItemPayload::App {
+                is_running: true,
+                ..
+            })
+        ));
 
-        let by_alias = search_catalog(&apps, None, "notes", 10);
+        let by_alias = search_catalog(&apps, None, &running, "notes", 10);
         assert_eq!(by_alias.len(), 1);
 
-        let by_url = search_catalog(&apps, None, "https://github.com/cyber-fishing/sakana", 10);
+        let by_url = search_catalog(
+            &apps,
+            None,
+            &running,
+            "https://github.com/cyber-fishing/sakana",
+            10,
+        );
         assert_eq!(by_url.len(), 1);
         assert!(matches!(
             by_url[0].downcast_ref::<AppItemPayload>(),
             Some(AppItemPayload::OpenUrl { .. })
+        ));
+
+        let by_math = search_catalog(&apps, None, &running, "(128 * 36) + 2^10 - 10", 10);
+        assert_eq!(by_math.len(), 1);
+        assert!(matches!(
+            by_math[0].downcast_ref::<AppItemPayload>(),
+            Some(AppItemPayload::CalcResult { formatted, .. }) if formatted == "5622"
+        ));
+        assert!(eval_math_expression("2025").is_none());
+        assert!(eval_math_expression("1 / 0").is_none());
+
+        let fallback = search_catalog(&apps, None, &running, "unlikely-query-xyz", 10);
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].score() < 0);
+        assert!(matches!(
+            fallback[0].downcast_ref::<AppItemPayload>(),
+            Some(AppItemPayload::WebSearch { .. })
         ));
     }
 

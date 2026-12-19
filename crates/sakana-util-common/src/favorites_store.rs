@@ -333,6 +333,38 @@ pub fn upsert_custom(fav_dir: &Path, mut item: CustomFavorite) -> std::io::Resul
     save_custom(fav_dir, &items)
 }
 
+/// 原地更新一条自定义收藏项（编辑标题/类型/目标/别名时保持列表顺序，Single-Writer + 坏文件免疫）。
+pub fn replace_custom(
+    fav_dir: &Path,
+    old_title: &str,
+    old_target: &str,
+    mut new_item: CustomFavorite,
+) -> std::io::Result<()> {
+    new_item.title = new_item.title.trim().to_string();
+    new_item.target = new_item.target.trim().to_string();
+    new_item.alias = new_item
+        .alias
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    if new_item.title.is_empty() || new_item.target.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "收藏标题与目标内容均不能为空",
+        ));
+    }
+    let _guard = CUSTOM_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut items = load_custom_checked(fav_dir)?;
+    if let Some(pos) = items
+        .iter()
+        .position(|existing| existing.title == old_title && existing.target == old_target)
+    {
+        items[pos] = new_item;
+    } else {
+        items.insert(0, new_item);
+    }
+    save_custom(fav_dir, &items)
+}
+
 /// 移除一条自定义收藏项（按标题 + 目标匹配，Single-Writer 串行化）。
 pub fn remove_custom(fav_dir: &Path, title: &str, target: &str) -> std::io::Result<bool> {
     let _guard = CUSTOM_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -477,6 +509,53 @@ mod tests {
         assert!(remove_custom(&dir, "GitHub", "https://github.com").unwrap());
         assert!(!remove_custom(&dir, "GitHub", "https://github.com").unwrap());
         assert!(load_custom(&dir).is_empty());
+
+        // 原地编辑自定义收藏项保留顺序并原子持久化
+        upsert_custom(
+            &dir,
+            CustomFavorite {
+                title: "Old".into(),
+                kind: FavoriteKind::Url,
+                target: "https://old.example".into(),
+                alias: Some("o".into()),
+                browser: None,
+            },
+        )
+        .unwrap();
+        replace_custom(
+            &dir,
+            "Old",
+            "https://old.example",
+            CustomFavorite {
+                title: "New".into(),
+                kind: FavoriteKind::Path,
+                target: "~/Projects".into(),
+                alias: Some("proj".into()),
+                browser: None,
+            },
+        )
+        .unwrap();
+        let after_edit = load_custom(&dir);
+        assert_eq!(after_edit.len(), 1);
+        assert_eq!(after_edit[0].title, "New");
+        assert_eq!(after_edit[0].kind, FavoriteKind::Path);
+        assert_eq!(after_edit[0].alias.as_deref(), Some("proj"));
+        assert!(
+            replace_custom(
+                &dir,
+                "New",
+                "~/Projects",
+                CustomFavorite {
+                    title: " ".into(),
+                    kind: FavoriteKind::Url,
+                    target: "x".into(),
+                    alias: None,
+                    browser: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(remove_custom(&dir, "New", "~/Projects").unwrap());
         assert!(
             upsert_custom(
                 &dir,

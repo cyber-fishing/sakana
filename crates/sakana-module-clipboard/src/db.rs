@@ -48,9 +48,16 @@ pub struct ClipRecord {
     pub height: Option<u32>,
     pub file_size: Option<u64>,
     pub alias: Option<String>,
+    pub source_app: Option<String>,
     pub is_favorite: bool,
     pub updated_at: i64,
     pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardDbStats {
+    pub total_count: usize,
+    pub favorite_count: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,6 +114,7 @@ impl ClipboardDb {
                 height INTEGER,
                 file_size INTEGER,
                 alias TEXT,
+                source_app TEXT,
                 is_favorite INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
@@ -119,6 +127,11 @@ impl ClipboardDb {
             ",
         )
         .map_err(|e| format!("初始化剪贴板表结构失败: {e}"))?;
+        // 兼容旧版本 clipboard.db：补齐 source_app 列（已存在时忽略）。
+        let _ = conn.execute(
+            "ALTER TABLE clipboard_history ADD COLUMN source_app TEXT",
+            [],
+        );
         Ok(Self { conn })
     }
 
@@ -138,8 +151,10 @@ impl ClipboardDb {
         if let Some(id) = existing {
             self.conn
                 .execute(
-                    "UPDATE clipboard_history SET updated_at = ?1 WHERE id = ?2",
-                    params![rec.updated_at, id],
+                    "UPDATE clipboard_history
+                     SET updated_at = ?1, source_app = COALESCE(?2, source_app)
+                     WHERE id = ?3",
+                    params![rec.updated_at, rec.source_app, id],
                 )
                 .map_err(|e| e.to_string())?;
             return Ok((id, false));
@@ -155,8 +170,8 @@ impl ClipboardDb {
             .execute(
                 "INSERT INTO clipboard_history (
                     id, kind, content, content_hash, image_path, preview_path, icon_path,
-                    file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    file_paths, width, height, file_size, alias, source_app, is_favorite, updated_at, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     rec.id,
                     rec.kind.as_str(),
@@ -170,6 +185,7 @@ impl ClipboardDb {
                     rec.height.map(i64::from),
                     rec.file_size.map(|v| v as i64),
                     rec.alias,
+                    rec.source_app,
                     if rec.is_favorite { 1i64 } else { 0i64 },
                     rec.updated_at,
                     rec.created_at,
@@ -192,7 +208,7 @@ impl ClipboardDb {
                 .conn
                 .prepare(
                     "SELECT id, kind, content, content_hash, image_path, preview_path, icon_path,
-                            file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at
+                            file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at, source_app
                      FROM clipboard_history
                      WHERE kind = ?1
                      ORDER BY updated_at DESC
@@ -210,7 +226,7 @@ impl ClipboardDb {
                 .conn
                 .prepare(
                     "SELECT id, kind, content, content_hash, image_path, preview_path, icon_path,
-                            file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at
+                            file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at, source_app
                      FROM clipboard_history
                      ORDER BY updated_at DESC
                      LIMIT ?1",
@@ -226,7 +242,7 @@ impl ClipboardDb {
         Ok(out)
     }
 
-    /// 全库多词 SQLite 检索（突破内存最近 600 条窗口，覆盖 content / alias / file_paths）。
+    /// 全库多词 SQLite 检索（突破内存最近 600 条窗口，覆盖 content / alias / file_paths / source_app）。
     ///
     /// - 全部词元经 `ESCAPE '\'` 字面转义并参数绑定，杜绝 LIKE 通配符滥用与注入；
     /// - 收藏项与近期项优先排序，支持按类型与链接前缀筛选。
@@ -240,7 +256,7 @@ impl ClipboardDb {
         let cap = limit.max(1) as i64;
         let mut sql = String::from(
             "SELECT id, kind, content, content_hash, image_path, preview_path, icon_path,
-                    file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at
+                    file_paths, width, height, file_size, alias, is_favorite, updated_at, created_at, source_app
              FROM clipboard_history
              WHERE 1 = 1",
         );
@@ -257,8 +273,9 @@ impl ClipboardDb {
         for token in tokens.iter().filter(|t| !t.is_empty()).take(8) {
             let pattern = format!("%{}%", escape_like_literal(&token.to_lowercase()));
             sql.push_str(
-                " AND (LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(alias, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(file_paths, '')) LIKE ? ESCAPE '\\')",
+                " AND (LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(alias, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(file_paths, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(source_app, '')) LIKE ? ESCAPE '\\')",
             );
+            owned_params.push(rusqlite::types::Value::Text(pattern.clone()));
             owned_params.push(rusqlite::types::Value::Text(pattern.clone()));
             owned_params.push(rusqlite::types::Value::Text(pattern.clone()));
             owned_params.push(rusqlite::types::Value::Text(pattern));
@@ -408,6 +425,49 @@ impl ClipboardDb {
         Ok(media)
     }
 
+    /// 统计总条数与收藏条数（供设置页展示存储健康信息）。
+    pub fn stats(&self) -> Result<ClipboardDbStats, String> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM clipboard_history", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let favs: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM clipboard_history WHERE is_favorite = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(ClipboardDbStats {
+            total_count: total.max(0) as usize,
+            favorite_count: favs.max(0) as usize,
+        })
+    }
+
+    /// 一键清空所有非收藏历史记录，返回删除条数与待清理磁盘图片路径（收藏项永久保留）。
+    pub fn clear_non_favorites(&self) -> Result<(usize, RemovedMediaPaths), String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM clipboard_history WHERE is_favorite = 0")
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+        if ids.is_empty() {
+            return Ok((0, RemovedMediaPaths::default()));
+        }
+        let media = self.collect_media_for_ids(&ids);
+        let removed = self
+            .conn
+            .execute("DELETE FROM clipboard_history WHERE is_favorite = 0", [])
+            .map_err(|e| e.to_string())?;
+        Ok((removed, media))
+    }
+
     /// 释放 SQLite 空闲页缓存（在窗口隐藏 / 内存告警时调用）。
     pub fn shrink_memory(&self) {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
@@ -475,6 +535,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
         height: height.and_then(|v| u32::try_from(v).ok()),
         file_size: file_size.and_then(|v| u64::try_from(v).ok()),
         alias: row.get(11)?,
+        source_app: row.get(15)?,
         is_favorite: fav != 0,
         updated_at: row.get(13)?,
         created_at: row.get(14)?,
@@ -499,6 +560,7 @@ mod tests {
             height: None,
             file_size: None,
             alias: None,
+            source_app: None,
             is_favorite: fav,
             updated_at: ts,
             created_at: ts,
@@ -676,6 +738,7 @@ mod tests {
                 height: None,
                 file_size: None,
                 alias,
+                source_app: None,
                 is_favorite: i % 7 == 0,
                 updated_at: 10_000 + (i as i64) * 10,
                 created_at: 10_000 + (i as i64) * 10,

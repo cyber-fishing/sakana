@@ -14,8 +14,8 @@ use image_pipeline::{
     ICON_THUMB_SIZE, PREVIEW_MAX_WIDTH, ThumbHelperOutcome, ThumbLru,
     prepare_captured_image_with_helper,
 };
-use sakana_macos::launch;
 use sakana_macos::pasteboard::{self, ClipboardCapture};
+use sakana_macos::{launch, process};
 use sakana_protocol::*;
 use sakana_util_common::favorites_store::{
     self, FavoriteKind, PinnedFavorite, favorites_dir_from_module_data, now_unix_secs, pinned_path,
@@ -61,10 +61,15 @@ pub struct ClipboardG4Transition {
     pub to: ClipboardG4State,
 }
 
+pub const KEY_CLIPBOARD_HOTKEY: &str = "module.clipboard.hotkey";
+pub const KEY_CLIPBOARD_IGNORE_APPS: &str = "module.clipboard.ignore_apps";
+
 const SETTING_TEXT_DAYS: &str = "text_retention_days";
 const SETTING_IMAGE_DAYS: &str = "image_retention_days";
 const SETTING_MAX_ITEMS: &str = "max_items";
 const SETTING_PRIMARY_ACTION: &str = "primary_action";
+const SETTING_IGNORE_APPS: &str = "ignore_apps";
+const DEFAULT_IGNORE_APPS: &str = "1Password,Bitwarden,Keychain Access,KeePassXC";
 
 const ACTION_ALT_TRANSFER: ActionId = ActionId(1);
 const ACTION_TOGGLE_FAVORITE: ActionId = ActionId(2);
@@ -83,12 +88,13 @@ enum PrimaryAction {
     Copy,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ClipboardConfig {
     text_days: i64,
     image_days: i64,
     max_items: usize,
     primary_action: PrimaryAction,
+    ignore_apps: Vec<String>,
 }
 
 impl Default for ClipboardConfig {
@@ -98,12 +104,37 @@ impl Default for ClipboardConfig {
             image_days: 7,
             max_items: 3000,
             primary_action: PrimaryAction::Paste,
+            ignore_apps: parse_ignore_apps(DEFAULT_IGNORE_APPS),
         }
     }
 }
 
+fn parse_ignore_apps(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn is_ignored_app(app: &process::FrontmostApp, ignore_list: &[String]) -> bool {
+    let name_l = app.name.to_ascii_lowercase();
+    let bid_l = app.bundle_id.to_ascii_lowercase();
+    ignore_list.iter().any(|pat| {
+        (!name_l.is_empty() && name_l.contains(pat)) || (!bid_l.is_empty() && bid_l.contains(pat))
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardStats {
+    pub total_count: usize,
+    pub favorite_count: usize,
+    pub storage_bytes: u64,
+}
+
 struct SharedState {
     db: Option<ClipboardDb>,
+    db_path: PathBuf,
     media_dir: PathBuf,
     stage_dir: PathBuf,
     fav_dir: PathBuf,
@@ -158,10 +189,10 @@ impl ClipboardHandle {
 
     /// 当 OS 剪贴板变更计数前进且不在自身写回静默窗内时，捕获并落盘一条记录。
     pub fn capture_if_changed(&self) {
-        let stage_dir = {
+        let (stage_dir, ignore_apps) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.transition_g4("clipboard_changed", ClipboardG4State::ChangeDetected);
-            g.stage_dir.clone()
+            (g.stage_dir.clone(), g.config.ignore_apps.clone())
         };
         if pasteboard::within_self_write_window() {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -177,29 +208,56 @@ impl ClipboardHandle {
                 return;
             }
         }
+        let frontmost = process::frontmost_app();
+        if let Some(app) = frontmost.as_ref()
+            && is_ignored_app(app, &ignore_apps)
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
+            return;
+        }
         let Some(capture) = pasteboard::capture_snapshot(&stage_dir) else {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
             return;
         };
-        let _ = self.record_capture_from_detected(capture);
+        let source_app = frontmost
+            .map(|f| f.name)
+            .filter(|name| !name.trim().is_empty());
+        let _ = self.record_capture_from_detected(capture, source_app);
     }
 
     /// 将一条已捕获的快照写入 SQLite 并按策略清理过期条目（单测可直接驱动）。
     pub fn record_capture(&self, capture: ClipboardCapture) -> Result<String, String> {
+        self.record_capture_with_source(capture, None)
+    }
+
+    pub fn record_capture_with_source(
+        &self,
+        capture: ClipboardCapture,
+        source_app: Option<String>,
+    ) -> Result<String, String> {
         {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.transition_g4("clipboard_changed", ClipboardG4State::ChangeDetected);
         }
-        self.record_capture_from_detected(capture)
+        self.record_capture_from_detected(capture, source_app)
     }
 
-    fn record_capture_from_detected(&self, capture: ClipboardCapture) -> Result<String, String> {
+    fn record_capture_from_detected(
+        &self,
+        capture: ClipboardCapture,
+        source_app: Option<String>,
+    ) -> Result<String, String> {
         let now = now_millis();
         let (media_dir, cfg, helper_exe) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.transition_g4("begin_capture", ClipboardG4State::Capturing);
-            (g.media_dir.clone(), g.config, g.thumb_helper_exe.clone())
+            (
+                g.media_dir.clone(),
+                g.config.clone(),
+                g.thumb_helper_exe.clone(),
+            )
         };
 
         let mut thumb_helper_outcome = ThumbHelperOutcome::NotUsed;
@@ -224,6 +282,7 @@ impl ClipboardHandle {
                     height: None,
                     file_size: None,
                     alias: None,
+                    source_app,
                     is_favorite: false,
                     updated_at: now,
                     created_at: now,
@@ -258,6 +317,7 @@ impl ClipboardHandle {
                     height: None,
                     file_size: None,
                     alias: None,
+                    source_app,
                     is_favorite: false,
                     updated_at: now,
                     created_at: now,
@@ -316,6 +376,7 @@ impl ClipboardHandle {
                     height: Some(prepared.height),
                     file_size: Some(prepared.file_size),
                     alias: None,
+                    source_app,
                     is_favorite: false,
                     updated_at: now,
                     created_at: now,
@@ -377,6 +438,50 @@ impl ClipboardHandle {
             guard.transition_g4("trim_memory", ClipboardG4State::Trimmed);
         }
     }
+
+    /// 读取剪贴板库条数与磁盘占用统计（供设置页展示）。
+    pub fn stats(&self) -> ClipboardStats {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let db_stats = guard
+            .db
+            .as_ref()
+            .and_then(|db| db.stats().ok())
+            .unwrap_or_default();
+        let db_bytes = std::fs::metadata(&guard.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let media_bytes = dir_total_bytes(&guard.media_dir);
+        ClipboardStats {
+            total_count: db_stats.total_count,
+            favorite_count: db_stats.favorite_count,
+            storage_bytes: db_bytes.saturating_add(media_bytes),
+        }
+    }
+
+    /// 清空所有非收藏历史并删除其磁盘图片产物（收藏条目永久保留）。
+    pub fn clear_non_favorites(&self) -> Result<usize, String> {
+        let (removed, media) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let db = guard
+                .db
+                .as_ref()
+                .ok_or_else(|| "剪贴板数据库未初始化".to_string())?;
+            db.clear_non_favorites()?
+        };
+        remove_files(&media.paths);
+        Ok(removed)
+    }
+}
+
+fn dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
 }
 
 pub struct ClipboardModule {
@@ -388,6 +493,7 @@ impl ClipboardModule {
     pub fn new() -> Self {
         let state = Arc::new(Mutex::new(SharedState {
             db: None,
+            db_path: PathBuf::new(),
             media_dir: PathBuf::new(),
             stage_dir: PathBuf::new(),
             fav_dir: PathBuf::new(),
@@ -471,6 +577,9 @@ fn record_matches_query(rec: &ClipRecord, q_lower: &str) -> bool {
     }
     if let Some(alias) = &rec.alias {
         keys.push(alias);
+    }
+    if let Some(src) = &rec.source_app {
+        keys.push(src);
     }
     for p in &rec.file_paths {
         keys.push(p);
@@ -566,6 +675,9 @@ fn apply_config_from_settings(cfg: &mut ClipboardConfig, settings: &ModuleSettin
             PrimaryAction::Paste
         };
     }
+    if let Some(SettingValue::String(raw)) = settings.get(SETTING_IGNORE_APPS) {
+        cfg.ignore_apps = parse_ignore_apps(raw);
+    }
 }
 
 impl Module for ClipboardModule {
@@ -582,11 +694,13 @@ impl Module for ClipboardModule {
 
         let mut guard = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
         apply_config_from_settings(&mut guard.config, &ctx.settings);
-        let cfg = guard.config;
-        if let Ok(expired) = db.prune_expired(now_millis(), cfg.text_days, cfg.image_days) {
+        let text_days = guard.config.text_days;
+        let image_days = guard.config.image_days;
+        if let Ok(expired) = db.prune_expired(now_millis(), text_days, image_days) {
             remove_files(&expired.paths);
         }
         guard.db = Some(db);
+        guard.db_path = db_path;
         guard.media_dir = media_dir;
         guard.stage_dir = stage_dir;
         guard.fav_dir = fav_dir;
@@ -615,11 +729,32 @@ impl Module for ClipboardModule {
         ];
         vec![
             SettingSpec {
+                key: SettingKey(Arc::from(KEY_CLIPBOARD_HOTKEY)),
+                label: "剪贴板 · 全局直达热键".into(),
+                description: Some("一键直接打开剪贴板历史，无需先唤起主搜索框再输入 c".into()),
+                kind: SettingKind::Hotkey,
+                default: SettingValue::Hotkey(
+                    "alt+shift+v".parse().unwrap_or_else(|_| Hotkey::default()),
+                ),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+            SettingSpec {
                 key: SettingKey(Arc::from("module.clipboard.primary_action")),
                 label: "剪贴板 · 回车默认动作".into(),
                 description: Some("选择回车时是直接粘贴到原应用，还是仅写回剪贴板".into()),
                 kind: SettingKind::Enum(PRIMARY_OPTIONS),
                 default: SettingValue::Enum("paste".into()),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+            SettingSpec {
+                key: SettingKey(Arc::from(KEY_CLIPBOARD_IGNORE_APPS)),
+                label: "剪贴板 · 忽略来源应用".into(),
+                description: Some(
+                    "逗号分隔的应用名或 Bundle ID，前台为这些应用时不记录剪贴板（保护密码与隐私）"
+                        .into(),
+                ),
+                kind: SettingKind::String,
+                default: SettingValue::String(DEFAULT_IGNORE_APPS.into()),
                 apply_policy: ApplyPolicy::Immediate,
             },
             SettingSpec {
@@ -672,6 +807,9 @@ impl Module for ClipboardModule {
                     } else {
                         PrimaryAction::Paste
                     };
+                }
+                (SETTING_IGNORE_APPS, SettingValue::String(raw)) => {
+                    guard.config.ignore_apps = parse_ignore_apps(&raw);
                 }
                 _ => {}
             }
@@ -778,11 +916,17 @@ impl LauncherModule for ClipboardModule {
             });
         }
         let with_alias_prefix = |base: String| -> Arc<str> {
+            let mut parts: Vec<String> = Vec::new();
             if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
-                Arc::from(format!("#{alias} · {base}"))
-            } else {
-                Arc::from(base)
+                parts.push(format!("#{alias}"));
             }
+            if let Some(src) = rec.source_app.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(src.to_string());
+            }
+            if !base.is_empty() {
+                parts.push(base);
+            }
+            Arc::from(parts.join(" · "))
         };
 
         match rec.kind {
@@ -815,6 +959,9 @@ impl LauncherModule for ClipboardModule {
                     ),
                     (Arc::from("时间"), Arc::from(rel_time)),
                 ];
+                if let Some(src) = rec.source_app.as_deref().filter(|s| !s.is_empty()) {
+                    metadata.push((Arc::from("来源应用"), Arc::from(src)));
+                }
                 if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
                     metadata.push((Arc::from("别名"), Arc::from(alias)));
                 }
@@ -856,6 +1003,9 @@ impl LauncherModule for ClipboardModule {
                     (Arc::from("大小"), Arc::from(size_str)),
                     (Arc::from("时间"), Arc::from(rel_time)),
                 ];
+                if let Some(src) = rec.source_app.as_deref().filter(|s| !s.is_empty()) {
+                    metadata.push((Arc::from("来源应用"), Arc::from(src)));
+                }
                 if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
                     metadata.push((Arc::from("别名"), Arc::from(alias)));
                 }
@@ -883,6 +1033,9 @@ impl LauncherModule for ClipboardModule {
                     ),
                     (Arc::from("时间"), Arc::from(rel_time)),
                 ];
+                if let Some(src) = rec.source_app.as_deref().filter(|s| !s.is_empty()) {
+                    metadata.push((Arc::from("来源应用"), Arc::from(src)));
+                }
                 if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
                     metadata.push((Arc::from("别名"), Arc::from(alias)));
                 }
@@ -925,7 +1078,7 @@ impl LauncherModule for ClipboardModule {
                 } else {
                     "粘贴到当前应用".into()
                 },
-                shortcut: None,
+                shortcut: Some(Shortcut::cmd_shift(Key::Enter)),
             },
             ActionDescriptor {
                 id: ACTION_TOGGLE_FAVORITE,
@@ -934,7 +1087,7 @@ impl LauncherModule for ClipboardModule {
                 } else {
                     "收藏到统一收藏夹".into()
                 },
-                shortcut: None,
+                shortcut: Some(Shortcut::cmd(Key::Char('p'))),
             },
             ActionDescriptor {
                 id: ACTION_EDIT_ALIAS,
@@ -943,7 +1096,7 @@ impl LauncherModule for ClipboardModule {
                 } else {
                     "设置别名".into()
                 },
-                shortcut: None,
+                shortcut: Some(Shortcut::cmd(Key::Char('e'))),
             },
         ];
         if (rec.kind == ClipKind::Text && url::is_http_url(&rec.content))
@@ -956,13 +1109,13 @@ impl LauncherModule for ClipboardModule {
                 } else {
                     "在浏览器中打开".into()
                 },
-                shortcut: None,
+                shortcut: Some(Shortcut::cmd(Key::Char('o'))),
             });
         }
         list.push(ActionDescriptor {
             id: ACTION_DELETE,
             label: "删除此条记录".into(),
-            shortcut: None,
+            shortcut: Some(Shortcut::cmd(Key::Backspace)),
         });
         list
     }
@@ -1303,6 +1456,117 @@ mod tests {
             favorites_store::load_pinned(&root.join("favorites"))[0].alias,
             None
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_app_ignore_list_stats_and_clear_non_favorites_work() {
+        let root = std::env::temp_dir().join(format!("sakana-clip-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mod_root = root.join("modules/clipboard");
+        let storage = ModuleStorage {
+            data: mod_root.join("data"),
+            state: mod_root.join("state"),
+            cache: mod_root.join("cache"),
+        };
+        std::fs::create_dir_all(&storage.data).unwrap();
+        std::fs::create_dir_all(&storage.cache).unwrap();
+
+        struct NoopLog;
+        impl ModuleLog for NoopLog {
+            fn log(&self, _: LogLevel, _: &str) {}
+        }
+        struct NoopEv;
+        impl ModuleEventSend for NoopEv {
+            fn send(&self, _: ModuleEvent) {}
+        }
+        struct NoopUsage;
+        impl UsageRead for NoopUsage {
+            fn stat(&self, _: &str, _: ActionId) -> Option<UsageStat> {
+                None
+            }
+        }
+
+        let mut module = ClipboardModule::new();
+        let handle = module.handle();
+        module
+            .load(ModuleContext {
+                module_id: ModuleId::from_static("clipboard"),
+                storage,
+                settings: ModuleSettings::default(),
+                usage: Arc::new(NoopUsage),
+                logger: Arc::new(NoopLog),
+                events: Arc::new(NoopEv),
+            })
+            .unwrap();
+
+        // 忽略名单校验
+        let ignore = parse_ignore_apps("1Password, com.bitwarden.desktop");
+        assert!(is_ignored_app(
+            &process::FrontmostApp {
+                name: "1Password".into(),
+                bundle_id: "com.1password.1password".into(),
+            },
+            &ignore
+        ));
+        assert!(!is_ignored_app(
+            &process::FrontmostApp {
+                name: "Google Chrome".into(),
+                bundle_id: "com.google.Chrome".into(),
+            },
+            &ignore
+        ));
+
+        handle
+            .record_capture_with_source(
+                ClipboardCapture::Text("first item".into()),
+                Some("Google Chrome".into()),
+            )
+            .unwrap();
+        handle
+            .record_capture_with_source(
+                ClipboardCapture::Text("pinned item".into()),
+                Some("Terminal".into()),
+            )
+            .unwrap();
+
+        // 按来源应用搜索命中
+        let from_chrome = futures::executor::block_on(module.query(QueryContext {
+            query: "chrome".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(from_chrome.items.len(), 1);
+        assert!(
+            module
+                .present(&from_chrome.items[0])
+                .subtitle
+                .as_deref()
+                .unwrap_or("")
+                .contains("Google Chrome")
+        );
+
+        // 收藏第二条后清空非收藏历史，收藏条应保留
+        let from_term = futures::executor::block_on(module.query(QueryContext {
+            query: "terminal".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        let _ = futures::executor::block_on(
+            module.activate(&from_term.items[0], ACTION_TOGGLE_FAVORITE),
+        );
+
+        let before = handle.stats();
+        assert_eq!(before.total_count, 2);
+        assert_eq!(before.favorite_count, 1);
+        assert!(before.storage_bytes > 0);
+
+        let removed = handle.clear_non_favorites().unwrap();
+        assert_eq!(removed, 1);
+        let after = handle.stats();
+        assert_eq!(after.total_count, 1);
+        assert_eq!(after.favorite_count, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
