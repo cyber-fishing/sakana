@@ -4,7 +4,7 @@
 //! `ModuleEvent::PresentationInvalidated` 通知 UI 重画。
 
 use image::{ImageFormat, RgbaImage};
-use sakana_macos::icns;
+use sakana_macos::{icns, icon};
 use sakana_protocol::{IconImage, ItemId, ModuleEvent, ModuleEventSink};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,7 +26,8 @@ const MEMORY_CACHE_CAP: usize = 4;
 struct IconTask {
     item_id: ItemId,
     cache_key: String,
-    source_path: PathBuf,
+    bundle_path: PathBuf,
+    icns_path: Option<PathBuf>,
 }
 
 struct CacheState {
@@ -96,7 +97,12 @@ impl AppIconStore {
             .name("sakana-app-icons".into())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
-                    let icon = load_or_extract(&cache_dir, &task.cache_key, &task.source_path);
+                    let icon = load_or_extract(
+                        &cache_dir,
+                        &task.cache_key,
+                        &task.bundle_path,
+                        task.icns_path.as_deref(),
+                    );
                     let changed = icon.is_some();
                     {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -133,25 +139,30 @@ impl AppIconStore {
     }
 
     /// 零 IO 查询：命中直接返回复用 `Arc` 并更新 LRU；未命中时异步排队一次提取。
+    /// 即使 `icns_path` 为 `None`（现代 macOS `Assets.car` 应用），也会按 `bundle_path` 调用
+    /// `NSWorkspace iconForFile:` 提取系统图标。
     pub fn get_or_request(
         &self,
         item_id: ItemId,
         cache_key: &str,
-        source_path: Option<&Path>,
+        bundle_path: &Path,
+        icns_path: Option<&Path>,
     ) -> Option<IconImage> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.entries.get(cache_key).cloned() {
             guard.touch(cache_key);
             return hit;
         }
-        let src = source_path?;
+        #[cfg(not(target_os = "macos"))]
+        icns_path?;
         if guard.in_flight.insert(cache_key.to_string()) {
             drop(guard);
             if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 let _ = tx.send(IconTask {
                     item_id,
                     cache_key: cache_key.to_string(),
-                    source_path: src.to_path_buf(),
+                    bundle_path: bundle_path.to_path_buf(),
+                    icns_path: icns_path.map(Path::to_path_buf),
                 });
             }
         }
@@ -167,7 +178,12 @@ fn cache_file_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
     cache_dir.join(format!("{hex}.png"))
 }
 
-fn load_or_extract(cache_dir: &Path, cache_key: &str, source_path: &Path) -> Option<IconImage> {
+fn load_or_extract(
+    cache_dir: &Path,
+    cache_key: &str,
+    bundle_path: &Path,
+    icns_path: Option<&Path>,
+) -> Option<IconImage> {
     let cached = cache_file_path(cache_dir, cache_key);
     if cached.is_file()
         && let Ok(bytes) = std::fs::read(&cached)
@@ -175,7 +191,7 @@ fn load_or_extract(cache_dir: &Path, cache_key: &str, source_path: &Path) -> Opt
     {
         return Some(icon);
     }
-    let icon = icns::load_icon_rgba(source_path, ICON_SIZE)?;
+    let icon = icon::load_app_icon_rgba(bundle_path, icns_path, ICON_SIZE)?;
     if let Some(img) = RgbaImage::from_raw(icon.width, icon.height, icon.rgba.to_vec()) {
         let mut png_bytes = Vec::new();
         let mut cursor = Cursor::new(&mut png_bytes);

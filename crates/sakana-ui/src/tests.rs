@@ -299,5 +299,535 @@ fn headless_clipboard_modal_shows_badge_split_preview_and_action_menu() {
     assert!(rt.find("settings-view").is_some());
     assert!(rt.find("setting-row-0").is_some());
     let _opts = crate::launcher_window_options();
+    let _sw_opts = crate::settings_window_options();
     let _ = PathBuf::new();
+}
+
+const CLIP_PRIMARY_OPTS: &[SettingOption] = &[
+    SettingOption {
+        value: "paste",
+        label: "粘贴到当前应用",
+    },
+    SettingOption {
+        value: "copy",
+        label: "仅复制到剪贴板",
+    },
+];
+
+fn sample_settings_model() -> sakana_core::SettingsModel {
+    sakana_core::SettingsModel {
+        rows: vec![
+            sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_LOG_FILE),
+                label: Arc::from("诊断日志"),
+                description: Some(Arc::from("打开诊断日志文件")),
+                kind: SettingKind::Path,
+                value: SettingValue::Path(PathBuf::from("/tmp/sakana.log")),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_HOTKEY),
+                label: Arc::from("全局热键"),
+                description: Some(Arc::from("唤起或隐藏启动器")),
+                kind: SettingKind::Hotkey,
+                value: SettingValue::Hotkey(Hotkey::default()),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_FORCE_ENGLISH),
+                label: Arc::from("强制切英文"),
+                description: Some(Arc::from("唤起自动切英文")),
+                kind: SettingKind::Bool,
+                value: SettingValue::Bool(true),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_HIDE_ON_FOCUS_LOSS),
+                label: Arc::from("失焦隐藏"),
+                description: None,
+                kind: SettingKind::Bool,
+                value: SettingValue::Bool(true),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_START_ON_BOOT),
+                label: Arc::from("开机自启"),
+                description: None,
+                kind: SettingKind::Bool,
+                value: SettingValue::Bool(false),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_DND_MODE),
+                label: Arc::from("免打扰模式"),
+                description: None,
+                kind: SettingKind::Bool,
+                value: SettingValue::Bool(true),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from("module.app.extra_dirs"),
+                label: Arc::from("额外应用扫描目录"),
+                description: Some(Arc::from("冒号分隔目录")),
+                kind: SettingKind::String,
+                value: SettingValue::String(String::new()),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from("module.clipboard.primary_action"),
+                label: Arc::from("剪贴板默认回车动作"),
+                description: Some(Arc::from("选择粘贴或仅复制")),
+                kind: SettingKind::Enum(CLIP_PRIMARY_OPTS),
+                value: SettingValue::Enum("paste".into()),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from("module.clipboard.retention_days"),
+                label: Arc::from("保留天数"),
+                description: None,
+                kind: SettingKind::Integer { min: 1, max: 365 },
+                value: SettingValue::Integer(30),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from("module.favorites.extra_dirs"),
+                label: Arc::from("额外浏览器书签目录"),
+                description: None,
+                kind: SettingKind::String,
+                value: SettingValue::String("~/chrome-extra".into()),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from("module.ext.trigger"),
+                label: Arc::from("扩展 · 触发词"),
+                description: None,
+                kind: SettingKind::String,
+                value: SettingValue::String("x".into()),
+            },
+        ],
+        selected: 0,
+        error: None,
+        restart_required: false,
+    }
+}
+
+fn sample_diagnostics(is_macos: bool) -> crate::SettingsDiagnostics {
+    crate::SettingsDiagnostics {
+        is_macos,
+        ax_trusted: false,
+        fda_granted: false,
+        app_count: 68,
+        pinned_count: 3,
+        custom_favorites: vec![crate::CustomFavoriteItemView {
+            title: "GitHub".into(),
+            kind: crate::CustomFavKind::Url,
+            target: "https://github.com".into(),
+            alias: Some("gh".into()),
+        }],
+        browser_bookmark_count: 42,
+        browser_sources: vec![
+            crate::BrowserSourceInfo {
+                browser_name: "Chrome".into(),
+                profile: "Default".into(),
+                count: 42,
+                permission_denied: false,
+                parse_error: false,
+            },
+            crate::BrowserSourceInfo {
+                browser_name: "Safari".into(),
+                profile: "Default".into(),
+                count: 0,
+                permission_denied: true,
+                parse_error: false,
+            },
+            crate::BrowserSourceInfo {
+                browser_name: "Edge".into(),
+                profile: "Broken".into(),
+                count: 0,
+                permission_denied: false,
+                parse_error: true,
+            },
+            crate::BrowserSourceInfo {
+                browser_name: "Arc".into(),
+                profile: "Sidebar".into(),
+                count: 0,
+                permission_denied: false,
+                parse_error: false,
+            },
+        ],
+        ext_count: 2,
+        ext_dir: "/tmp/sakana/extensions".into(),
+    }
+}
+
+fn click_key_sw(rt: &mut Runtime<crate::SettingsWindowState>, key: &str) {
+    rt.update(|_, tx| {
+        tx.scroll_into_view(key);
+    });
+    rt.frame(0.01);
+    let (cx, cy) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("expected key `{key}` in settings window"));
+    assert!(
+        cx.is_finite() && cy.is_finite() && cx >= 0.0 && cy >= 0.0,
+        "invalid center for `{key}`: ({cx}, {cy})"
+    );
+    rt.click(key);
+}
+
+#[test]
+fn headless_onboarding_wizard_walks_all_four_steps_and_completes() {
+    let actions: Arc<Mutex<Vec<crate::SettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
+
+    for dark in [true, false] {
+        let model = sample_settings_model();
+        let diag = sample_diagnostics(dark);
+        let mut state = crate::SettingsWindowState::new(
+            crate::SettingsWindowMode::Onboarding(crate::OnboardingStep::WelcomePermissions),
+            model.clone(),
+            diag.clone(),
+        );
+        let log = Arc::clone(&actions);
+        let cur_model = Arc::new(Mutex::new(model));
+        let cur_diag = Arc::new(Mutex::new(diag));
+        state.set_action_handler(Box::new(move |act| {
+            log.lock().unwrap().push(act.clone());
+            let mut m = cur_model.lock().unwrap();
+            let mut d = cur_diag.lock().unwrap();
+            match act {
+                crate::SettingsAction::ApplySetting { key, value } => {
+                    if let Some(r) = m.rows.iter_mut().find(|r| r.key.as_ref() == key) {
+                        r.value = value;
+                    }
+                }
+                crate::SettingsAction::RefreshDiagnostics => {
+                    d.ax_trusted = true;
+                    d.fda_granted = true;
+                }
+                crate::SettingsAction::RescanApps => {
+                    d.app_count += 1;
+                }
+                crate::SettingsAction::RescanFavorites => {
+                    d.browser_bookmark_count += 5;
+                }
+                _ => {}
+            }
+            Ok(crate::SettingsActionOutcome::Applied(
+                crate::SettingsRefreshPayload {
+                    model: m.clone(),
+                    diagnostics: d.clone(),
+                    notice: Some("已更新".into()),
+                },
+            ))
+        }));
+
+        let mut rt = Runtime::new(
+            state,
+            crate::settings_window_view,
+            (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+            Env {
+                system_dark: dark,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        assert!(rt.find("sw-ob-header").is_some());
+        assert!(rt.find("sw-ax-open").is_some());
+
+        // Step 1: 点击辅助功能、完全磁盘访问与重新检测
+        click_key_sw(&mut rt, "sw-ax-open");
+        click_key_sw(&mut rt, "sw-fda-open");
+        click_key_sw(&mut rt, "sw-perm-refresh");
+        rt.frame(0.05);
+        assert!(rt.state.diagnostics.ax_trusted);
+        assert!(rt.state.diagnostics.fda_granted);
+
+        // Step 1 -> Step 2
+        click_key_sw(&mut rt, "sw-ob-next");
+        rt.frame(0.1);
+        assert_eq!(
+            rt.state.mode,
+            crate::SettingsWindowMode::Onboarding(crate::OnboardingStep::HotkeyAndInput)
+        );
+
+        // 热键录制：点击进入 -> Esc 取消 -> 再次点击 -> 按 Alt+K 生效
+        click_key_sw(&mut rt, "sw-hotkey-btn");
+        rt.frame(0.12);
+        assert!(rt.state.capturing_hotkey);
+        rt.update(|s, tx| {
+            assert!(s.handle_key(&KeyEvent::from(Key::Escape), tx));
+        });
+        assert!(!rt.state.capturing_hotkey);
+        click_key_sw(&mut rt, "sw-hotkey-btn");
+        rt.frame(0.14);
+        rt.update(|s, tx| {
+            let mut ev = KeyEvent::from(Key::Text("k".into()));
+            ev.mods.alt = true;
+            assert!(s.handle_key(&ev, tx));
+        });
+        assert!(!rt.state.capturing_hotkey);
+
+        // 切换 Bool 开关
+        click_key_sw(&mut rt, "sw-setting-core.force_english");
+        rt.frame(0.16);
+
+        // Step 2 -> Step 1 -> Step 3 via step pill
+        click_key_sw(&mut rt, "sw-ob-prev");
+        rt.frame(0.18);
+        assert_eq!(
+            rt.state.mode,
+            crate::SettingsWindowMode::Onboarding(crate::OnboardingStep::WelcomePermissions)
+        );
+        click_key_sw(&mut rt, "sw-step-2");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.mode,
+            crate::SettingsWindowMode::Onboarding(crate::OnboardingStep::SourcesVerify)
+        );
+        click_key_sw(&mut rt, "sw-rescan-apps");
+        click_key_sw(&mut rt, "sw-rescan-favs");
+        click_key_sw(&mut rt, "sw-enum-module.clipboard.primary_action-copy");
+        rt.frame(0.24);
+
+        // Step 3 -> Step 4 -> Finish / Skip
+        click_key_sw(&mut rt, "sw-ob-next");
+        rt.frame(0.28);
+        assert_eq!(
+            rt.state.mode,
+            crate::SettingsWindowMode::Onboarding(crate::OnboardingStep::Ready)
+        );
+        if dark {
+            click_key_sw(&mut rt, "sw-ob-finish");
+        } else {
+            click_key_sw(&mut rt, "sw-ob-skip");
+        }
+        rt.frame(0.32);
+        assert_eq!(rt.state.mode, crate::SettingsWindowMode::Settings);
+    }
+
+    let recorded = actions.lock().unwrap();
+    assert!(recorded.iter().any(|a| matches!(
+        a,
+        crate::SettingsAction::CompleteOnboarding {
+            open_launcher: true
+        }
+    )));
+    assert!(recorded.iter().any(|a| matches!(
+        a,
+        crate::SettingsAction::CompleteOnboarding {
+            open_launcher: false
+        }
+    )));
+}
+
+#[test]
+fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() {
+    let mut model = sample_settings_model();
+    model.restart_required = true;
+    let diag = sample_diagnostics(true);
+    let state_model = Arc::new(Mutex::new(model.clone()));
+    let state_diag = Arc::new(Mutex::new(diag.clone()));
+
+    let mut state =
+        crate::SettingsWindowState::new(crate::SettingsWindowMode::Settings, model, diag);
+    let m_h = Arc::clone(&state_model);
+    let d_h = Arc::clone(&state_diag);
+    state.set_action_handler(Box::new(move |act| {
+        let mut m = m_h.lock().unwrap();
+        let mut d = d_h.lock().unwrap();
+        match act {
+            crate::SettingsAction::ApplySettingText { key, text } => {
+                if text == "bad-int" {
+                    return Err("请输入有效整数".into());
+                }
+                if let Some(r) = m.rows.iter_mut().find(|r| r.key.as_ref() == key) {
+                    r.value = match r.kind {
+                        SettingKind::Integer { .. } => {
+                            SettingValue::Integer(text.parse().unwrap_or(15))
+                        }
+                        _ => SettingValue::String(text),
+                    };
+                }
+            }
+            crate::SettingsAction::AddCustomFavorite(draft) => {
+                d.custom_favorites.push(crate::CustomFavoriteItemView {
+                    title: draft.title,
+                    kind: draft.kind,
+                    target: draft.target,
+                    alias: if draft.alias.is_empty() {
+                        None
+                    } else {
+                        Some(draft.alias)
+                    },
+                });
+            }
+            crate::SettingsAction::RemoveCustomFavorite { title, target } => {
+                d.custom_favorites
+                    .retain(|x| !(x.title == title && x.target == target));
+            }
+            crate::SettingsAction::OpenSettingPath { .. }
+            | crate::SettingsAction::OpenFullDiskAccessSettings => {
+                return Ok(crate::SettingsActionOutcome::Pending);
+            }
+            _ => {}
+        }
+        Ok(crate::SettingsActionOutcome::Applied(
+            crate::SettingsRefreshPayload {
+                model: m.clone(),
+                diagnostics: d.clone(),
+                notice: None,
+            },
+        ))
+    }));
+
+    let mut rt = Runtime::new(
+        state,
+        crate::settings_window_view,
+        (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("sw-dual-pane").is_some());
+    assert!(rt.find("sw-banner-restart").is_some());
+    // General tab Path button
+    click_key_sw(&mut rt, "sw-setting-core.log_file");
+
+    // Apps tab + inline String edit (cancel + save)
+    click_key_sw(&mut rt, "sw-tab-apps");
+    rt.frame(0.05);
+    assert_eq!(rt.state.active_tab, crate::SettingsTab::Apps);
+    click_key_sw(&mut rt, "sw-rescan-apps");
+    click_key_sw(&mut rt, "sw-setting-module.app.extra_dirs");
+    rt.frame(0.08);
+    assert!(rt.find("sw-edit-input").is_some());
+    click_key_sw(&mut rt, "sw-edit-cancel");
+    rt.frame(0.1);
+    assert!(rt.state.editing_setting.is_none());
+
+    click_key_sw(&mut rt, "sw-setting-module.app.extra_dirs");
+    rt.frame(0.12);
+    rt.state.inline_edit_mut().text = "~/MyTools".into();
+    click_key_sw(&mut rt, "sw-edit-save");
+    rt.frame(0.14);
+    assert!(rt.state.editing_setting.is_none());
+
+    // Clipboard tab + Integer validation error + Enter commit
+    click_key_sw(&mut rt, "sw-tab-clipboard");
+    rt.frame(0.16);
+    click_key_sw(&mut rt, "sw-setting-module.clipboard.retention_days");
+    rt.frame(0.18);
+    rt.state.inline_edit_mut().text = "bad-int".into();
+    rt.update(|s, tx| {
+        assert!(s.handle_key(&KeyEvent::from(Key::Enter), tx));
+    });
+    rt.frame(0.2);
+    assert!(rt.find("sw-banner-error").is_some());
+    assert!(rt.state.editing_setting.is_some());
+    rt.state.inline_edit_mut().text = "45".into();
+    rt.update(|s, tx| {
+        assert!(s.handle_key(&KeyEvent::from(Key::Enter), tx));
+    });
+    rt.frame(0.22);
+    assert!(rt.state.editing_setting.is_none());
+    assert!(rt.state.error.is_none());
+
+    // Favorites tab: Safari 权限引导 + 自定义收藏增删 + 空表校验
+    click_key_sw(&mut rt, "sw-tab-favorites");
+    rt.frame(0.24);
+    click_key_sw(&mut rt, "sw-bsrc-perm-1");
+    click_key_sw(&mut rt, "sw-fav-add"); // 空输入报错
+    rt.frame(0.26);
+    assert!(rt.state.error.is_some());
+
+    click_key_sw(&mut rt, "sw-fav-kind-path");
+    click_key_sw(&mut rt, "sw-fav-kind-snippet");
+    click_key_sw(&mut rt, "sw-fav-kind-url");
+    rt.state.fav_title.text = "Docs".into();
+    rt.state.fav_target.text = "https://docs.rs".into();
+    rt.state.fav_alias.text = "rs".into();
+    click_key_sw(&mut rt, "sw-fav-add");
+    rt.frame(0.28);
+    assert_eq!(rt.state.diagnostics.custom_favorites.len(), 2);
+    click_key_sw(&mut rt, "sw-fav-del-0");
+    rt.frame(0.3);
+    assert_eq!(rt.state.diagnostics.custom_favorites.len(), 1);
+    click_key_sw(&mut rt, "sw-fav-del-0");
+    rt.frame(0.32);
+    assert!(rt.state.diagnostics.custom_favorites.is_empty());
+
+    // Extensions tab（含空 ext_dir 与空 browser_sources 渲染分支）
+    click_key_sw(&mut rt, "sw-tab-extensions");
+    rt.frame(0.34);
+    assert_eq!(rt.state.active_tab, crate::SettingsTab::Extensions);
+
+    // 同步快照 & 外部刷新结果处理 & 重开引导 & 快捷键关闭
+    rt.update(|s, _tx| {
+        s.apply_refresh_result(Err("模拟错误".into()));
+        assert_eq!(s.error.as_deref(), Some("模拟错误"));
+        s.apply_refresh_result(Ok(crate::SettingsRefreshPayload {
+            model: sample_settings_model(),
+            diagnostics: crate::SettingsDiagnostics::default(),
+            notice: Some("同步成功".into()),
+        }));
+    });
+    rt.frame(0.36);
+    assert!(rt.find("sw-banner-notice").is_some());
+
+    click_key_sw(&mut rt, "sw-tab-favorites");
+    rt.frame(0.38);
+    click_key_sw(&mut rt, "sw-reopen-onboarding");
+    rt.frame(0.4);
+    assert_eq!(
+        rt.state.mode,
+        crate::SettingsWindowMode::Onboarding(crate::OnboardingStep::WelcomePermissions)
+    );
+    rt.update(|s, tx| {
+        s.sync_snapshot(
+            sample_settings_model(),
+            sample_diagnostics(true),
+            Some(crate::SettingsWindowMode::Settings),
+        );
+        assert!(s.handle_key(&KeyEvent::from(Key::Escape), tx));
+        let mut cmd_w = KeyEvent::from(Key::Text("w".into()));
+        cmd_w.mods.cmd = true;
+        assert!(s.handle_key(&cmd_w, tx));
+    });
+}
+
+#[test]
+fn headless_launcher_compact_settings_click_and_footer_settings_hook() {
+    let (state, _) = build_state(false);
+    let mut rt = Runtime::new(
+        state,
+        launcher_view,
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // 无独立设置窗回调时，点击底栏 `⌘, 设置` 打开启动器内置紧凑设置页
+    assert!(rt.find("footer-settings-btn").is_some());
+    rt.click("footer-settings-btn");
+    rt.frame(0.05);
+    assert!(rt.state.core.in_settings());
+    assert!(rt.find("setting-row-2").is_some());
+
+    // 点击 Bool 设置行（第 2 行 = core.force_english）立即翻转
+    let before = rt.state.core.force_english();
+    rt.click("setting-row-2");
+    rt.frame(0.1);
+    assert_eq!(rt.state.core.force_english(), !before);
+
+    // 返回搜索态并挂载独立设置窗回调：再次点击底栏按钮会隐藏启动器并触发独立窗口回调
+    rt.update(|s, tx| {
+        s.core.dismiss_settings();
+        s.core.open_session();
+        s.after_core_change(true, tx);
+    });
+    let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opened_flag = Arc::clone(&opened);
+    rt.state.set_open_settings_window_hook(Box::new(move || {
+        opened_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    rt.frame(0.15);
+    rt.click("footer-settings-btn");
+    rt.frame(0.2);
+    assert!(opened.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!rt.state.core.is_visible());
 }

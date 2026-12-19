@@ -20,8 +20,9 @@ pub use event::{ActivationTicket, CoreEvent, HostEvent, QueryTicket};
 pub use registry::{ModuleRegistry, RegistryError};
 pub use session::{ActionMenuState, ActivationOrigin, InlinePromptState, SessionId, SessionState};
 pub use settings::{
-    ApplyHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HOTKEY, KEY_START_ON_BOOT,
-    NotifyDndMode, OpenPath, SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
+    ApplyHotkey, ApplyStartOnBoot, KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HIDE_ON_FOCUS_LOSS,
+    KEY_HOTKEY, KEY_LOG_FILE, KEY_ONBOARDING_COMPLETED, KEY_START_ON_BOOT, NotifyDndMode, OpenPath,
+    SettingsHost, SettingsModel, SettingsRow, SettingsViewState,
 };
 pub use spawner::TaskSpawner;
 pub use state_graph::{
@@ -524,6 +525,21 @@ impl Core {
         self.settings_view
             .as_ref()
             .map(|view| self.settings.model(view))
+    }
+
+    /// 独立设置窗 / 首次引导向导读取全部设置的只读快照（与启动器当前是否可见或处于设置页无关）。
+    pub fn settings_snapshot(&self) -> SettingsModel {
+        self.settings.model(&SettingsViewState::default())
+    }
+
+    /// 首次启动配置向导是否已完成。
+    pub fn onboarding_completed(&self) -> bool {
+        self.settings.onboarding_completed()
+    }
+
+    /// 记录或重置首次启动配置向导完成状态（原子落盘至 `settings.tsv`）。
+    pub fn set_onboarding_completed(&mut self, completed: bool) {
+        self.settings.set_onboarding_completed(completed);
     }
 
     pub fn settings_select_next(&mut self) {

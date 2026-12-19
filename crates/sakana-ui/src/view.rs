@@ -4,7 +4,8 @@ use crate::state::{LauncherState, VISIBLE_ROWS};
 use crate::theme::Palette;
 use rune::tok::TextStyle;
 use rune::{
-    Color, Cx, El, KeyEvent, SurfaceFit, SystemMaterial, Tx, col, el, row, spacer, text, text_input,
+    Color, Cx, El, KeyEvent, ScrollSpec, SurfaceFit, SystemMaterial, Tx, col, el, row, spacer,
+    text, text_input,
 };
 use sakana_core::{ActionMenuModel, InlinePromptModel, SettingsModel, SettingsRow};
 use sakana_protocol::{
@@ -513,7 +514,13 @@ fn settings_view(s: &LauncherState, model: &SettingsModel, p: &Palette) -> El {
         .child(spacer())
         .child(keycap("Esc 返回", p));
 
-    let mut rows_col = col().key("settings-list").grow(1.0).padding(8.0).gap(3.0);
+    let mut rows_col = col()
+        .key("settings-list")
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(8.0)
+        .gap(3.0)
+        .scroll(ScrollSpec::default());
     for (idx, r) in model.rows.iter().enumerate() {
         let selected = idx == model.selected;
         rows_col = rows_col.child(settings_row_view(s, idx, r, selected, p));
@@ -623,6 +630,9 @@ fn settings_row_view(
         } else {
             Color::TRANSPARENT
         })
+        .on_press(move |st: &mut LauncherState, tx: &mut Tx| {
+            st.click_settings_row(index, tx);
+        })
         .child(text(r.label.as_ref()).font(FONT_BODY).color(p.text))
         .child(spacer())
         .child(value_slot)
@@ -645,6 +655,12 @@ fn footer_bar(s: &LauncherState, p: &Palette) -> El {
         text(count_hint).font(FONT_META).color(p.text_muted)
     };
 
+    let settings_btn = keycap("⌘, 设置", p).key("footer-settings-btn").on_press(
+        |st: &mut LauncherState, tx: &mut Tx| {
+            st.request_open_settings(tx);
+        },
+    );
+
     row()
         .key("footer-bar")
         .h(30.0)
@@ -655,7 +671,7 @@ fn footer_bar(s: &LauncherState, p: &Palette) -> El {
         .child(spacer())
         .child(keycap("↵ 执行", p))
         .child(keycap("⇥ 动作", p))
-        .child(keycap("⌘, 设置", p))
+        .child(settings_btn)
 }
 
 fn bool_switch(on: bool, p: &Palette) -> El {

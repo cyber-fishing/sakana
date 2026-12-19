@@ -56,9 +56,18 @@ def main() -> int:
     if not bridge_out.startswith("[OK] native-bridge:"):
         print(f"FAIL: unexpected --verify-macos-bridge output: {bridge_out!r}", file=sys.stderr)
         return 1
-    if sys.platform == "darwin" and "sys_apps=0" in bridge_out:
-        print(f"FAIL: macOS /System/Applications scan returned 0 apps: {bridge_out!r}", file=sys.stderr)
-        return 1
+    if sys.platform == "darwin":
+        if "sys_apps=0" in bridge_out:
+            print(f"FAIL: macOS /System/Applications scan returned 0 apps: {bridge_out!r}", file=sys.stderr)
+            return 1
+        if "icon_ok=true" not in bridge_out:
+            print(f"FAIL: macOS NSWorkspace app icon extraction failed: {bridge_out!r}", file=sys.stderr)
+            return 1
+        if binary.parent.name == "MacOS":
+            icns = binary.parent.parent / "Resources" / "AppIcon.icns"
+            if not icns.is_file() or not icns.read_bytes().startswith(b"icns"):
+                print(f"FAIL: missing or invalid bundle icon: {icns}", file=sys.stderr)
+                return 1
 
     with tempfile.TemporaryDirectory(prefix="sakana-smoke-") as tmp:
         tmp_dir = pathlib.Path(tmp)

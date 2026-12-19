@@ -198,15 +198,31 @@ impl CatalogGate {
     }
 }
 
-/// 供编排层在隐藏/休眠/内存告警时释放 64px 应用图标缓存的轻量句柄。
+/// 供编排层与设置页使用的应用模块轻量句柄（回收图标缓存 / 查询已索引数量 / 触发重扫）。
 #[derive(Clone)]
 pub struct AppTrimHandle {
     icons: Arc<AppIconStore>,
+    catalog: Arc<CatalogGate>,
 }
 
 impl AppTrimHandle {
     pub fn trim_memory(&self) {
         self.icons.trim_memory();
+    }
+
+    pub fn app_count(&self) -> usize {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .as_ref()
+            .map_or(0, |v| v.len())
+    }
+
+    pub fn rescan_now(&self) -> usize {
+        self.catalog.rescan_now();
+        self.app_count()
     }
 }
 
@@ -240,10 +256,11 @@ impl AppModule {
         m
     }
 
-    /// 返回用于休眠/内存告警回收 64px 图标缓存的轻量句柄。
+    /// 返回用于休眠/内存告警回收 64px 图标缓存及设置页状态诊断的轻量句柄。
     pub fn trim_handle(&self) -> AppTrimHandle {
         AppTrimHandle {
             icons: Arc::clone(&self.icons),
+            catalog: Arc::clone(&self.catalog),
         }
     }
 }
@@ -279,7 +296,7 @@ fn build_entries(discovered: Vec<DiscoveredApp>) -> Vec<Arc<AppEntry>> {
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| app.bundle_path.to_string_lossy().into_owned());
-            let icon_cache_key = format!("{item_key}@{}", app.bundle_path.display());
+            let icon_cache_key = format!("v2:{item_key}@{}", app.bundle_path.display());
             let id = stable_app_id(&item_key);
             Arc::new(AppEntry {
                 id,
@@ -490,6 +507,7 @@ impl LauncherModule for AppModule {
                 if let Some(icon) = self.icons.get_or_request(
                     item.id(),
                     &entry.icon_cache_key,
+                    &entry.bundle_path,
                     entry.icon_path.as_deref(),
                 ) {
                     pres.icon = Some(ResultIcon::Raster(icon));
@@ -777,5 +795,67 @@ mod tests {
             .unwrap()
             .id;
         assert_eq!(id_before, id_after);
+    }
+
+    #[test]
+    fn trim_handle_reports_count_and_rescans_new_apps() {
+        let root = std::env::temp_dir().join(format!("sakana-app-rescan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps_dir = root.join("Apps");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+
+        struct NoopLog;
+        impl ModuleLog for NoopLog {
+            fn log(&self, _: LogLevel, _: &str) {}
+        }
+        struct NoopEv;
+        impl ModuleEventSend for NoopEv {
+            fn send(&self, _: ModuleEvent) {}
+        }
+        struct NoopUsage;
+        impl UsageRead for NoopUsage {
+            fn stat(&self, _: &str, _: ActionId) -> Option<UsageStat> {
+                None
+            }
+        }
+
+        let mut module = AppModule::with_roots(vec![apps_dir.clone()]);
+        let handle = module.trim_handle();
+        module
+            .load(ModuleContext {
+                module_id: ModuleId::from_static("app"),
+                storage: ModuleStorage {
+                    data: root.join("data"),
+                    state: root.join("state"),
+                    cache: root.join("cache"),
+                },
+                settings: ModuleSettings::default(),
+                usage: Arc::new(NoopUsage),
+                logger: Arc::new(NoopLog),
+                events: Arc::new(NoopEv),
+            })
+            .unwrap();
+
+        assert_eq!(handle.rescan_now(), 0);
+        assert_eq!(handle.app_count(), 0);
+
+        let fake_app = apps_dir.join("SakanaNote.app/Contents");
+        std::fs::create_dir_all(&fake_app).unwrap();
+        std::fs::write(
+            fake_app.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>SakanaNote</string>
+  <key>CFBundleIdentifier</key><string>com.test.sakananote</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        assert_eq!(handle.rescan_now(), 1);
+        assert_eq!(handle.app_count(), 1);
+        handle.trim_memory();
+        module.unload();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

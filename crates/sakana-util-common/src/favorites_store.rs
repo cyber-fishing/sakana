@@ -15,12 +15,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 进程内 Single-Writer 互斥锁，杜绝 Clipboard 与 Favorites 并发改写 `pinned.toml` 导致丢更新。
 static PINNED_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static CUSTOM_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static PINNED_REV: AtomicU64 = AtomicU64::new(1);
+static CUSTOM_REV: AtomicU64 = AtomicU64::new(1);
 
 /// 进程内 `pinned.toml` 写入版本号（用于子毫秒级跨模块双向同步与刷新）。
 pub fn pinned_revision() -> u64 {
     PINNED_REV.load(Ordering::Acquire)
+}
+
+/// 进程内 `custom.toml` 写入版本号（用于设置页/引导页可视化增删后即时刷新收藏夹）。
+pub fn custom_revision() -> u64 {
+    CUSTOM_REV.load(Ordering::Acquire)
 }
 
 pub const PINNED_FILE: &str = "pinned.toml";
@@ -268,13 +275,75 @@ pub fn ensure_custom_seeded(fav_dir: &Path) -> PathBuf {
 }
 
 pub fn load_custom(fav_dir: &Path) -> Vec<CustomFavorite> {
+    load_custom_checked(fav_dir).unwrap_or_default()
+}
+
+/// 严格读取 `custom.toml`：不存在或空白返回空列表；解析损坏时返回 `InvalidData` 停写保护原字节。
+pub fn load_custom_checked(fav_dir: &Path) -> std::io::Result<Vec<CustomFavorite>> {
     let path = custom_path(fav_dir);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     toml::from_str::<CustomFileDoc>(&raw)
         .map(|d| d.favorites)
-        .unwrap_or_default()
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("custom.toml 已损坏，已暂停写入以保护原文件: {e}"),
+            )
+        })
+}
+
+pub fn save_custom(fav_dir: &Path, items: &[CustomFavorite]) -> std::io::Result<()> {
+    std::fs::create_dir_all(fav_dir)?;
+    let doc = CustomFileDoc {
+        favorites: items.to_vec(),
+    };
+    let text = toml::to_string_pretty(&doc).map_err(std::io::Error::other)?;
+    atomic_write(&custom_path(fav_dir), text.as_bytes())?;
+    CUSTOM_REV.fetch_add(1, Ordering::Release);
+    Ok(())
+}
+
+/// 新增或更新一条自定义收藏项（Single-Writer 串行化 + `fsync` 原子落盘 + 坏文件免疫）。
+pub fn upsert_custom(fav_dir: &Path, mut item: CustomFavorite) -> std::io::Result<()> {
+    item.title = item.title.trim().to_string();
+    item.target = item.target.trim().to_string();
+    item.alias = item
+        .alias
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    if item.title.is_empty() || item.target.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "收藏标题与目标内容均不能为空",
+        ));
+    }
+    let _guard = CUSTOM_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut items = load_custom_checked(fav_dir)?;
+    items.retain(|existing| {
+        !(existing.title.eq_ignore_ascii_case(&item.title) && existing.target == item.target)
+    });
+    items.insert(0, item);
+    save_custom(fav_dir, &items)
+}
+
+/// 移除一条自定义收藏项（按标题 + 目标匹配，Single-Writer 串行化）。
+pub fn remove_custom(fav_dir: &Path, title: &str, target: &str) -> std::io::Result<bool> {
+    let _guard = CUSTOM_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut items = load_custom_checked(fav_dir)?;
+    let before = items.len();
+    items.retain(|existing| !(existing.title == title && existing.target == target));
+    if items.len() == before {
+        return Ok(false);
+    }
+    save_custom(fav_dir, &items)?;
+    Ok(true)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -388,6 +457,57 @@ mod tests {
         let path = ensure_custom_seeded(&dir);
         assert!(path.exists());
         assert!(load_custom(&dir).is_empty());
+
+        let rev_before = custom_revision();
+        let entry = CustomFavorite {
+            title: "  GitHub ".into(),
+            kind: FavoriteKind::Url,
+            target: " https://github.com ".into(),
+            alias: Some("  gh ".into()),
+            browser: None,
+        };
+        upsert_custom(&dir, entry).unwrap();
+        assert!(custom_revision() > rev_before);
+        let loaded = load_custom(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "GitHub");
+        assert_eq!(loaded[0].target, "https://github.com");
+        assert_eq!(loaded[0].alias.as_deref(), Some("gh"));
+
+        assert!(remove_custom(&dir, "GitHub", "https://github.com").unwrap());
+        assert!(!remove_custom(&dir, "GitHub", "https://github.com").unwrap());
+        assert!(load_custom(&dir).is_empty());
+        assert!(
+            upsert_custom(
+                &dir,
+                CustomFavorite {
+                    title: " ".into(),
+                    kind: FavoriteKind::Snippet,
+                    target: "x".into(),
+                    alias: None,
+                    browser: None,
+                },
+            )
+            .is_err()
+        );
+
+        // 损坏 custom.toml 拒绝覆写原字节
+        let corrupt = b"[[favorites]\nbroken = [unclosed\x00";
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(
+            upsert_custom(
+                &dir,
+                CustomFavorite {
+                    title: "Ok".into(),
+                    kind: FavoriteKind::Snippet,
+                    target: "val".into(),
+                    alias: None,
+                    browser: None,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

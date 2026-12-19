@@ -52,6 +52,7 @@ pub struct LauncherState {
     effect_handler: Option<EffectHandler>,
     clipboard_hook: Option<Box<dyn Fn()>>,
     trim_hook: Option<Box<dyn Fn()>>,
+    open_settings_window_hook: Option<Box<dyn Fn()>>,
     pump_started: bool,
 }
 
@@ -92,6 +93,7 @@ impl LauncherState {
             effect_handler: None,
             clipboard_hook: None,
             trim_hook: None,
+            open_settings_window_hook: None,
             pump_started: false,
         }
     }
@@ -106,6 +108,45 @@ impl LauncherState {
 
     pub fn set_trim_hook(&mut self, hook: Box<dyn Fn()>) {
         self.trim_hook = Some(hook);
+    }
+
+    /// 宿主双窗模式注入：按下 `⌘,` 或点击底栏「设置」时隐藏启动器并唤起独立设置窗口。
+    pub fn set_open_settings_window_hook(&mut self, hook: Box<dyn Fn()>) {
+        self.open_settings_window_hook = Some(hook);
+    }
+
+    pub fn request_open_settings(&mut self, tx: &mut Tx) {
+        if self.open_settings_window_hook.is_some() {
+            self.core.close_session();
+            self.after_core_change(true, tx);
+            if let Some(cb) = self.open_settings_window_hook.as_ref() {
+                cb();
+            }
+        } else {
+            tx.motion(rune::tok::motion::SNAPPY);
+            self.core.open_settings();
+            self.after_core_change(true, tx);
+        }
+    }
+
+    pub fn click_settings_row(&mut self, index: usize, tx: &mut Tx) {
+        let Some(model) = self.core.settings_model() else {
+            return;
+        };
+        if index >= model.rows.len() {
+            return;
+        }
+        let cur = model.selected;
+        if index > cur {
+            for _ in 0..(index - cur) {
+                self.core.settings_select_next();
+            }
+        } else {
+            for _ in 0..(cur - index) {
+                self.core.settings_select_prev();
+            }
+        }
+        self.activate_selected_setting(tx);
     }
 
     pub fn notify_clipboard_changed(&self) {
@@ -703,15 +744,13 @@ impl LauncherState {
             return self.handle_settings_key(ev, tx);
         }
 
-        // Cmd+, / Ctrl+, 直达设置页（隐藏态不消费）
+        // Cmd+, / Ctrl+, 直达设置页（隐藏态不消费；双窗宿主下自动打开独立设置窗）
         if self.core.is_visible()
             && (ev.is_command(',')
                 || ((ev.mods.cmd || ev.mods.ctrl)
                     && matches!(ev.key, Key::Text(ref t) if t == ",")))
         {
-            tx.motion(rune::tok::motion::SNAPPY);
-            self.core.open_settings();
-            self.after_core_change(true, tx);
+            self.request_open_settings(tx);
             return true;
         }
 
@@ -1121,7 +1160,7 @@ impl LauncherState {
     }
 }
 
-fn key_event_to_hotkey(ev: &KeyEvent) -> Option<Hotkey> {
+pub(crate) fn key_event_to_hotkey(ev: &KeyEvent) -> Option<Hotkey> {
     let key = match &ev.key {
         Key::Text(t) if t == " " => ProtoKey::Space,
         Key::Command(' ') => ProtoKey::Space,

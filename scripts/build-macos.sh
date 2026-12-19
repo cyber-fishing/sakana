@@ -22,6 +22,10 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/sakana"
 cp "$ROOT/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
+if [[ ! -f "$ROOT/macos/AppIcon.icns" ]]; then
+  python3 "$ROOT/scripts/gen-macos-icon.py" "$ROOT/macos/AppIcon.icns"
+fi
+cp "$ROOT/macos/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 chmod +x "$APP_DIR/Contents/MacOS/sakana"
 
 if command -v codesign >/dev/null 2>&1; then

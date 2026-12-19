@@ -1,11 +1,13 @@
 //! sakana-module-favorites —— 统一收藏夹（方案 A，触发词 `f` / `b`）。
 //!
-//! 聚合三类高频常用物（均按 mtime 懒刷新，零常驻 watcher）：
+//! 聚合三类高频常用物（零常驻 watcher，按需轻指纹 + 定期重新发现源）：
 //! 1. 剪贴板置顶收藏项（`favorites/pinned.toml`：文本片段 / 链接 / 图片 / 文件）
 //! 2. 自定义快捷收藏（`favorites/custom.toml`：URL / 本地路径 / 文本片段）
-//! 3. macOS 浏览器书签（Chrome / Arc / Edge / Brave / Safari）
+//! 3. 主流浏览器书签（Chrome 全渠道与多 Profile / Arc / Safari / Edge / Brave / Vivaldi / Opera / Dia / Comet / Firefox / Zen）
 
 mod browsers;
+
+pub use browsers::{BrowserSourceStatus, SourceScanState};
 
 use sakana_macos::{launch, pasteboard};
 use sakana_protocol::*;
@@ -16,26 +18,77 @@ use sakana_util_common::favorites_store::{
 use sakana_util_common::{matcher, pinyin_index, url, usage_bonus};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+pub const KEY_EXTRA_DIRS: &str = "module.favorites.extra_dirs";
 
 const ACTION_SECONDARY: ActionId = ActionId(1);
 const ACTION_UNPIN: ActionId = ActionId(2);
 const ACTION_EDIT_ALIAS: ActionId = ActionId(3);
+/// 每隔该间隔（或首次扫描结果为空、或显式 force_rescan）重新探测浏览器目录，
+/// 防止安装后新开启 Chrome Profile 或刚授予完全磁盘访问权限时永远无法被发现。
+const REDISCOVER_INTERVAL: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FavSource {
     Pinned,
     Custom,
-    Browser(&'static str),
+    Browser(Arc<str>),
 }
 
 impl FavSource {
-    fn badge_label(self) -> &'static str {
+    fn badge_label(&self) -> &str {
         match self {
             Self::Pinned => "置顶",
             Self::Custom => "收藏",
-            Self::Browser(name) => name,
+            Self::Browser(name) => name.as_ref(),
         }
+    }
+}
+
+/// 供独立设置窗与首次引导页展示的收藏夹实时扫描诊断快照。
+#[derive(Clone, Debug, Default)]
+pub struct FavoritesScanSnapshot {
+    pub fav_dir: PathBuf,
+    pub pinned_count: usize,
+    pub custom_count: usize,
+    pub browser_bookmark_count: usize,
+    pub browser_sources: Vec<BrowserSourceStatus>,
+}
+
+/// 供宿主查询扫描诊断或触发立即重扫的轻量句柄（与 `FavoritesModule` 共享缓存，零额外线程）。
+#[derive(Clone)]
+pub struct FavoritesHandle {
+    cache: Arc<Mutex<CacheSnapshot>>,
+}
+
+impl FavoritesHandle {
+    pub fn scan_report(&self) -> FavoritesScanSnapshot {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.refresh_if_needed(false);
+        guard.snapshot()
+    }
+
+    pub fn force_rescan(&self) -> FavoritesScanSnapshot {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.refresh_if_needed(true);
+        guard.snapshot()
+    }
+
+    pub fn fav_dir(&self) -> PathBuf {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fav_dir
+            .clone()
+    }
+
+    pub fn custom_file_path(&self) -> PathBuf {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .custom_file_path
+            .clone()
     }
 }
 
@@ -64,24 +117,49 @@ struct CacheSnapshot {
     fav_dir: PathBuf,
     home_dir: Option<PathBuf>,
     custom_file_path: PathBuf,
+    extra_dirs: Vec<PathBuf>,
     loaded: bool,
     pinned_rev: u64,
+    custom_rev: u64,
     pinned_mtime: Option<SystemTime>,
     custom_mtime: Option<SystemTime>,
+    last_discover_at: Option<Instant>,
     browser_fp: Vec<(PathBuf, Option<SystemTime>)>,
+    pinned_count: usize,
+    custom_count: usize,
+    browser_bookmark_count: usize,
+    browser_sources: Vec<BrowserSourceStatus>,
     entries: Arc<Vec<Arc<FavoriteEntry>>>,
 }
 
 impl CacheSnapshot {
-    fn refresh_if_needed(&mut self) -> Arc<Vec<Arc<FavoriteEntry>>> {
+    fn snapshot(&self) -> FavoritesScanSnapshot {
+        FavoritesScanSnapshot {
+            fav_dir: self.fav_dir.clone(),
+            pinned_count: self.pinned_count,
+            custom_count: self.custom_count,
+            browser_bookmark_count: self.browser_bookmark_count,
+            browser_sources: self.browser_sources.clone(),
+        }
+    }
+
+    fn refresh_if_needed(&mut self, force: bool) -> Arc<Vec<Arc<FavoriteEntry>>> {
         let p_rev = favorites_store::pinned_revision();
+        let c_rev = favorites_store::custom_revision();
         let p_mtime = file_mtime(&pinned_path(&self.fav_dir));
         let c_mtime = file_mtime(&custom_path(&self.fav_dir));
         let b_paths: Vec<PathBuf> = self.browser_fp.iter().map(|(p, _)| p.clone()).collect();
-        let b_changed = !self.loaded || browsers::fingerprint(&b_paths) != self.browser_fp;
+        let should_rediscover = force
+            || !self.loaded
+            || self.browser_fp.is_empty()
+            || self
+                .last_discover_at
+                .is_none_or(|t| t.elapsed() >= REDISCOVER_INTERVAL);
+        let b_changed = should_rediscover || browsers::fingerprint(&b_paths) != self.browser_fp;
 
         if !b_changed
             && p_rev == self.pinned_rev
+            && c_rev == self.custom_rev
             && p_mtime == self.pinned_mtime
             && c_mtime == self.custom_mtime
         {
@@ -92,13 +170,17 @@ impl CacheSnapshot {
         let mut next_id = 1u64;
 
         // 1. 剪贴板置顶收藏项
-        for pin in favorites_store::load_pinned(&self.fav_dir) {
+        let pinned_items = favorites_store::load_pinned(&self.fav_dir);
+        self.pinned_count = pinned_items.len();
+        for pin in pinned_items {
             list.push(Arc::new(entry_from_pinned(next_id, pin)));
             next_id += 1;
         }
 
         // 2. 用户自定义快捷收藏（favorites/custom.toml）
-        for custom in favorites_store::load_custom(&self.fav_dir) {
+        let custom_items = favorites_store::load_custom(&self.fav_dir);
+        self.custom_count = custom_items.len();
+        for custom in custom_items {
             let expanded = expand_tilde(&custom.target, self.home_dir.as_deref());
             let domain = if custom.kind == FavoriteKind::Url {
                 url::extract_domain(&expanded)
@@ -132,19 +214,22 @@ impl CacheSnapshot {
             next_id += 1;
         }
 
-        // 3. 浏览器书签（macOS Chrome / Arc / Edge / Brave / Safari）
+        // 3. 浏览器书签（Chrome 全渠道与多 Profile + 其余主流浏览器 + 额外目录）
         if let Some(home) = &self.home_dir {
-            let (bookmarks, fp) = browsers::load_all_bookmarks(home);
+            let (bookmarks, fp, statuses) = browsers::load_all_bookmarks(home, &self.extra_dirs);
             self.browser_fp = fp;
+            self.browser_bookmark_count = bookmarks.len();
+            self.browser_sources = statuses;
             for bm in bookmarks {
                 let domain = url::extract_domain(&bm.url);
                 let (py_full, py_init) = pinyin_index::keys(&bm.title);
                 let item_key = format!("bm:{}:{}", bm.browser_name, bm.url);
+                let browser_label: Arc<str> = Arc::from(bm.browser_name.as_str());
                 list.push(Arc::new(FavoriteEntry {
                     id: next_id,
                     item_key,
                     pinned_id: None,
-                    source: FavSource::Browser(bm.browser_name),
+                    source: FavSource::Browser(browser_label),
                     kind: FavoriteKind::Url,
                     title: Arc::from(bm.title),
                     subtitle: Arc::from(domain.as_str()),
@@ -152,7 +237,7 @@ impl CacheSnapshot {
                     file_paths: Vec::new(),
                     image_path: None,
                     image_dims: None,
-                    browser_app: Some(bm.browser_app.to_string()),
+                    browser_app: Some(bm.browser_app),
                     alias: None,
                     domain,
                     pinyin_full: py_full,
@@ -160,15 +245,29 @@ impl CacheSnapshot {
                 }));
                 next_id += 1;
             }
+        } else {
+            self.browser_fp.clear();
+            self.browser_bookmark_count = 0;
+            self.browser_sources.clear();
         }
 
         self.loaded = true;
         self.pinned_rev = p_rev;
+        self.custom_rev = c_rev;
         self.pinned_mtime = p_mtime;
         self.custom_mtime = c_mtime;
+        self.last_discover_at = Some(Instant::now());
         self.entries = Arc::new(list);
         Arc::clone(&self.entries)
     }
+}
+
+fn parse_extra_dirs(raw: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    raw.split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(expand_tilde(s, home)))
+        .collect()
 }
 
 fn entry_from_pinned(id: u64, pin: PinnedFavorite) -> FavoriteEntry {
@@ -254,6 +353,13 @@ impl FavoritesModule {
         let mut m = Self::new();
         m.custom_home_override = Some(home);
         m
+    }
+
+    /// 获取供独立设置窗与引导向导查询实时扫描诊断的轻量句柄。
+    pub fn handle(&self) -> FavoritesHandle {
+        FavoritesHandle {
+            cache: Arc::clone(&self.cache),
+        }
     }
 }
 
@@ -343,11 +449,18 @@ impl Module for FavoritesModule {
         let home_dir = self
             .custom_home_override
             .clone()
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(dirs::home_dir);
+        let extra_dirs = match ctx.settings.get("extra_dirs") {
+            Some(SettingValue::String(raw)) => parse_extra_dirs(raw, home_dir.as_deref()),
+            _ => Vec::new(),
+        };
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.fav_dir = fav_dir;
         guard.home_dir = home_dir;
         guard.custom_file_path = custom_file_path;
+        guard.extra_dirs = extra_dirs;
+        guard.loaded = false;
         Ok(())
     }
 
@@ -364,17 +477,43 @@ impl Module for FavoritesModule {
             .unwrap_or_else(|e| e.into_inner())
             .custom_file_path
             .clone();
-        vec![SettingSpec {
-            key: SettingKey(Arc::from("module.favorites.custom_file")),
-            label: "收藏夹 · 自定义收藏文件".into(),
-            description: Some("回车在默认编辑器中打开 `favorites/custom.toml`，保存即生效".into()),
-            kind: SettingKind::Path,
-            default: SettingValue::Path(custom_file),
-            apply_policy: ApplyPolicy::Immediate,
-        }]
+        vec![
+            SettingSpec {
+                key: SettingKey(Arc::from("module.favorites.custom_file")),
+                label: "收藏夹 · 自定义收藏文件".into(),
+                description: Some(
+                    "回车在默认编辑器中打开 `favorites/custom.toml`，保存即生效".into(),
+                ),
+                kind: SettingKind::Path,
+                default: SettingValue::Path(custom_file),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+            SettingSpec {
+                key: SettingKey(Arc::from(KEY_EXTRA_DIRS)),
+                label: "收藏夹 · 额外浏览器书签目录".into(),
+                description: Some(
+                    "冒号分隔的额外目录或 Bookmarks 文件路径（如自定义 Chrome Profile 位置），留空自动扫描常见浏览器"
+                        .into(),
+                ),
+                kind: SettingKind::String,
+                default: SettingValue::String(String::new()),
+                apply_policy: ApplyPolicy::Immediate,
+            },
+        ]
     }
 
-    fn try_apply_settings(&mut self, _changes: SettingsChangeSet) -> Result<(), ModuleError> {
+    fn try_apply_settings(&mut self, changes: SettingsChangeSet) -> Result<(), ModuleError> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let home = guard.home_dir.clone();
+        for (k, v) in changes.changes {
+            let short = k.0.strip_prefix("module.favorites.").unwrap_or(&k.0);
+            if short == "extra_dirs"
+                && let SettingValue::String(raw) = v
+            {
+                guard.extra_dirs = parse_extra_dirs(&raw, home.as_deref());
+                guard.loaded = false;
+            }
+        }
         Ok(())
     }
 }
@@ -390,7 +529,7 @@ impl LauncherModule for FavoritesModule {
         Box::pin(async move {
             let entries = {
                 let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard.refresh_if_needed()
+                guard.refresh_if_needed(false)
             };
             let items = search_favorites(&entries, usage.as_ref(), &ctx.query, ctx.result_limit);
             Ok(QueryResponse { items })
@@ -790,6 +929,102 @@ alias = "doc"
         }))
         .unwrap();
         assert_eq!(gh.items.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rediscovers_chrome_when_initially_empty_and_applies_extra_dirs() {
+        let root =
+            std::env::temp_dir().join(format!("sakana-fav-rediscover-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mod_data = root.join("modules/favorites/data");
+        std::fs::create_dir_all(&mod_data).unwrap();
+        let fake_home = root.join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        struct NoopLog;
+        impl ModuleLog for NoopLog {
+            fn log(&self, _: LogLevel, _: &str) {}
+        }
+        struct NoopEv;
+        impl ModuleEventSend for NoopEv {
+            fn send(&self, _: ModuleEvent) {}
+        }
+        struct NoopUsage;
+        impl UsageRead for NoopUsage {
+            fn stat(&self, _: &str, _: ActionId) -> Option<UsageStat> {
+                None
+            }
+        }
+
+        let mut module = FavoritesModule::with_home(fake_home.clone());
+        let handle = module.handle();
+        module
+            .load(ModuleContext {
+                module_id: ModuleId::from_static("favorites"),
+                storage: ModuleStorage {
+                    data: mod_data,
+                    state: root.join("modules/favorites/state"),
+                    cache: root.join("modules/favorites/cache"),
+                },
+                settings: ModuleSettings::default(),
+                usage: Arc::new(NoopUsage),
+                logger: Arc::new(NoopLog),
+                events: Arc::new(NoopEv),
+            })
+            .unwrap();
+
+        // 首次扫描为空，不应被永久缓存卡死
+        let report0 = handle.scan_report();
+        assert_eq!(report0.browser_bookmark_count, 0);
+        assert!(report0.browser_sources.is_empty());
+
+        // 随后出现 Chrome Profile 书签：下一次查询立即自动发现
+        let chrome_dir = fake_home.join("Library/Application Support/Google/Chrome/Profile 2");
+        std::fs::create_dir_all(&chrome_dir).unwrap();
+        std::fs::write(
+            chrome_dir.join("Preferences"),
+            r#"{"profile":{"name":"Work"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            chrome_dir.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","children":[{"type":"url","name":"Rust Docs","url":"https://doc.rust-lang.org"}]}}}"#,
+        )
+        .unwrap();
+
+        let resp = futures::executor::block_on(module.query(QueryContext {
+            query: "rust".into(),
+            result_limit: 10,
+        }))
+        .unwrap();
+        assert_eq!(resp.items.len(), 1);
+        let report1 = handle.scan_report();
+        assert_eq!(report1.browser_bookmark_count, 1);
+        assert_eq!(report1.browser_sources.len(), 1);
+        assert_eq!(report1.browser_sources[0].browser_name, "Chrome");
+        assert_eq!(report1.browser_sources[0].profile, "Work");
+
+        // 通过 extra_dirs 配置追加自定义目录，立即生效
+        let extra = root.join("custom-browser");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(
+            extra.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","children":[{"type":"url","name":"Wox Ref","url":"https://wox-launcher.github.io"}]}}}"#,
+        )
+        .unwrap();
+        module
+            .try_apply_settings(SettingsChangeSet {
+                changes: vec![(
+                    SettingKey(Arc::from(KEY_EXTRA_DIRS)),
+                    SettingValue::String(extra.to_string_lossy().into_owned()),
+                )],
+            })
+            .unwrap();
+
+        let report2 = handle.force_rescan();
+        assert_eq!(report2.browser_bookmark_count, 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

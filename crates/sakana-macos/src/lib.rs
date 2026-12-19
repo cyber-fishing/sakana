@@ -5,12 +5,13 @@
 //! - `ime`: 唤起强制切英文输入法（Carbon TIS），隐藏恢复
 //! - `pasteboard`: `NSPasteboard` 隐私过滤、多模态捕获（大图直落盘）与写入
 //! - `paste`: 关窗后向原前台应用发送 `Cmd+V`
-//! - `apps` / `icns`: 纯 Rust `.app` 发现、`Info.plist`/本地化名与 `.icns` 解析
-//! - `launch`: 无 shell 参数数组拉起应用/URL/Finder 定位
+//! - `apps` / `icns` / `icon`: `.app` 发现、`Info.plist`/本地化名与 `NSWorkspace`+`.icns` 图标提取
+//! - `launch`: 无 shell 参数数组拉起应用/URL/Finder/系统设置隐私页
 //! - `malloc`: `MallocLargeCache=0` 堆页回收自重入守卫
 
 pub mod apps;
 pub mod icns;
+pub mod icon;
 pub mod ime;
 pub mod launch;
 pub mod malloc;

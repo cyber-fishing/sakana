@@ -19,6 +19,31 @@ pub fn is_accessibility_trusted() -> bool {
     }
 }
 
+/// 轻探测进程是否具备 macOS 完全磁盘访问权限（用于 Safari 书签与受 TCC 保护路径）。
+/// 绝不弹窗，仅通过只读探测 `~/Library/Safari` 判断是否返回 `PermissionDenied`。
+pub fn has_full_disk_access() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return false;
+        };
+        let safari_dir = home.join("Library/Safari");
+        match std::fs::read_dir(&safari_dir) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => false,
+            Err(_) => {
+                // 若用户从未开启过 Safari，回退探测受同级 TCC 保护的 Mail 目录
+                let mail_dir = home.join("Library/Mail");
+                std::fs::read_dir(&mail_dir).is_ok()
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// 在后台线程等待窗口焦点交还前一个前台应用后发送 `Cmd+V`。
 /// 45 ms 退避足以覆盖非抢焦 `NSPanel` 隐藏后的焦点回归。
 pub fn trigger_paste_after_hide() {
