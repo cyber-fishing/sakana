@@ -1185,3 +1185,530 @@ fn headless_hidden_after_activation_blocks_ime_preedit() {
         rt.state.active_preedit(),
     );
 }
+
+fn render_rt_to_png<S: 'static>(
+    rt: &mut Runtime<S>,
+    out_path: &std::path::Path,
+    size: (f32, f32),
+    scale: f32,
+    chrome: Option<rune::Chrome>,
+) {
+    use rune::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
+
+    let core = rt.core_mut();
+    attach_text(&mut core.text.atlas);
+    rt.frame(0.0);
+    // 推进两步 0.5s 确保进入/退出浮层过渡完全收敛，避免截到半透明过渡帧
+    rt.frame(0.5);
+    rt.frame(0.5);
+
+    let core = rt.core_mut();
+    let (lw, lh) = size;
+    let pw = (lw * scale).round().max(1.0) as u32;
+    let ph = (lh * scale).round().max(1.0) as u32;
+    let mut painter = CpuPainter::new(2);
+    painter.fill_masks(&mut core.text.atlas);
+
+    let scene = Scene::new(
+        &core.instances,
+        &core.text.atlas,
+        &core.images,
+        (pw, ph),
+        core.clear_color(),
+    )
+    .srgb_blend(core.srgb_blend());
+
+    let stride = (pw as usize) * 4;
+    let mut bgra = vec![0u8; stride * (ph as usize)];
+    painter
+        .paint(&scene, &mut Target::with_stride(&mut bgra, pw, ph, stride))
+        .unwrap_or_else(|e| panic!("CpuPainter failed for {}: {e:?}", out_path.display()));
+
+    // Premultiplied BGRA -> straight RGBA over a realistic desktop backdrop
+    let dark = core.env.system_dark;
+    let bg_rgb: [f32; 3] = if dark {
+        [14.0, 16.0, 22.0]
+    } else {
+        [226.0, 230.0, 238.0]
+    };
+    let mut rgba = vec![0u8; bgra.len()];
+    for (src, dst) in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = f32::from(src[3]) / 255.0;
+        let inv = 1.0 - a;
+        dst[0] = (f32::from(src[2]) + bg_rgb[0] * inv).clamp(0.0, 255.0) as u8;
+        dst[1] = (f32::from(src[1]) + bg_rgb[1] * inv).clamp(0.0, 255.0) as u8;
+        dst[2] = (f32::from(src[0]) + bg_rgb[2] * inv).clamp(0.0, 255.0) as u8;
+        dst[3] = 255;
+    }
+
+    // 叠加真实 macOS 交通灯坐标（精确复现 AppKit 窗口左上角红黄绿三点）
+    if let Some(ch) = chrome
+        && let Some(rects) = ch.traffic_light_rects_in(lw, false)
+    {
+        let colors: [[u8; 3]; 3] = [[0xff, 0x5f, 0x57], [0xfe, 0xbc, 0x2e], [0x28, 0xc8, 0x40]];
+        for (rect, rgb) in rects.iter().zip(colors.iter()) {
+            let cx = (rect[0] + rect[2] * 0.5) * scale;
+            let cy = (rect[1] + rect[3] * 0.5) * scale;
+            let rad = (rect[2] * 0.5) * scale;
+            let x0 = (cx - rad - 1.0).max(0.0) as u32;
+            let x1 = (cx + rad + 1.0).min((pw - 1) as f32) as u32;
+            let y0 = (cy - rad - 1.0).max(0.0) as u32;
+            let y1 = (cy + rad + 1.0).min((ph - 1) as f32) as u32;
+            for py in y0..=y1 {
+                for px in x0..=x1 {
+                    let dx = px as f32 + 0.5 - cx;
+                    let dy = py as f32 + 0.5 - cy;
+                    if dx * dx + dy * dy <= rad * rad {
+                        let off = ((py as usize) * (pw as usize) + (px as usize)) * 4;
+                        rgba[off] = rgb[0];
+                        rgba[off + 1] = rgb[1];
+                        rgba[off + 2] = rgb[2];
+                        rgba[off + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    rune::render::write_png(out_path, pw, ph, &rgba).expect("write png");
+}
+
+fn rects_intersect(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+#[test]
+fn hotkey_display_formats_macos_symbols() {
+    use crate::theme::format_hotkey_display;
+    use sakana_protocol::{Hotkey, Key as PKey, Modifiers as PMods};
+
+    assert_eq!(format_hotkey_display(&Hotkey::default()), "⌥ Space");
+    assert_eq!(
+        format_hotkey_display(&Hotkey {
+            modifiers: PMods {
+                alt: true,
+                shift: true,
+                ..PMods::NONE
+            },
+            key: PKey::Char('v'),
+        }),
+        "⌥⇧V"
+    );
+    assert_eq!(
+        format_hotkey_display(&Hotkey {
+            modifiers: PMods {
+                super_key: true,
+                ..PMods::NONE
+            },
+            key: PKey::Char('k'),
+        }),
+        "⌘K"
+    );
+    assert_eq!(
+        format_hotkey_display(&Hotkey {
+            modifiers: PMods {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                super_key: true,
+            },
+            key: PKey::F5,
+        }),
+        "⌃⌥⇧⌘ F5"
+    );
+}
+
+#[test]
+fn settings_and_onboarding_clear_of_traffic_lights_and_bounds() {
+    let chrome = crate::settings_window_titlebar().mac_chrome(rune::Chrome::DEFAULT);
+    let lights = chrome
+        .traffic_light_rects_in(crate::SETTINGS_WINDOW_WIDTH, false)
+        .expect("macOS traffic lights");
+    let insets = rune::ChromeInsets::new(
+        chrome.titlebar_inset(),
+        0.0,
+        crate::SETTINGS_TITLEBAR_HEIGHT,
+    );
+
+    // 1. 引导向导 4 步：标题、步骤条与动作按钮严禁与红黄绿三点重叠，且完全位于窗口内
+    for step in crate::OnboardingStep::ALL {
+        let state = crate::SettingsWindowState::new(
+            crate::SettingsWindowMode::Onboarding(step),
+            sample_settings_model(),
+            sample_diagnostics(false),
+        );
+        let mut rt = Runtime::new(
+            state,
+            crate::settings_window_view,
+            (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.set_chrome_insets(insets);
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        let keys_to_check = [
+            "sw-ob-title",
+            "sw-step-0",
+            "sw-step-1",
+            "sw-step-2",
+            "sw-step-3",
+            "sw-ob-skip",
+        ];
+        for key in keys_to_check {
+            let (rect, _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("step {step:?} missing presented key {key}"));
+            assert!(
+                rect[2] > 1.0 && rect[3] > 1.0,
+                "step {step:?} key {key} collapsed: {rect:?}"
+            );
+            assert!(
+                rect[0] >= 0.0
+                    && rect[1] >= 0.0
+                    && rect[0] + rect[2] <= crate::SETTINGS_WINDOW_WIDTH + 0.5
+                    && rect[1] + rect[3] <= crate::SETTINGS_WINDOW_HEIGHT + 0.5,
+                "step {step:?} key {key} out of bounds: {rect:?}"
+            );
+            for (li, light) in lights.iter().enumerate() {
+                assert!(
+                    !rects_intersect(rect, *light),
+                    "step {step:?} key {key} {rect:?} overlaps macOS traffic light #{li} {light:?}"
+                );
+            }
+        }
+    }
+
+    // 2. 设置中心 5 个 Tab：侧栏品牌、导航项、右侧标题栏和主按钮严禁与交通灯重叠
+    for tab in crate::SettingsTab::ALL {
+        let mut state = crate::SettingsWindowState::new(
+            crate::SettingsWindowMode::Settings,
+            sample_settings_model(),
+            sample_diagnostics(true),
+        );
+        state.select_tab(tab);
+        let mut rt = Runtime::new(
+            state,
+            crate::settings_window_view,
+            (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.set_chrome_insets(insets);
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        let mut keys = vec![
+            "sw-sidebar-brand",
+            "sw-right-header",
+            "sw-tab-general",
+            "sw-tab-apps",
+            "sw-tab-clipboard",
+            "sw-tab-favorites",
+            "sw-tab-extensions",
+            "sw-reopen-onboarding",
+        ];
+        match tab {
+            crate::SettingsTab::General => keys.extend(["sw-ax-open", "sw-fda-open"]),
+            crate::SettingsTab::Apps => keys.push("sw-rescan-apps"),
+            crate::SettingsTab::Clipboard => keys.push("sw-clip-clear"),
+            crate::SettingsTab::Favorites => keys.push("sw-rescan-favs"),
+            crate::SettingsTab::Extensions => {}
+        }
+        for key in keys {
+            let (rect, _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("tab {tab:?} missing presented key {key}"));
+            assert!(
+                rect[2] > 1.0 && rect[3] > 1.0,
+                "tab {tab:?} key {key} collapsed: {rect:?}"
+            );
+            assert!(
+                rect[0] >= 0.0
+                    && rect[1] >= 0.0
+                    && rect[0] + rect[2] <= crate::SETTINGS_WINDOW_WIDTH + 0.5
+                    && rect[1] + rect[3] <= crate::SETTINGS_WINDOW_HEIGHT + 0.5,
+                "tab {tab:?} key {key} out of bounds: {rect:?}"
+            );
+            for (li, light) in lights.iter().enumerate() {
+                assert!(
+                    !rects_intersect(rect, *light),
+                    "tab {tab:?} key {key} {rect:?} overlaps macOS traffic light #{li} {light:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual visual screenshot audit"]
+fn visual_audit_render_all_pages() {
+    let dir = PathBuf::from(
+        std::env::var("SAKANA_SHOT_DIR").unwrap_or_else(|_| "/tmp/sakana-ui-audit".into()),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scale = 2.0_f32;
+    let chrome = crate::settings_window_titlebar().mac_chrome(rune::Chrome::DEFAULT);
+    let chrome_insets = rune::ChromeInsets::new(
+        chrome.titlebar_inset(),
+        0.0,
+        crate::SETTINGS_TITLEBAR_HEIGHT,
+    );
+
+    // 1. 引导向导 4 步（深色 + 步骤1浅色）
+    let ob_steps = [
+        (
+            crate::OnboardingStep::WelcomePermissions,
+            "01_onboarding_step1_permissions",
+        ),
+        (
+            crate::OnboardingStep::HotkeyAndInput,
+            "02_onboarding_step2_hotkey",
+        ),
+        (
+            crate::OnboardingStep::SourcesVerify,
+            "03_onboarding_step3_sources",
+        ),
+        (crate::OnboardingStep::Ready, "04_onboarding_step4_ready"),
+    ];
+    for (step, name) in ob_steps {
+        for dark in [true, false] {
+            if !dark && step != crate::OnboardingStep::WelcomePermissions {
+                continue;
+            }
+            let state = crate::SettingsWindowState::new(
+                crate::SettingsWindowMode::Onboarding(step),
+                sample_settings_model(),
+                sample_diagnostics(true),
+            );
+            let mut rt = Runtime::new(
+                state,
+                crate::settings_window_view,
+                (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+                Env {
+                    system_dark: dark,
+                    scale,
+                },
+            );
+            rt.set_chrome_insets(chrome_insets);
+            let suffix = if dark { "dark" } else { "light" };
+            render_rt_to_png(
+                &mut rt,
+                &dir.join(format!("{name}_{suffix}.png")),
+                (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+                scale,
+                Some(chrome),
+            );
+        }
+    }
+
+    // 2. 设置中心 5 个 Tab（深色全量 + 常规浅色）
+    let tabs = [
+        (crate::SettingsTab::General, "05_settings_general"),
+        (crate::SettingsTab::Apps, "06_settings_apps"),
+        (crate::SettingsTab::Clipboard, "07_settings_clipboard"),
+        (crate::SettingsTab::Favorites, "08_settings_favorites"),
+        (crate::SettingsTab::Extensions, "09_settings_extensions"),
+    ];
+    for (tab, name) in tabs {
+        for dark in [true, false] {
+            if !dark && tab != crate::SettingsTab::General {
+                continue;
+            }
+            let mut state = crate::SettingsWindowState::new(
+                crate::SettingsWindowMode::Settings,
+                sample_settings_model(),
+                sample_diagnostics(true),
+            );
+            state.select_tab(tab);
+            let mut rt = Runtime::new(
+                state,
+                crate::settings_window_view,
+                (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+                Env {
+                    system_dark: dark,
+                    scale,
+                },
+            );
+            rt.set_chrome_insets(chrome_insets);
+            let suffix = if dark { "dark" } else { "light" };
+            render_rt_to_png(
+                &mut rt,
+                &dir.join(format!("{name}_{suffix}.png")),
+                (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+                scale,
+                Some(chrome),
+            );
+        }
+    }
+
+    // 3. 启动器：空态 + Wake 卡片（深/浅）
+    for dark in [true, false] {
+        let (state, _) = build_state(true);
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            Env {
+                system_dark: dark,
+                scale,
+            },
+        );
+        let suffix = if dark { "dark" } else { "light" };
+        render_rt_to_png(
+            &mut rt,
+            &dir.join(format!("10_launcher_wake_{suffix}.png")),
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            scale,
+            None,
+        );
+    }
+
+    // 4. 启动器：剪贴板分栏预览 + 动作菜单 + 行内别名输入 + 搜索高亮
+    {
+        let spawner = Arc::new(ManualSpawner::default());
+        let mut reg = ModuleRegistry::new();
+        reg.register(Box::new(MockModule {
+            desc: ModuleDescriptor {
+                id: ModuleId::from_static("app"),
+                name: "应用",
+                version: "0.8.0",
+            },
+            launcher: LauncherDescriptor::default_module(),
+            with_preview: false,
+        }))
+        .unwrap();
+        reg.register(Box::new(MockModule {
+            desc: ModuleDescriptor {
+                id: ModuleId::from_static("clipboard"),
+                name: "剪贴板",
+                version: "0.8.0",
+            },
+            launcher: LauncherDescriptor::triggered("c", &["cb"]),
+            with_preview: true,
+        }))
+        .unwrap();
+        let mut core = Core::new(CoreConfig::default(), reg, spawner.clone()).unwrap();
+        let mut rx = core.take_event_receiver();
+        core.open_session();
+        core.input_changed("c ".into());
+        spawner.pump();
+        while let Ok(ev) = rx.try_recv() {
+            core.handle_event(ev);
+        }
+        let mut state = LauncherState::new(core);
+        state.refresh_snapshot();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            Env {
+                system_dark: true,
+                scale,
+            },
+        );
+        render_rt_to_png(
+            &mut rt,
+            &dir.join("11_launcher_clipboard_preview_dark.png"),
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            scale,
+            None,
+        );
+
+        // 动作菜单
+        rt.update(|s, tx| {
+            s.core.open_action_menu();
+            s.after_core_change(true, tx);
+        });
+        render_rt_to_png(
+            &mut rt,
+            &dir.join("12_launcher_action_menu_dark.png"),
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            scale,
+            None,
+        );
+
+        // 行内输入浮层
+        rt.update(|s, tx| {
+            s.core.action_menu_select_next();
+            s.core.activate_action_menu_selection();
+            s.after_core_change(true, tx);
+        });
+        spawner.pump();
+        rt.update(|s, tx| {
+            while let Ok(ev) = rx.try_recv() {
+                s.dispatch_core_event(ev, tx);
+            }
+        });
+        render_rt_to_png(
+            &mut rt,
+            &dir.join("13_launcher_inline_prompt_dark.png"),
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            scale,
+            None,
+        );
+    }
+
+    // 5. 启动器：多条结果 + 命中高亮 + 滚动条
+    {
+        let spawner = Arc::new(ManualSpawner::default());
+        let acts = Arc::new(Mutex::new(Vec::new()));
+        let mut reg = ModuleRegistry::new();
+        reg.register(Box::new(ManyItemsModule { activations: acts }))
+            .unwrap();
+        let mut core = Core::new(CoreConfig::default(), reg, spawner.clone()).unwrap();
+        let mut rx = core.take_event_receiver();
+        core.open_session();
+        core.input_changed("chrome".into());
+        spawner.pump();
+        while let Ok(ev) = rx.try_recv() {
+            core.handle_event(ev);
+        }
+        let mut state = LauncherState::new(core);
+        state.refresh_snapshot();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            Env {
+                system_dark: true,
+                scale,
+            },
+        );
+        render_rt_to_png(
+            &mut rt,
+            &dir.join("14_launcher_search_highlight_scroll_dark.png"),
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            scale,
+            None,
+        );
+    }
+
+    // 6. 启动器内紧凑设置回退页
+    {
+        let (mut state, _) = build_state(false);
+        state.core.open_settings();
+        state.refresh_snapshot();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            Env {
+                system_dark: true,
+                scale,
+            },
+        );
+        render_rt_to_png(
+            &mut rt,
+            &dir.join("15_launcher_compact_settings_dark.png"),
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            scale,
+            None,
+        );
+    }
+}

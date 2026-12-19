@@ -7,7 +7,7 @@
 //! - 全界面 100% 支持鼠标点击与键盘操作，并可完全在 Rune 无头 `Runtime` 中进行几何与交互审计。
 
 use crate::state::key_event_to_hotkey;
-use crate::theme::Palette;
+use crate::theme::{Palette, format_hotkey_display};
 use rune::tok::TextStyle;
 use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input,
@@ -16,18 +16,21 @@ use sakana_core::{
     KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY, KEY_LOG_FILE,
     KEY_START_ON_BOOT, SettingsModel, SettingsRow,
 };
-use sakana_protocol::{SettingKind, SettingValue};
+use sakana_protocol::{Hotkey, SettingKind, SettingValue};
 use std::rc::Rc;
 
-pub const SETTINGS_WINDOW_WIDTH: f32 = 820.0;
-pub const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
+pub const SETTINGS_WINDOW_WIDTH: f32 = 860.0;
+pub const SETTINGS_WINDOW_HEIGHT: f32 = 600.0;
+pub const SETTINGS_TITLEBAR_HEIGHT: f32 = 48.0;
 
-const FONT_HERO: TextStyle = TextStyle::new(19.0, 600.0);
-const FONT_SECTION: TextStyle = TextStyle::new(14.0, 600.0);
-const FONT_BODY: TextStyle = TextStyle::new(13.0, 400.0);
-const FONT_LABEL: TextStyle = TextStyle::new(12.5, 500.0);
+const FONT_HERO: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
+const FONT_HEADER_TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
+const FONT_SECTION: TextStyle = TextStyle::new(13.5, 600.0).lh(18.0);
+const FONT_GROUP_LABEL: TextStyle = TextStyle::new(12.0, 600.0).lh(16.0);
+const FONT_BODY: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
+const FONT_LABEL: TextStyle = TextStyle::new(12.5, 500.0).lh(17.0);
 const FONT_SUB: TextStyle = TextStyle::new(11.5, 400.0).lh(16.0);
-const FONT_META: TextStyle = TextStyle::new(11.0, 500.0);
+const FONT_META: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -71,9 +74,19 @@ impl SettingsTab {
         match self {
             Self::General => "⚙",
             Self::Apps => "⌘",
-            Self::Clipboard => "⎘",
+            Self::Clipboard => "≡",
             Self::Favorites => "★",
             Self::Extensions => "▸",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "全局唤起热键、输入法行为与 macOS 隐私授权",
+            Self::Apps => "应用扫描目录、拼音检索与索引刷新",
+            Self::Clipboard => "长时间多模态历史存储与自动粘贴策略",
+            Self::Favorites => "Chrome 与主流浏览器书签、自定义快捷项及置顶片段",
+            Self::Extensions => "克制的零常驻 TOML 声明式扩展",
         }
     }
 }
@@ -561,11 +574,39 @@ impl SettingsWindowState {
     }
 }
 
+struct WindowChromeMetrics {
+    leading: f32,
+    trailing: f32,
+    top: f32,
+    titlebar_h: f32,
+}
+
+fn chrome_metrics(s: &SettingsWindowState, cx: &Cx<SettingsWindowState>) -> WindowChromeMetrics {
+    let insets = cx.chrome_insets();
+    let leading_raw = insets.leading.max(cx.titlebar_inset());
+    let leading = if leading_raw > 0.0 {
+        leading_raw
+    } else if insets.height == 0.0 && s.diagnostics.is_macos {
+        // macOS 无头渲染未显式注入 chrome_insets 时的安全兜底（对应 traffic_lights(16, 17)）
+        76.0
+    } else {
+        0.0
+    };
+    let titlebar_h = insets.height.max(SETTINGS_TITLEBAR_HEIGHT);
+    WindowChromeMetrics {
+        leading,
+        trailing: insets.trailing,
+        top: insets.top,
+        titlebar_h,
+    }
+}
+
 pub fn settings_window_view(s: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
     let p = Palette::for_mode(cx.system_dark());
+    let chrome = chrome_metrics(s, cx);
     let body = match s.mode {
-        SettingsWindowMode::Settings => dual_pane_settings_view(s, &p),
-        SettingsWindowMode::Onboarding(step) => onboarding_wizard_view(s, step, &p),
+        SettingsWindowMode::Settings => dual_pane_settings_view(s, &p, &chrome),
+        SettingsWindowMode::Onboarding(step) => onboarding_wizard_view(s, step, &p, &chrome),
     };
     el().key("sw-root")
         .w_full()
@@ -575,15 +616,19 @@ pub fn settings_window_view(s: &SettingsWindowState, cx: &mut Cx<SettingsWindowS
 }
 
 // =========================================================================
-// 1. Wox 风格分栏设置中心
+// 1. Wox 风格分栏设置中心（macOS 原生侧栏 + 统一标题栏 + 发丝分隔卡片）
 // =========================================================================
 
-fn dual_pane_settings_view(s: &SettingsWindowState, p: &Palette) -> El {
+fn dual_pane_settings_view(
+    s: &SettingsWindowState,
+    p: &Palette,
+    chrome: &WindowChromeMetrics,
+) -> El {
     let fav_total = s.diagnostics.browser_bookmark_count
         + s.diagnostics.custom_favorites.len()
         + s.diagnostics.pinned_count;
 
-    let mut nav = col().key("sw-sidebar-nav").gap(4.0);
+    let mut nav = col().key("sw-sidebar-nav").gap(3.0);
     for tab in SettingsTab::ALL {
         let active = s.active_tab == tab;
         let badge = match tab {
@@ -597,56 +642,124 @@ fn dual_pane_settings_view(s: &SettingsWindowState, p: &Palette) -> El {
             .h(34.0)
             .px(10.0)
             .gap(8.0)
-            .radius(7.0)
+            .radius(8.0)
+            .continuous_corners()
             .center_y()
             .fill(if active {
                 p.accent_soft
             } else {
                 Color::TRANSPARENT
-            })
+            });
+        if !active {
+            item = item.hover_fill(p.hover_bg);
+        }
+        item = item
             .on_press(move |st: &mut SettingsWindowState, _tx: &mut Tx| {
                 st.select_tab(tab);
             })
-            .child(text(tab.glyph()).font(FONT_LABEL).color(if active {
-                p.accent
-            } else {
-                p.text_secondary
-            }))
-            .child(text(tab.label()).font(FONT_LABEL).color(if active {
-                p.text
-            } else {
-                p.text_secondary
-            }))
+            .child(
+                el().w(18.0).center().shrink_by(0.0).child(
+                    text(tab.glyph())
+                        .font(FONT_LABEL)
+                        .color(if active { p.accent } else { p.text_secondary })
+                        .single_line(),
+                ),
+            )
+            .child(
+                text(tab.label())
+                    .font(FONT_LABEL)
+                    .color(if active { p.text } else { p.text_secondary })
+                    .single_line(),
+            )
             .child(spacer());
         if let Some(count) = badge {
-            item = item.child(badge_pill(&count, p.badge_bg, p.text_secondary));
+            item = item.child(badge_pill(
+                &count,
+                if active { p.accent_soft } else { p.badge_bg },
+                if active { p.accent } else { p.text_secondary },
+            ));
         }
         nav = nav.child(item);
     }
 
-    let sidebar = col()
+    let brand = row()
+        .key("sw-sidebar-brand")
+        .gap(8.0)
+        .center_y()
+        .child(text("sakana").font(FONT_HERO).color(p.text).single_line())
+        .child(badge_pill("设置", p.badge_bg, p.text_secondary));
+
+    let mut sidebar = col()
         .key("sw-sidebar")
-        .w(196.0)
+        .w(208.0)
         .h_full()
-        .padding(14.0)
-        .gap(12.0)
-        .fill(p.sidebar_bg)
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .px(6.0)
-                .child(text("sakana").font(FONT_HERO).color(p.text))
-                .child(badge_pill("设置", p.badge_bg, p.text_secondary)),
-        )
-        .child(nav)
-        .child(spacer())
-        .child(subtle_button(
-            "sw-reopen-onboarding",
-            "重新运行引导向导",
-            p,
-            |st, _tx| st.start_onboarding(),
-        ));
+        .shrink_by(0.0)
+        .fill(p.sidebar_bg);
+
+    if chrome.leading > 0.0 {
+        // macOS 窗口态：顶部 48pt 专供交通灯与拖拽，品牌标题落于交通灯正下方
+        sidebar = sidebar
+            .child(
+                el().key("sw-sidebar-drag")
+                    .w_full()
+                    .h(chrome.titlebar_h + chrome.top)
+                    .window_drag(),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .px(12.0)
+                    .pb(14.0)
+                    .gap(12.0)
+                    .child(brand.px(6.0))
+                    .child(nav)
+                    .child(spacer())
+                    .child(
+                        subtle_button(
+                            "sw-reopen-onboarding",
+                            "重新运行引导向导",
+                            p,
+                            |st, _tx| st.start_onboarding(),
+                        )
+                        .w_full(),
+                    ),
+            );
+    } else {
+        // 全屏或无左侧交通灯平台：品牌与右侧标题栏同高对齐
+        sidebar = sidebar
+            .child(
+                row()
+                    .key("sw-sidebar-drag")
+                    .w_full()
+                    .h(chrome.titlebar_h + chrome.top)
+                    .pt(chrome.top)
+                    .px(18.0)
+                    .center_y()
+                    .window_drag()
+                    .child(brand),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .px(12.0)
+                    .pt(6.0)
+                    .pb(14.0)
+                    .gap(12.0)
+                    .child(nav)
+                    .child(spacer())
+                    .child(
+                        subtle_button(
+                            "sw-reopen-onboarding",
+                            "重新运行引导向导",
+                            p,
+                            |st, _tx| st.start_onboarding(),
+                        )
+                        .w_full(),
+                    ),
+            );
+    }
 
     let content = match s.active_tab {
         SettingsTab::General => tab_general_view(s, p),
@@ -656,12 +769,50 @@ fn dual_pane_settings_view(s: &SettingsWindowState, p: &Palette) -> El {
         SettingsTab::Extensions => tab_extensions_view(s, p),
     };
 
+    let right_header = row()
+        .key("sw-right-header")
+        .w_full()
+        .h(chrome.titlebar_h + chrome.top)
+        .pt(chrome.top)
+        .pl(24.0)
+        .pr(24.0 + chrome.trailing)
+        .gap(10.0)
+        .center_y()
+        .window_drag()
+        .fill(p.window_bg)
+        .child(
+            text(s.active_tab.label())
+                .font(FONT_HEADER_TITLE)
+                .color(p.text)
+                .single_line()
+                .shrink_by(0.0),
+        )
+        .child(
+            text("·")
+                .font(FONT_SUB)
+                .color(p.text_muted)
+                .single_line()
+                .shrink_by(0.0),
+        )
+        .child(
+            text(s.active_tab.subtitle())
+                .font(FONT_SUB)
+                .color(p.text_muted)
+                .single_line()
+                .truncate_fade()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+
     let mut right = col()
         .key("sw-right-pane")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .h_full();
+        .h_full()
+        .child(right_header)
+        .child(el().h(1.0).w_full().fill(p.divider));
+
     if let Some(banner) = status_banner(s, p) {
         right = right.child(banner);
     }
@@ -670,7 +821,8 @@ fn dual_pane_settings_view(s: &SettingsWindowState, p: &Palette) -> El {
             .key("sw-scroll-body")
             .grow(1.0)
             .min_h(0.0)
-            .padding(20.0)
+            .px(24.0)
+            .py(14.0)
             .gap(14.0)
             .scroll(ScrollSpec::default())
             .child(content),
@@ -686,56 +838,52 @@ fn dual_pane_settings_view(s: &SettingsWindowState, p: &Palette) -> El {
 }
 
 fn tab_general_view(s: &SettingsWindowState, p: &Palette) -> El {
-    let mut core_cards = col().gap(8.0);
-    for key in [
+    let core_rows: Vec<El> = [
         KEY_HOTKEY,
         KEY_FORCE_ENGLISH,
         KEY_HIDE_ON_FOCUS_LOSS,
         KEY_START_ON_BOOT,
         KEY_DND_MODE,
-    ] {
-        if let Some(r) = s.find_row(key) {
-            core_cards = core_cards.child(setting_control_row(s, r, p));
-        }
-    }
+    ]
+    .into_iter()
+    .filter_map(|key| s.find_row(key))
+    .map(|r| setting_control_row(s, r, p))
+    .collect();
 
-    let mut diag_cards = col().gap(8.0);
-    if let Some(r) = s.find_row(KEY_LOG_FILE) {
-        diag_cards = diag_cards.child(setting_control_row(s, r, p));
-    }
+    let diag_rows: Vec<El> = s
+        .find_row(KEY_LOG_FILE)
+        .into_iter()
+        .map(|r| setting_control_row(s, r, p))
+        .collect();
 
     col()
         .key("sw-pane-general")
-        .gap(14.0)
-        .child(section_title(
-            "常规与权限",
-            "管理全局唤起热键、输入法行为与 macOS 隐私授权",
-            p,
-        ))
+        .gap(12.0)
         .child(permissions_card(s, p))
-        .child(section_card("快捷键与启动器行为", core_cards, p))
-        .child(section_card("诊断与日志", diag_cards, p))
+        .child(grouped_section_card("快捷键与启动器行为", core_rows, p))
+        .child(grouped_section_card("诊断与日志", diag_rows, p))
 }
 
 fn tab_apps_view(s: &SettingsWindowState, p: &Palette) -> El {
     let summary = row()
         .w_full()
         .center_y()
-        .gap(10.0)
+        .gap(16.0)
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(3.0)
+                .gap(4.0)
                 .child(
                     text(format!("已索引 {} 个应用", s.diagnostics.app_count))
                         .font(FONT_SECTION)
                         .color(p.text),
                 )
                 .child(
-                    text("自动扫描 /Applications、/System/Applications、~/Applications，支持中文拼音与首字母检索")
+                    text("自动扫描 /Applications、/System/Applications 与 ~/Applications，支持拼音与首字母检索")
                         .font(FONT_SUB)
-                        .color(p.text_secondary),
+                        .color(p.text_secondary)
+                        .wrap(),
                 ),
         )
         .child(accent_button(
@@ -747,17 +895,17 @@ fn tab_apps_view(s: &SettingsWindowState, p: &Palette) -> El {
             },
         ));
 
-    let mut rows = col().gap(8.0);
-    for r in s.rows_for_prefix("module.app.") {
-        rows = rows.child(setting_control_row(s, r, p));
-    }
+    let rows: Vec<El> = s
+        .rows_for_prefix("module.app.")
+        .into_iter()
+        .map(|r| setting_control_row(s, r, p))
+        .collect();
 
     col()
         .key("sw-pane-apps")
-        .gap(14.0)
-        .child(section_title("应用启动", "配置应用扫描目录与索引刷新", p))
+        .gap(16.0)
         .child(card_shell(summary, p))
-        .child(section_card("应用模块设置", rows, p))
+        .child(grouped_section_card("应用模块设置", rows, p))
 }
 
 fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
@@ -765,12 +913,12 @@ fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
     let summary = row()
         .w_full()
         .center_y()
-        .gap(10.0)
+        .gap(16.0)
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(3.0)
+                .gap(4.0)
                 .child(
                     text(format!(
                         "当前共存储 {} 条历史（含 {} 条永久收藏）",
@@ -784,7 +932,8 @@ fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
                         "数据库与图片缩略图共占用 {storage_label} · 清理操作绝不删除已收藏条目"
                     ))
                     .font(FONT_SUB)
-                    .color(p.text_secondary),
+                    .color(p.text_secondary)
+                    .wrap(),
                 ),
         )
         .child(subtle_button(
@@ -796,21 +945,17 @@ fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
             },
         ));
 
-    let mut rows = col().gap(8.0);
-    for r in s.rows_for_prefix("module.clipboard.") {
-        rows = rows.child(setting_control_row(s, r, p));
-    }
+    let rows: Vec<El> = s
+        .rows_for_prefix("module.clipboard.")
+        .into_iter()
+        .map(|r| setting_control_row(s, r, p))
+        .collect();
 
     col()
         .key("sw-pane-clipboard")
-        .gap(14.0)
-        .child(section_title(
-            "长时间剪贴板",
-            "全文本 / 链接 / 图片 / 文件历史持久化、来源应用记录与自动粘贴策略",
-            p,
-        ))
+        .gap(16.0)
         .child(card_shell(summary, p))
-        .child(section_card("剪贴板设置", rows, p))
+        .child(grouped_section_card("剪贴板设置", rows, p))
 }
 
 fn format_storage_bytes(bytes: u64) -> String {
@@ -824,22 +969,18 @@ fn format_storage_bytes(bytes: u64) -> String {
 }
 
 fn tab_favorites_view(s: &SettingsWindowState, p: &Palette) -> El {
-    let mut adv_rows = col().gap(8.0);
-    for r in s.rows_for_prefix("module.favorites.") {
-        adv_rows = adv_rows.child(setting_control_row(s, r, p));
-    }
+    let adv_rows: Vec<El> = s
+        .rows_for_prefix("module.favorites.")
+        .into_iter()
+        .map(|r| setting_control_row(s, r, p))
+        .collect();
 
     col()
         .key("sw-pane-favorites")
-        .gap(14.0)
-        .child(section_title(
-            "统一收藏夹与浏览器书签",
-            "自动聚合 Chrome 全渠道与主流浏览器书签、自定义快捷项和剪贴板置顶片段",
-            p,
-        ))
+        .gap(16.0)
         .child(browser_scan_card(s, p))
         .child(custom_favorites_card(s, p))
-        .child(section_card("高级配置与触发词", adv_rows, p))
+        .child(grouped_section_card("高级配置与触发词", adv_rows, p))
 }
 
 fn tab_extensions_view(s: &SettingsWindowState, p: &Palette) -> El {
@@ -864,32 +1005,39 @@ fn tab_extensions_view(s: &SettingsWindowState, p: &Palette) -> El {
                 format!("扩展目录：{}", s.diagnostics.ext_dir)
             })
             .font(FONT_SUB)
-            .color(p.text_secondary),
+            .color(p.text_secondary)
+            .wrap(),
         );
 
-    let mut rows = col().gap(8.0);
-    for r in s.rows_for_prefix("module.ext.") {
-        rows = rows.child(setting_control_row(s, r, p));
-    }
+    let rows: Vec<El> = s
+        .rows_for_prefix("module.ext.")
+        .into_iter()
+        .map(|r| setting_control_row(s, r, p))
+        .collect();
 
     col()
         .key("sw-pane-extensions")
-        .gap(14.0)
-        .child(section_title(
-            "扩展（触发词 x）",
-            "克制的零常驻 TOML 声明式扩展",
-            p,
-        ))
+        .gap(16.0)
         .child(card_shell(summary, p))
-        .child(section_card("扩展设置", rows, p))
+        .child(grouped_section_card("扩展设置", rows, p))
 }
 
 // =========================================================================
-// 2. 首次安装 4 步引导向导
+// 2. 首次安装 4 步引导向导（统一 48pt 标题栏，严格避让 macOS 交通灯）
 // =========================================================================
 
-fn onboarding_wizard_view(s: &SettingsWindowState, step: OnboardingStep, p: &Palette) -> El {
-    let mut step_bar = row().key("sw-ob-steps").gap(6.0).center_y();
+fn onboarding_wizard_view(
+    s: &SettingsWindowState,
+    step: OnboardingStep,
+    p: &Palette,
+    chrome: &WindowChromeMetrics,
+) -> El {
+    let mut step_bar = row()
+        .key("sw-ob-steps")
+        .gap(6.0)
+        .center_y()
+        .shrink_by(0.0)
+        .no_window_drag();
     for st in OnboardingStep::ALL {
         let active = st == step;
         let passed = st.index() < step.index();
@@ -907,36 +1055,50 @@ fn onboarding_wizard_view(s: &SettingsWindowState, step: OnboardingStep, p: &Pal
         } else {
             p.text_secondary
         };
-        step_bar = step_bar.child(
-            row()
-                .key(format!("sw-step-{}", st.index()))
-                .h(26.0)
-                .px(10.0)
-                .radius(13.0)
-                .center_y()
-                .fill(bg)
-                .on_press(move |state: &mut SettingsWindowState, _tx: &mut Tx| {
-                    state.set_step(st);
-                })
-                .child(text(st.label()).font(FONT_META).color(fg).single_line()),
-        );
+        let mut pill = row()
+            .key(format!("sw-step-{}", st.index()))
+            .h(26.0)
+            .px(11.0)
+            .radius(13.0)
+            .center()
+            .shrink_by(0.0)
+            .no_window_drag()
+            .fill(bg)
+            .on_press(move |state: &mut SettingsWindowState, _tx: &mut Tx| {
+                state.set_step(st);
+            })
+            .child(text(st.label()).font(FONT_META).color(fg).single_line());
+        if !active {
+            pill = pill.hover_fill(p.hover_bg);
+        }
+        step_bar = step_bar.child(pill);
     }
+
+    let leading_pad = if chrome.leading > 0.0 {
+        chrome.leading + 16.0
+    } else {
+        22.0
+    };
+    let trailing_pad = chrome.trailing.max(22.0);
 
     let header = row()
         .key("sw-ob-header")
-        .h(58.0)
-        .px(24.0)
+        .w_full()
+        .h(chrome.titlebar_h + chrome.top)
+        .pt(chrome.top)
+        .pl(leading_pad)
+        .pr(trailing_pad)
+        .gap(12.0)
         .center_y()
+        .window_drag()
         .fill(p.sidebar_bg)
         .child(
-            col()
-                .gap(2.0)
-                .child(text("欢迎使用 sakana").font(FONT_HERO).color(p.text))
-                .child(
-                    text("只需 1 分钟完成权限、快捷键与 Chrome 书签确认")
-                        .font(FONT_SUB)
-                        .color(p.text_secondary),
-                ),
+            text("sakana 引导向导")
+                .key("sw-ob-title")
+                .font(FONT_LABEL)
+                .color(p.text_secondary)
+                .single_line()
+                .shrink_by(0.0),
         )
         .child(spacer())
         .child(step_bar);
@@ -950,7 +1112,7 @@ fn onboarding_wizard_view(s: &SettingsWindowState, step: OnboardingStep, p: &Pal
 
     let mut footer = row()
         .key("sw-ob-footer")
-        .h(58.0)
+        .h(54.0)
         .px(24.0)
         .gap(10.0)
         .center_y()
@@ -988,8 +1150,12 @@ fn onboarding_wizard_view(s: &SettingsWindowState, step: OnboardingStep, p: &Pal
         ));
     }
 
-    let mut root = col().key("sw-ob-shell").w_full().h_full().child(header);
-    root = root.child(el().h(1.0).w_full().fill(p.divider));
+    let mut root = col()
+        .key("sw-ob-shell")
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(el().h(1.0).w_full().fill(p.divider));
     if let Some(banner) = status_banner(s, p) {
         root = root.child(banner);
     }
@@ -998,8 +1164,9 @@ fn onboarding_wizard_view(s: &SettingsWindowState, step: OnboardingStep, p: &Pal
             .key("sw-ob-scroll")
             .grow(1.0)
             .min_h(0.0)
-            .padding(24.0)
-            .gap(14.0)
+            .px(28.0)
+            .py(20.0)
+            .gap(16.0)
             .scroll(ScrollSpec::default())
             .child(step_body),
     )
@@ -1007,54 +1174,91 @@ fn onboarding_wizard_view(s: &SettingsWindowState, step: OnboardingStep, p: &Pal
     .child(footer)
 }
 
+fn capability_pillar(glyph: &str, title: &str, desc: &str, p: &Palette) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(6.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(p.card_bg)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .gap(7.0)
+                .center_y()
+                .child(
+                    el().size(22.0, 22.0)
+                        .radius(6.0)
+                        .center()
+                        .shrink_by(0.0)
+                        .fill(p.accent_soft)
+                        .child(text(glyph).font(FONT_META).color(p.accent).single_line()),
+                )
+                .child(text(title).font(FONT_LABEL).color(p.text).single_line()),
+        )
+        .child(text(desc).font(FONT_SUB).color(p.text_secondary).wrap())
+}
+
 fn onboarding_step_permissions(s: &SettingsWindowState, p: &Palette) -> El {
-    let intro = card_shell(
-        col()
-            .gap(6.0)
-            .child(
-                text("三项核心能力，保持极简与低内存")
-                    .font(FONT_SECTION)
-                    .color(p.text),
-            )
-            .child(
-                text("应用启动 · 长时间多模态剪贴板 · 统一收藏夹（Chrome 书签 + 自定义收藏 + 置顶片段）。下面两项权限均为可选，授予后体验最完整。")
-                    .font(FONT_SUB)
-                    .color(p.text_secondary),
-            ),
-        p,
-    );
+    let pillars = row()
+        .w_full()
+        .gap(10.0)
+        .child(capability_pillar(
+            "⌘",
+            "应用启动",
+            "拼音与首字母秒搜本地应用，支持运行态与快速切换",
+            p,
+        ))
+        .child(capability_pillar(
+            "≡",
+            "长时间剪贴板",
+            "文本、链接、图片与文件持久历史，支持来源追踪与收藏",
+            p,
+        ))
+        .child(capability_pillar(
+            "★",
+            "统一收藏夹",
+            "自动聚合 Chrome 全渠道书签、自定义快捷项与置顶片段",
+            p,
+        ));
 
     col()
         .key("sw-ob-step-0")
-        .gap(14.0)
-        .child(intro)
+        .gap(16.0)
+        .child(section_title(
+            "欢迎使用 sakana",
+            "三项核心能力，保持极简与低内存。下方两项 macOS 权限均为可选，授予后体验最完整。",
+            p,
+        ))
+        .child(pillars)
         .child(permissions_card(s, p))
 }
 
 fn onboarding_step_hotkey(s: &SettingsWindowState, p: &Palette) -> El {
-    let mut controls = col().gap(8.0);
-    for key in [
+    let controls: Vec<El> = [
         KEY_HOTKEY,
         "module.clipboard.hotkey",
         KEY_FORCE_ENGLISH,
         KEY_HIDE_ON_FOCUS_LOSS,
         KEY_START_ON_BOOT,
         KEY_DND_MODE,
-    ] {
-        if let Some(r) = s.find_row(key) {
-            controls = controls.child(setting_control_row(s, r, p));
-        }
-    }
+    ]
+    .into_iter()
+    .filter_map(|key| s.find_row(key))
+    .map(|r| setting_control_row(s, r, p))
+    .collect();
 
     col()
         .key("sw-ob-step-1")
-        .gap(14.0)
+        .gap(16.0)
         .child(section_title(
             "配置全局热键与输入习惯",
-            "点击热键胶囊即可即时录制新组合键；默认唤起自动切英文，隐藏后恢复原输入法",
+            "点击右侧热键按钮即可即时录制新组合键；默认唤起自动切英文，隐藏后恢复原输入法",
             p,
         ))
-        .child(section_card("快捷唤醒与行为", controls, p))
+        .child(grouped_section_card("快捷唤醒与行为", controls, p))
 }
 
 fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
@@ -1062,7 +1266,7 @@ fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
         row()
             .w_full()
             .center_y()
-            .gap(10.0)
+            .gap(14.0)
             .child(
                 col()
                     .grow(1.0)
@@ -1079,7 +1283,8 @@ fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
                     .child(
                         text("支持中英文名称、拼音全拼/首字母快速模糊检索")
                             .font(FONT_SUB)
-                            .color(p.text_secondary),
+                            .color(p.text_secondary)
+                            .wrap(),
                     ),
             )
             .child(subtle_button(
@@ -1093,14 +1298,15 @@ fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
         p,
     );
 
-    let mut clip_rows = col().gap(8.0);
-    if let Some(r) = s.find_row("module.clipboard.primary_action") {
-        clip_rows = clip_rows.child(setting_control_row(s, r, p));
-    }
+    let clip_rows: Vec<El> = s
+        .find_row("module.clipboard.primary_action")
+        .into_iter()
+        .map(|r| setting_control_row(s, r, p))
+        .collect();
 
     col()
         .key("sw-ob-step-2")
-        .gap(14.0)
+        .gap(12.0)
         .child(section_title(
             "验证数据源扫描结果",
             "确认本地应用与 Chrome / 主流浏览器书签已就绪，并选择剪贴板回车默认动作",
@@ -1108,17 +1314,17 @@ fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
         ))
         .child(app_bar)
         .child(browser_scan_card(s, p))
-        .child(section_card("剪贴板默认行为", clip_rows, p))
+        .child(grouped_section_card("剪贴板默认行为", clip_rows, p))
 }
 
 fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
     let hk_label = s
         .find_row(KEY_HOTKEY)
-        .map(|r| match &r.value {
-            SettingValue::Hotkey(hk) => hk.to_string(),
-            _ => "alt+space".into(),
+        .and_then(|r| match &r.value {
+            SettingValue::Hotkey(hk) => Some(format_hotkey_display(hk)),
+            _ => None,
         })
-        .unwrap_or_else(|| "alt+space".into());
+        .unwrap_or_else(|| format_hotkey_display(&Hotkey::default()));
 
     let cheat_row_1 = row()
         .w_full()
@@ -1152,6 +1358,23 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
             p,
         ));
 
+    let tip = card_shell(
+        row()
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .child(badge_pill("提示", p.ok_bg, p.ok_text))
+            .child(
+                text("在任意结果上按 Tab 打开动作菜单（置顶收藏、别名编辑、在访达显示），按 ⌘1–⌘9 极速直达前 9 项。")
+                    .font(FONT_SUB)
+                    .color(p.text_secondary)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            ),
+        p,
+    );
+
     col()
         .key("sw-ob-step-3")
         .gap(14.0)
@@ -1162,6 +1385,7 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
         ))
         .child(cheat_row_1)
         .child(cheat_row_2)
+        .child(tip)
 }
 
 fn shortcut_tile(keycap: &str, title: &str, desc: &str, p: &Palette) -> El {
@@ -1169,13 +1393,26 @@ fn shortcut_tile(keycap: &str, title: &str, desc: &str, p: &Palette) -> El {
         .grow(1.0)
         .min_w(0.0)
         .padding(14.0)
-        .gap(6.0)
+        .gap(7.0)
         .radius(10.0)
+        .continuous_corners()
         .fill(p.card_bg)
         .border(1.0, p.border)
-        .child(badge_pill(keycap, p.accent_soft, p.accent))
+        .child(
+            row().center_y().child(
+                row()
+                    .h(24.0)
+                    .px(9.0)
+                    .radius(6.0)
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(p.accent_soft)
+                    .border(1.0, p.accent.alpha(0.28))
+                    .child(text(keycap).font(FONT_META).color(p.accent).single_line()),
+            ),
+        )
         .child(text(title).font(FONT_SECTION).color(p.text))
-        .child(text(desc).font(FONT_SUB).color(p.text_secondary))
+        .child(text(desc).font(FONT_SUB).color(p.text_secondary).wrap())
 }
 
 // =========================================================================
@@ -1201,8 +1438,9 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
 
     let ax_row = row()
         .w_full()
+        .py(8.5)
         .center_y()
-        .gap(10.0)
+        .gap(14.0)
         .child(
             col()
                 .grow(1.0)
@@ -1215,7 +1453,8 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .child(
                             text("辅助功能（Accessibility）")
                                 .font(FONT_LABEL)
-                                .color(p.text),
+                                .color(p.text)
+                                .single_line(),
                         )
                         .child(ax_badge),
                 )
@@ -1224,7 +1463,8 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         "剪贴板与常用片段回车后自动 Cmd+V 粘贴到当前应用；未授权时自动退化为仅复制",
                     )
                     .font(FONT_SUB)
-                    .color(p.text_secondary),
+                    .color(p.text_secondary)
+                    .wrap(),
                 ),
         )
         .child(subtle_button(
@@ -1238,8 +1478,9 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
 
     let fda_row = row()
         .w_full()
+        .py(8.5)
         .center_y()
-        .gap(10.0)
+        .gap(14.0)
         .child(
             col()
                 .grow(1.0)
@@ -1252,14 +1493,16 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .child(
                             text("完全磁盘访问（Full Disk Access）")
                                 .font(FONT_LABEL)
-                                .color(p.text),
+                                .color(p.text)
+                                .single_line(),
                         )
                         .child(fda_badge),
                 )
                 .child(
                     text("仅读取 Safari 书签时需要；Chrome / Arc / Edge / Brave / Firefox 无需此权限")
                         .font(FONT_SUB)
-                        .color(p.text_secondary),
+                        .color(p.text_secondary)
+                        .wrap(),
                 ),
         )
         .child(subtle_button("sw-fda-open", "前往系统设置", p, |st, _tx| {
@@ -1268,6 +1511,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
 
     let header = row()
         .w_full()
+        .pb(8.0)
         .center_y()
         .child(text("macOS 权限健康检查").font(FONT_SECTION).color(p.text))
         .child(spacer())
@@ -1282,7 +1526,6 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
 
     card_shell(
         col()
-            .gap(12.0)
             .child(header)
             .child(el().h(1.0).w_full().fill(p.divider))
             .child(ax_row)
@@ -1295,8 +1538,9 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
 fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
     let header = row()
         .w_full()
+        .pb(10.0)
         .center_y()
-        .gap(8.0)
+        .gap(14.0)
         .child(
             col()
                 .grow(1.0)
@@ -1314,22 +1558,28 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
                 .child(
                     text("主攻 Chrome 全渠道与多 Profile，同时兼容 Arc / Edge / Brave / Firefox / Zen / Safari")
                         .font(FONT_SUB)
-                        .color(p.text_secondary),
+                        .color(p.text_secondary)
+                        .wrap(),
                 ),
         )
         .child(accent_button("sw-rescan-favs", "立即重扫", p, |st, _tx| {
             let _ = st.dispatch(SettingsAction::RescanFavorites);
         }));
 
-    let mut list = col().gap(6.0);
+    let mut list = col().w_full();
     if s.diagnostics.browser_sources.is_empty() {
         list = list.child(
             text("暂未探测到默认路径下的浏览器书签文件。若 Chrome 数据目录被自定义，可在下方「额外浏览器书签目录」填入路径。")
                 .font(FONT_SUB)
-                .color(p.text_secondary),
+                .color(p.text_secondary)
+                .wrap()
+                .pt(8.0),
         );
     } else {
         for (idx, src) in s.diagnostics.browser_sources.iter().enumerate() {
+            if idx > 0 {
+                list = list.child(el().h(1.0).w_full().fill(p.divider));
+            }
             let status_badge = if src.permission_denied {
                 badge_pill("缺少完全磁盘访问权限", p.warn_bg, p.warn_text)
             } else if src.parse_error {
@@ -1343,19 +1593,18 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
             let mut src_row = row()
                 .key(format!("sw-bsrc-{idx}"))
                 .w_full()
-                .px(10.0)
-                .py(7.0)
-                .radius(7.0)
+                .py(8.0)
                 .center_y()
                 .gap(8.0)
-                .fill(p.window_bg)
                 .child(
                     text(format!("{} · {}", src.browser_name, src.profile))
                         .font(FONT_LABEL)
                         .color(p.text)
-                        .single_line(),
+                        .single_line()
+                        .truncate_fade()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
-                .child(spacer())
                 .child(status_badge);
 
             if src.permission_denied {
@@ -1374,7 +1623,6 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
 
     card_shell(
         col()
-            .gap(10.0)
             .child(header)
             .child(el().h(1.0).w_full().fill(p.divider))
             .child(list),
@@ -1383,22 +1631,32 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
 }
 
 fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
-    let mut items_col = col().gap(6.0);
+    let mut items_col = col().w_full();
     if s.diagnostics.custom_favorites.is_empty() {
         items_col = items_col.child(
             text("还没有自定义快捷收藏，可在下方直接添加常用网址、本地目录或文本片段。")
                 .font(FONT_SUB)
-                .color(p.text_muted),
+                .color(p.text_muted)
+                .wrap()
+                .py(8.0),
         );
     } else {
         for (idx, item) in s.diagnostics.custom_favorites.iter().enumerate() {
+            if idx > 0 {
+                items_col = items_col.child(el().h(1.0).w_full().fill(p.divider));
+            }
             let item_for_edit = item.clone();
             let title_del = item.title.clone();
             let target_del = item.target.clone();
             let mut meta_row = row()
                 .gap(6.0)
                 .center_y()
-                .child(text(item.title.as_str()).font(FONT_LABEL).color(p.text))
+                .child(
+                    text(item.title.as_str())
+                        .font(FONT_LABEL)
+                        .color(p.text)
+                        .single_line(),
+                )
                 .child(badge_pill(item.kind.label(), p.badge_bg, p.text_secondary));
             if let Some(alias) = item.alias.as_deref().filter(|a| !a.is_empty()) {
                 meta_row =
@@ -1408,12 +1666,9 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                 row()
                     .key(format!("sw-fav-item-{idx}"))
                     .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .radius(7.0)
+                    .py(8.0)
                     .center_y()
                     .gap(8.0)
-                    .fill(p.window_bg)
                     .child(
                         col().grow(1.0).min_w(0.0).gap(2.0).child(meta_row).child(
                             text(item.target.as_str())
@@ -1447,7 +1702,14 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
     }
 
     // 快捷新增表单
-    let mut kind_row = row().gap(6.0).center_y();
+    let mut kind_row = row()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(7.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(p.window_bg)
+        .border(1.0, p.divider);
     for kind in [
         CustomFavKind::Url,
         CustomFavKind::Path,
@@ -1459,28 +1721,31 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
             CustomFavKind::Path => "path",
             CustomFavKind::Snippet => "snippet",
         };
-        kind_row = kind_row.child(
-            row()
-                .key(format!("sw-fav-kind-{k_id}"))
-                .h(26.0)
-                .px(10.0)
-                .radius(6.0)
-                .center_y()
-                .fill(if active { p.accent } else { p.badge_bg })
-                .on_press(move |st: &mut SettingsWindowState, _tx: &mut Tx| {
-                    st.fav_kind = kind;
-                })
-                .child(
-                    text(kind.label())
-                        .font(FONT_META)
-                        .color(if active {
-                            Color::WHITE
-                        } else {
-                            p.text_secondary
-                        })
-                        .single_line(),
-                ),
-        );
+        let mut seg = row()
+            .key(format!("sw-fav-kind-{k_id}"))
+            .h(24.0)
+            .px(10.0)
+            .radius(5.0)
+            .center()
+            .shrink_by(0.0)
+            .fill(if active { p.accent } else { Color::TRANSPARENT })
+            .on_press(move |st: &mut SettingsWindowState, _tx: &mut Tx| {
+                st.fav_kind = kind;
+            })
+            .child(
+                text(kind.label())
+                    .font(FONT_META)
+                    .color(if active {
+                        Color::WHITE
+                    } else {
+                        p.text_secondary
+                    })
+                    .single_line(),
+            );
+        if !active {
+            seg = seg.hover_fill(p.hover_bg);
+        }
+        kind_row = kind_row.child(seg);
     }
 
     let is_editing_fav = s.editing_custom_favorite.is_some();
@@ -1516,10 +1781,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
 
     let add_form = col()
         .gap(8.0)
-        .padding(12.0)
-        .radius(8.0)
-        .fill(p.window_bg)
-        .border(1.0, if is_editing_fav { p.accent } else { p.border })
+        .pt(10.0)
         .child(
             row()
                 .w_full()
@@ -1532,7 +1794,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                         "添加自定义收藏"
                     })
                     .font(FONT_LABEL)
-                    .color(p.text),
+                    .color(if is_editing_fav { p.accent } else { p.text }),
                 )
                 .child(spacer())
                 .child(kind_row),
@@ -1560,11 +1822,10 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
 
     card_shell(
         col()
-            .gap(10.0)
             .child(
-                row().w_full().center_y().child(
+                row().w_full().pb(10.0).center_y().child(
                     text(format!(
-                        "自定义快捷收藏（{} 项，置顶剪贴板 {} 项）",
+                        "自定义快捷收藏（{} 项 · 置顶剪贴板 {} 项）",
                         s.diagnostics.custom_favorites.len(),
                         s.diagnostics.pinned_count
                     ))
@@ -1574,6 +1835,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
             )
             .child(el().h(1.0).w_full().fill(p.divider))
             .child(items_col)
+            .child(el().h(1.0).w_full().fill(p.divider))
             .child(add_form),
         p,
     )
@@ -1600,9 +1862,9 @@ fn form_input(
         .min_w(0.0)
         .h(32.0)
         .px(10.0)
-        .radius(6.0)
+        .radius(7.0)
         .center_y()
-        .fill(p.card_bg)
+        .fill(p.window_bg)
         .border(1.0, p.border)
         .on_press(move |st: &mut SettingsWindowState, tx: &mut Tx| {
             accessor(st).focused = true;
@@ -1634,6 +1896,7 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
         row()
             .gap(6.0)
             .center_y()
+            .shrink_by(0.0)
             .child(
                 row()
                     .w(210.0)
@@ -1683,43 +1946,57 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                 )
             }
             (SettingKind::Hotkey, SettingValue::Hotkey(hk)) => {
-                let label = format!("{}（点击修改）", hk);
+                let label = format_hotkey_display(hk);
                 let k_hk = key_str.clone();
-                subtle_button(format!("sw-hotkey-{key_str}"), &label, p, move |st, tx| {
+                hotkey_button(format!("sw-hotkey-{key_str}"), &label, p, move |st, tx| {
                     st.toggle_hotkey_capture(&k_hk, tx);
                 })
             }
             (SettingKind::Enum(options), SettingValue::Enum(current)) => {
-                let mut seg = row().gap(4.0).center_y();
+                let mut seg = row()
+                    .gap(2.0)
+                    .padding(2.0)
+                    .radius(7.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .fill(p.window_bg)
+                    .border(1.0, p.divider);
                 for opt in *options {
                     let selected = opt.value == current.as_str();
                     let k = key_str.clone();
                     let val = opt.value.to_string();
-                    seg = seg.child(
-                        row()
-                            .key(format!("sw-enum-{key_str}-{}", opt.value))
-                            .h(28.0)
-                            .px(10.0)
-                            .radius(6.0)
-                            .center_y()
-                            .fill(if selected { p.accent } else { p.badge_bg })
-                            .on_press(move |st: &mut SettingsWindowState, _tx: &mut Tx| {
-                                let _ = st.dispatch(SettingsAction::ApplySetting {
-                                    key: k.clone(),
-                                    value: SettingValue::Enum(val.clone()),
-                                });
-                            })
-                            .child(
-                                text(opt.label)
-                                    .font(FONT_META)
-                                    .color(if selected {
-                                        Color::WHITE
-                                    } else {
-                                        p.text_secondary
-                                    })
-                                    .single_line(),
-                            ),
-                    );
+                    let mut btn = row()
+                        .key(format!("sw-enum-{key_str}-{}", opt.value))
+                        .h(24.0)
+                        .px(10.0)
+                        .radius(5.0)
+                        .center()
+                        .shrink_by(0.0)
+                        .fill(if selected {
+                            p.accent
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .on_press(move |st: &mut SettingsWindowState, _tx: &mut Tx| {
+                            let _ = st.dispatch(SettingsAction::ApplySetting {
+                                key: k.clone(),
+                                value: SettingValue::Enum(val.clone()),
+                            });
+                        })
+                        .child(
+                            text(opt.label)
+                                .font(FONT_META)
+                                .color(if selected {
+                                    Color::WHITE
+                                } else {
+                                    p.text_secondary
+                                })
+                                .single_line(),
+                        );
+                    if !selected {
+                        btn = btn.hover_fill(p.hover_bg);
+                    }
+                    seg = seg.child(btn);
                 }
                 seg
             }
@@ -1728,13 +2005,14 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                 row()
                     .gap(8.0)
                     .center_y()
+                    .shrink_by(0.0)
                     .child(
                         text(path.to_string_lossy().into_owned())
                             .font(FONT_SUB)
                             .color(p.text_muted)
                             .single_line()
                             .elide_middle()
-                            .w(210.0),
+                            .max_w(220.0),
                     )
                     .child(subtle_button(
                         format!("sw-setting-{key_str}"),
@@ -1751,6 +2029,7 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                 row()
                     .gap(8.0)
                     .center_y()
+                    .shrink_by(0.0)
                     .child(badge_pill(&cur, p.badge_bg, p.text))
                     .child(subtle_button(
                         format!("sw-setting-{key_str}"),
@@ -1762,22 +2041,32 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
             (SettingKind::String, SettingValue::String(v)) => {
                 let k = key_str.clone();
                 let cur = v.clone();
-                let display = if v.is_empty() {
-                    "(未设置)".to_string()
+                let value_chip = if v.is_empty() {
+                    text("(未设置)")
+                        .font(FONT_SUB)
+                        .color(p.text_muted)
+                        .single_line()
                 } else {
-                    v.clone()
+                    row()
+                        .h(22.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .center_y()
+                        .max_w(200.0)
+                        .fill(p.accent_soft)
+                        .child(
+                            text(v.as_str())
+                                .font(FONT_META)
+                                .color(p.accent)
+                                .single_line()
+                                .elide_middle(),
+                        )
                 };
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(
-                        text(display)
-                            .font(FONT_SUB)
-                            .color(if v.is_empty() { p.text_muted } else { p.accent })
-                            .single_line()
-                            .elide_middle()
-                            .w(180.0),
-                    )
+                    .shrink_by(0.0)
+                    .child(value_chip)
                     .child(subtle_button(
                         format!("sw-setting-{key_str}"),
                         "编辑",
@@ -1795,18 +2084,15 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
         .gap(2.0)
         .child(text(r.label.as_ref()).font(FONT_LABEL).color(p.text));
     if let Some(desc) = r.description.as_deref() {
-        label_col = label_col.child(text(desc).font(FONT_SUB).color(p.text_secondary));
+        label_col = label_col.child(text(desc).font(FONT_SUB).color(p.text_secondary).wrap());
     }
 
     row()
         .key(format!("sw-row-{}", r.key.as_ref()))
         .w_full()
-        .py(8.0)
-        .px(10.0)
-        .gap(12.0)
-        .radius(8.0)
+        .py(8.5)
+        .gap(14.0)
         .center_y()
-        .fill(p.window_bg)
         .child(label_col)
         .child(control)
 }
@@ -1817,10 +2103,10 @@ fn status_banner(s: &SettingsWindowState, p: &Palette) -> Option<El> {
             row()
                 .key("sw-banner-error")
                 .w_full()
-                .px(16.0)
+                .px(20.0)
                 .py(8.0)
                 .fill(p.error_bg)
-                .child(text(err).font(FONT_SUB).color(p.error_text)),
+                .child(text(err).font(FONT_SUB).color(p.error_text).wrap()),
         );
     }
     if let Some(notice) = s.notice.as_deref() {
@@ -1828,10 +2114,10 @@ fn status_banner(s: &SettingsWindowState, p: &Palette) -> Option<El> {
             row()
                 .key("sw-banner-notice")
                 .w_full()
-                .px(16.0)
+                .px(20.0)
                 .py(8.0)
                 .fill(p.accent_soft)
-                .child(text(notice).font(FONT_SUB).color(p.accent)),
+                .child(text(notice).font(FONT_SUB).color(p.accent).wrap()),
         );
     }
     if s.model.restart_required {
@@ -1839,13 +2125,14 @@ fn status_banner(s: &SettingsWindowState, p: &Palette) -> Option<El> {
             row()
                 .key("sw-banner-restart")
                 .w_full()
-                .px(16.0)
+                .px(20.0)
                 .py(8.0)
                 .fill(p.warn_bg)
                 .child(
                     text("部分设置改动需要重启 sakana 后生效")
                         .font(FONT_SUB)
-                        .color(p.warn_text),
+                        .color(p.warn_text)
+                        .wrap(),
                 ),
         );
     }
@@ -1856,17 +2143,37 @@ fn section_title(title: &str, subtitle: &str, p: &Palette) -> El {
     col()
         .gap(3.0)
         .child(text(title).font(FONT_HERO).color(p.text))
-        .child(text(subtitle).font(FONT_SUB).color(p.text_secondary))
+        .child(text(subtitle).font(FONT_SUB).color(p.text_secondary).wrap())
 }
 
-fn section_card(title: &str, content: El, p: &Palette) -> El {
-    card_shell(
-        col()
-            .gap(10.0)
-            .child(text(title).font(FONT_SECTION).color(p.text))
-            .child(content),
-        p,
-    )
+fn grouped_section_card(title: &str, rows: Vec<El>, p: &Palette) -> El {
+    let mut stack = col().w_full();
+    for (idx, row_el) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            stack = stack.child(el().h(1.0).w_full().fill(p.divider));
+        }
+        stack = stack.child(row_el);
+    }
+    col()
+        .w_full()
+        .gap(7.0)
+        .child(
+            text(title)
+                .font(FONT_GROUP_LABEL)
+                .color(p.text_secondary)
+                .pl(4.0),
+        )
+        .child(
+            col()
+                .w_full()
+                .px(14.0)
+                .py(2.0)
+                .radius(10.0)
+                .continuous_corners()
+                .fill(p.card_bg)
+                .border(1.0, p.border)
+                .child(stack),
+        )
 }
 
 fn card_shell(content: El, p: &Palette) -> El {
@@ -1874,6 +2181,7 @@ fn card_shell(content: El, p: &Palette) -> El {
         .w_full()
         .padding(14.0)
         .radius(10.0)
+        .continuous_corners()
         .fill(p.card_bg)
         .border(1.0, p.border)
         .child(content)
@@ -1884,9 +2192,44 @@ fn badge_pill(label: &str, bg: Color, fg: Color) -> El {
         .h(20.0)
         .px(7.0)
         .radius(5.0)
-        .center_y()
+        .center()
+        .shrink_by(0.0)
         .fill(bg)
         .child(text(label).font(FONT_META).color(fg).single_line())
+}
+
+fn hotkey_button(
+    key: impl Into<String>,
+    keycap_label: &str,
+    p: &Palette,
+    on_press: impl Fn(&mut SettingsWindowState, &mut Tx) + 'static,
+) -> El {
+    let cb = Rc::new(on_press);
+    row()
+        .key(key.into())
+        .h(28.0)
+        .px(11.0)
+        .gap(6.0)
+        .radius(6.0)
+        .center()
+        .shrink_by(0.0)
+        .fill(p.keycap_bg)
+        .border(1.0, p.keycap_border)
+        .hover_fill(p.hover_bg)
+        .hover_border(p.accent)
+        .on_press(move |st: &mut SettingsWindowState, tx: &mut Tx| cb(st, tx))
+        .child(
+            text(keycap_label)
+                .font(FONT_LABEL)
+                .color(p.text)
+                .single_line(),
+        )
+        .child(
+            text("录制")
+                .font(FONT_META)
+                .color(p.text_muted)
+                .single_line(),
+        )
 }
 
 fn accent_button(
@@ -1899,10 +2242,13 @@ fn accent_button(
     row()
         .key(key.into())
         .h(30.0)
-        .px(12.0)
+        .px(13.0)
         .radius(7.0)
-        .center_y()
+        .continuous_corners()
+        .center()
+        .shrink_by(0.0)
         .fill(p.accent)
+        .hover_fill(p.accent_hover)
         .on_press(move |st: &mut SettingsWindowState, tx: &mut Tx| cb(st, tx))
         .child(
             text(label)
@@ -1922,11 +2268,14 @@ fn subtle_button(
     row()
         .key(key.into())
         .h(28.0)
-        .px(10.0)
+        .px(11.0)
         .radius(6.0)
-        .center_y()
+        .continuous_corners()
+        .center()
+        .shrink_by(0.0)
         .fill(p.badge_bg)
         .border(1.0, p.border)
+        .hover_fill(p.hover_bg)
         .on_press(move |st: &mut SettingsWindowState, tx: &mut Tx| cb(st, tx))
         .child(text(label).font(FONT_META).color(p.text).single_line())
 }
@@ -1947,6 +2296,7 @@ fn clickable_switch(
     el().key(key)
         .size(34.0, 18.0)
         .radius(9.0)
+        .shrink_by(0.0)
         .fill(if on { p.accent } else { p.switch_off })
         .on_press(move |st: &mut SettingsWindowState, tx: &mut Tx| cb(st, tx))
         .child(knob)

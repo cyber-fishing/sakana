@@ -30,7 +30,7 @@ use sakana_ui::{
     SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsAction, SettingsActionOutcome,
     SettingsDiagnostics, SettingsRefreshPayload, SettingsWindowMode, SettingsWindowState,
     WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view, launcher_window_options, prepare_desktop_startup,
-    settings_window_options, settings_window_view,
+    settings_window_options, settings_window_titlebar, settings_window_view,
 };
 use sakana_util_common::favorites_store::{self, CustomFavorite, FavoriteKind};
 use std::cell::RefCell;
@@ -606,6 +606,7 @@ fn main() -> ExitCode {
             .wide_color_depth(WideColorDepth::Compact);
 
         let settings_app = App::new(settings_spec)
+            .titlebar(settings_window_titlebar())
             .windowless()
             .keep_running()
             .wide_color_depth(WideColorDepth::Compact);

@@ -1,7 +1,7 @@
 //! Rune 声明式启动器视图 —— 克制、通透、高可读性的原生 macOS 启动器界面。
 
 use crate::state::{LauncherState, VISIBLE_ROWS};
-use crate::theme::Palette;
+use crate::theme::{Palette, format_hotkey_display};
 use rune::tok::TextStyle;
 use rune::{
     Color, Cx, El, KeyEvent, ScrollSpec, Span, SurfaceFit, SystemMaterial, Tx, WheelEvent, col, el,
@@ -39,6 +39,7 @@ pub fn launcher_view(s: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
         .w_full()
         .h_full()
         .radius(14.0)
+        .continuous_corners()
         .clip_rounded(14.0)
         .system_material(SystemMaterial::Popover)
         .fill(p.surface)
@@ -186,10 +187,14 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
     let start = s.scroll_offset.min(s.rows.len());
     let end = (start + VISIBLE_ROWS).min(s.rows.len());
     let highlight_query = active_highlight_term(s);
+    let scrollable = s.rows.len() > VISIBLE_ROWS;
     let mut list = col()
         .key("results-list")
         .min_h(0.0)
-        .padding(8.0)
+        .pt(8.0)
+        .pb(8.0)
+        .pl(8.0)
+        .pr(if scrollable { 14.0 } else { 8.0 })
         .gap(3.0)
         .on_wheel(|st: &mut LauncherState, ev: WheelEvent, tx: &mut Tx| {
             st.handle_list_wheel(ev.dy, tx)
@@ -208,7 +213,7 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
             p,
         ));
     }
-    if s.rows.len() > VISIBLE_ROWS {
+    if scrollable {
         let total = s.rows.len() as f32;
         let frac_top = (start as f32 / total).clamp(0.0, 0.85);
         let frac_len = ((VISIBLE_ROWS as f32) / total).clamp(0.15, 1.0);
@@ -217,10 +222,10 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
         let thumb_top =
             (track_h - thumb_h) * (frac_top / (1.0 - frac_len).max(0.01)).clamp(0.0, 1.0);
         let thumb = el()
-            .size(3.0, thumb_h)
+            .size(4.0, thumb_h)
             .radius(2.0)
-            .fill(p.text_muted.alpha(0.45))
-            .pin(None, Some(8.0 + thumb_top), Some(3.0), None);
+            .fill(p.text_muted.alpha(0.5))
+            .pin(None, Some(8.0 + thumb_top), Some(4.0), None);
         el().min_h(0.0).child(list.w_full().h_full()).child(thumb)
     } else {
         list
@@ -337,6 +342,7 @@ fn result_row_view(
                 el().size(28.0, 28.0)
                     .radius(6.0)
                     .clip_rounded(6.0)
+                    .shrink_by(0.0)
                     .pixels_fit(&pixels, SurfaceFit::Fit)
             } else {
                 fallback_glyph_box(pres, selected, p)
@@ -375,6 +381,7 @@ fn result_row_view(
         .px(10.0)
         .gap(10.0)
         .radius(8.0)
+        .continuous_corners()
         .center_y()
         .fill(if selected {
             p.selection_bg
@@ -397,6 +404,9 @@ fn result_row_view(
         .on_double_press(move |st: &mut LauncherState, tx: &mut Tx| {
             st.select_and_activate_row(index, tx);
         });
+    if !selected {
+        r = r.hover_fill(p.hover_bg);
+    }
 
     if !compact {
         for badge in pres.badges.iter().take(2) {
@@ -406,7 +416,8 @@ fn result_row_view(
                     .h(20.0)
                     .px(7.0)
                     .radius(5.0)
-                    .center_y()
+                    .center()
+                    .shrink_by(0.0)
                     .fill(if is_running { p.ok_bg } else { p.badge_bg })
                     .child(
                         text(badge.text.as_ref())
@@ -415,7 +426,8 @@ fn result_row_view(
                                 p.ok_text
                             } else {
                                 p.text_secondary
-                            }),
+                            })
+                            .single_line(),
                     ),
             );
         }
@@ -429,14 +441,16 @@ fn result_row_view(
             text(label)
                 .font(FONT_META)
                 .color(p.text_muted)
-                .single_line(),
+                .single_line()
+                .shrink_by(0.0),
         );
     } else if !compact && visible_slot < 9 {
         r = r.child(
             text(format!("⌘{}", visible_slot + 1))
                 .font(FONT_KEYCAP)
                 .color(p.text_muted)
-                .single_line(),
+                .single_line()
+                .shrink_by(0.0),
         );
     }
 
@@ -448,6 +462,7 @@ fn fallback_glyph_box(pres: &ResultPresentation, selected: bool, p: &Palette) ->
     el().size(28.0, 28.0)
         .radius(6.0)
         .center()
+        .shrink_by(0.0)
         .fill(if selected { p.accent_soft } else { p.badge_bg })
         .child(text(glyph).font(FONT_ROW_TITLE).color(if selected {
             p.accent
@@ -542,6 +557,7 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
             .h(34.0)
             .px(10.0)
             .radius(7.0)
+            .continuous_corners()
             .center_y()
             .fill(if on {
                 p.selection_bg
@@ -552,6 +568,9 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
             .on_press(move |st: &mut LauncherState, tx: &mut Tx| {
                 st.select_and_activate_action_menu(idx, tx);
             });
+        if !on {
+            item = item.hover_fill(p.hover_bg);
+        }
         if let Some(sc) = &r.shortcut {
             item = item.child(spacer()).child(keycap(sc, p));
         }
@@ -562,12 +581,18 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
         .key("action-menu")
         .role("dialog")
         .label("动作菜单")
-        .w(300.0)
+        .w(312.0)
         .padding(12.0)
         .gap(8.0)
         .radius(12.0)
+        .continuous_corners()
         .fill(p.surface_elevated)
-        .border(1.0, p.border)
+        .border(1.0, p.border_strong)
+        .shadow(
+            14.0,
+            36.0,
+            Color::BLACK.alpha(if p.dark { 0.58 } else { 0.20 }),
+        )
         .child(
             text(menu.item_title.as_ref())
                 .font(FONT_SUB)
@@ -580,7 +605,7 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
 
     el().key("action-menu-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::BLACK.alpha(if p.dark { 0.38 } else { 0.16 }))
+        .fill(Color::BLACK.alpha(if p.dark { 0.44 } else { 0.18 }))
         .center()
         .on_press(|_st: &mut LauncherState, tx: &mut Tx| {
             tx.blur();
@@ -609,19 +634,25 @@ fn inline_prompt_overlay(s: &LauncherState, prompt: &InlinePromptModel, p: &Pale
         .radius(8.0)
         .center_y()
         .fill(p.preview_bg)
-        .border(1.0, p.selection_border)
+        .border(1.0, p.border_strong)
         .child(input);
 
     let card = col()
         .key("inline-prompt")
         .role("dialog")
         .label("行内输入")
-        .w(360.0)
+        .w(372.0)
         .padding(14.0)
         .gap(10.0)
         .radius(12.0)
+        .continuous_corners()
         .fill(p.surface_elevated)
-        .border(1.0, p.border)
+        .border(1.0, p.border_strong)
+        .shadow(
+            14.0,
+            36.0,
+            Color::BLACK.alpha(if p.dark { 0.58 } else { 0.20 }),
+        )
         .child(
             col()
                 .gap(2.0)
@@ -647,7 +678,7 @@ fn inline_prompt_overlay(s: &LauncherState, prompt: &InlinePromptModel, p: &Pale
 
     el().key("inline-prompt-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::BLACK.alpha(if p.dark { 0.42 } else { 0.18 }))
+        .fill(Color::BLACK.alpha(if p.dark { 0.46 } else { 0.20 }))
         .center()
         .on_press(|st: &mut LauncherState, tx: &mut Tx| {
             st.prompt_edit.focused = true;
@@ -746,7 +777,9 @@ fn settings_row_view(
     } else {
         match (&r.kind, &r.value) {
             (SettingKind::Bool, SettingValue::Bool(on)) => bool_switch(*on, p),
-            (SettingKind::Hotkey, SettingValue::Hotkey(hk)) => keycap(&hk.to_string(), p),
+            (SettingKind::Hotkey, SettingValue::Hotkey(hk)) => {
+                keycap(&format_hotkey_display(hk), p)
+            }
             (SettingKind::Enum(options), SettingValue::Enum(val)) => {
                 let label = options
                     .iter()
@@ -761,22 +794,26 @@ fn settings_row_view(
                     .color(p.accent)
                     .single_line()
                     .elide_middle()
-                    .w(240.0)
+                    .max_w(260.0)
+                    .shrink_by(0.0)
             }
             (_, SettingValue::String(v)) => text(if v.is_empty() { "(空)" } else { v.as_str() })
                 .font(FONT_LABEL)
                 .color(p.accent)
-                .single_line(),
+                .single_line()
+                .shrink_by(0.0),
             (_, SettingValue::Integer(n)) => keycap(&n.to_string(), p),
             _ => text("").font(FONT_LABEL),
         }
     };
 
-    row()
+    let mut row_el = row()
         .key(format!("setting-row-{index}"))
         .h(38.0)
         .px(10.0)
+        .gap(12.0)
         .radius(7.0)
+        .continuous_corners()
         .center_y()
         .fill(if selected {
             p.selection_bg
@@ -788,7 +825,11 @@ fn settings_row_view(
         })
         .child(text(r.label.as_ref()).font(FONT_BODY).color(p.text))
         .child(spacer())
-        .child(value_slot)
+        .child(value_slot);
+    if !selected {
+        row_el = row_el.hover_fill(p.hover_bg);
+    }
+    row_el
 }
 
 fn footer_bar(s: &LauncherState, p: &Palette) -> El {
@@ -848,7 +889,8 @@ fn keycap(label: &str, p: &Palette) -> El {
         .h(20.0)
         .px(6.0)
         .radius(5.0)
-        .center_y()
+        .center()
+        .shrink_by(0.0)
         .fill(p.keycap_bg)
         .border(1.0, p.keycap_border)
         .child(
