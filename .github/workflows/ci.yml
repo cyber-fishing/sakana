@@ -77,8 +77,13 @@ jobs:
       - name: install llvm-cov for core coverage ratchet
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: core coverage ratchet (sakana-core & sakana-util-common)
+      - name: core & module coverage ratchet
         run: |
           rustup component add llvm-tools-preview
           cargo llvm-cov --locked --workspace --json --output-path coverage.json
-          python3 scripts/coverage-ratchet.py --report coverage.json --baseline coverage-baseline.json --root . --include crates/sakana-core/src/ --include crates/sakana-util-common/src/
+          python3 scripts/coverage-ratchet.py --report coverage.json --baseline coverage-baseline.json --root . \
+            --include crates/sakana-core/src/ \
+            --include crates/sakana-util-common/src/ \
+            --include crates/sakana-module-clipboard/src/ \
+            --include crates/sakana-module-app/src/ \
+            --include crates/sakana-ui/src/

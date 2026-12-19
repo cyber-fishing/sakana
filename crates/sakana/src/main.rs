@@ -294,6 +294,26 @@ fn main() -> ExitCode {
         };
     }
 
+    if matches!(args.as_slice(), [a] if a == "--verify-macos-bridge") {
+        let saved = SavedInputSource::switch_to_english();
+        let switched = saved.is_some();
+        if let Some(s) = saved {
+            s.restore();
+        }
+        let trusted = paste::is_accessibility_trusted();
+        let cc = sakana_macos::pasteboard::change_count();
+        let concealed = sakana_macos::pasteboard::is_concealed();
+        #[cfg(target_os = "macos")]
+        let sys_apps =
+            sakana_macos::apps::scan_applications(&[PathBuf::from("/System/Applications")]).len();
+        #[cfg(not(target_os = "macos"))]
+        let sys_apps = 0usize;
+        println!(
+            "[OK] native-bridge: ime_switched={switched} ax_trusted={trusted} change_count={cc} concealed={concealed} sys_apps={sys_apps}"
+        );
+        return ExitCode::SUCCESS;
+    }
+
     if matches!(args.as_slice(), [a] if a == "--state-graph-mermaid") {
         for spec in sakana_core::state_graph::catalog::all_specs() {
             let code = spec.subgraph.code();
