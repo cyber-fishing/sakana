@@ -1,0 +1,104 @@
+# sakana macOS 正式版自动打包与发布（tag `v*` 自动触发，或 workflow_dispatch 指定 tag 补建）
+# - 校验目标 tag 与 Cargo.toml / macos/Info.plist 版本一致；
+# - 在 macos-latest 构建 --release 产物、执行签名、状态图与 CLI 冒烟校验；
+# - 产出 .dmg / .app.zip / SHA256SUMS.txt 并上传到对应 GitHub Release。
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要打包并上传产物的 Release tag（例如 v0.8.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-macos:
+    runs-on: macos-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: checkout target tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: verify tag matches Cargo.toml and Info.plist
+        run: |
+          TAG="${RELEASE_TAG}"
+          VER="${TAG#v}"
+          echo "Releasing tag=${TAG} version=${VER}"
+          grep -Eq "^version = \"${VER}\"$" Cargo.toml
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Info.plist)"
+          PLIST_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' macos/Info.plist)"
+          test "$PLIST_VER" = "$VER"
+          test "$PLIST_BUILD" = "$VER"
+
+      - name: arch guard and plist lint
+        run: |
+          python3 scripts/check-arch.py
+          plutil -lint macos/Info.plist
+
+      - name: workspace test
+        run: cargo test --locked --workspace
+
+      - name: build release macOS app bundle
+        run: SAKANA_PROFILE=release bash scripts/build-macos.sh
+
+      - name: verify packaged binary smoke & state graph
+        run: |
+          python3 scripts/smoke-cli.py dist/sakana.app/Contents/MacOS/sakana
+          dist/sakana.app/Contents/MacOS/sakana --verify-state-graph
+
+      - name: package dmg, zip, and checksums
+        run: |
+          TAG="${RELEASE_TAG}"
+          rm -rf release-assets dmg-stage
+          mkdir -p release-assets dmg-stage
+          ditto -c -k --sequesterRsrc --keepParent dist/sakana.app "release-assets/sakana-${TAG}-macos-arm64.app.zip"
+          cp -R dist/sakana.app dmg-stage/sakana.app
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create \
+            -volname "sakana ${TAG}" \
+            -srcfolder dmg-stage \
+            -ov \
+            -format UDZO \
+            "release-assets/sakana-${TAG}-macos-arm64.dmg"
+          (cd release-assets && shasum -a 256 "sakana-${TAG}-macos-arm64.dmg" "sakana-${TAG}-macos-arm64.app.zip" > SHA256SUMS.txt)
+          ls -lh release-assets
+
+      - name: publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${RELEASE_TAG}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "release-assets/sakana-${TAG}-macos-arm64.dmg" \
+              "release-assets/sakana-${TAG}-macos-arm64.app.zip" \
+              "release-assets/SHA256SUMS.txt" \
+              --repo "${{ github.repository }}" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "release-assets/sakana-${TAG}-macos-arm64.dmg" \
+              "release-assets/sakana-${TAG}-macos-arm64.app.zip" \
+              "release-assets/SHA256SUMS.txt" \
+              --repo "${{ github.repository }}" \
+              --title "sakana ${TAG}" \
+              --generate-notes
+          fi
