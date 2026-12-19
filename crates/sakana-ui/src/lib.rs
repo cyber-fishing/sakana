@@ -17,16 +17,16 @@ mod tests;
 
 pub use settings_window::{
     BrowserSourceInfo, CustomFavKind, CustomFavoriteDraft, CustomFavoriteItemView, OnboardingStep,
-    SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsAction, SettingsActionHandler,
-    SettingsActionOutcome, SettingsDiagnostics, SettingsRefreshPayload, SettingsTab,
-    SettingsWindowMode, SettingsWindowState, settings_window_view,
+    SETTINGS_TITLEBAR_HEIGHT, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsAction,
+    SettingsActionHandler, SettingsActionOutcome, SettingsDiagnostics, SettingsRefreshPayload,
+    SettingsTab, SettingsWindowMode, SettingsWindowState, settings_window_view,
 };
 pub use state::{
     EffectContext, EffectHandler, LauncherState, VISIBLE_ROWS, WINDOW_HEIGHT, WINDOW_WIDTH,
 };
 pub use view::launcher_view;
 
-use rune::{GpuMemoryPolicy, WindowOptions};
+use rune::{GpuMemoryPolicy, Titlebar, WindowOptions};
 use std::time::Duration;
 
 /// 进程最早阶段调用：配置 Rune 低内存 GPU 子分配策略并异步预热管线。
@@ -45,6 +45,13 @@ pub fn settings_window_options() -> WindowOptions {
     WindowOptions::default()
         .visible(false)
         .resizable(true)
-        .min_size((700.0, 480.0))
+        .min_size((740.0, 500.0))
         .rest_after(Duration::from_secs(2))
+}
+
+/// 独立设置/引导窗口统一的 macOS 自定义标题栏规格：
+/// 48pt 标题栏内垂直居中定位红黄绿三点（`y = 17.0`），并启用 `.window_drag()` 显式拖拽区域，
+/// 彻底避免内容与交通灯重叠且保证标题栏内步骤胶囊可点击。
+pub fn settings_window_titlebar() -> Titlebar {
+    Titlebar::new(SETTINGS_TITLEBAR_HEIGHT).traffic_lights(16.0, 17.0)
 }
