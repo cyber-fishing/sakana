@@ -365,7 +365,7 @@ impl FavoritesModule {
             descriptor: ModuleDescriptor {
                 id: ModuleId::from_static("favorites"),
                 name: "收藏夹",
-                version: "0.8.0",
+                version: env!("CARGO_PKG_VERSION"),
             },
             cache: Arc::new(Mutex::new(CacheSnapshot::default())),
             usage: None,

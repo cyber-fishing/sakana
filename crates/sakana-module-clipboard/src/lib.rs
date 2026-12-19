@@ -509,7 +509,7 @@ impl ClipboardModule {
             descriptor: ModuleDescriptor {
                 id: ModuleId::from_static("clipboard"),
                 name: "剪贴板",
-                version: "0.8.0",
+                version: env!("CARGO_PKG_VERSION"),
             },
             handle: ClipboardHandle {
                 state,

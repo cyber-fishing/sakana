@@ -257,7 +257,7 @@ impl AppModule {
             descriptor: ModuleDescriptor {
                 id: ModuleId::from_static("app"),
                 name: "应用",
-                version: "0.8.0",
+                version: env!("CARGO_PKG_VERSION"),
             },
             catalog: Arc::new(CatalogGate::new()),
             icons: Arc::new(AppIconStore::new()),

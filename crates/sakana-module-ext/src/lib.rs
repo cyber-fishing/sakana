@@ -187,7 +187,7 @@ impl ExtModule {
             descriptor: ModuleDescriptor {
                 id: ModuleId::from_static("ext"),
                 name: "扩展",
-                version: "0.8.0",
+                version: env!("CARGO_PKG_VERSION"),
             },
             cache: Arc::new(Mutex::new(ExtCache::default())),
             usage: None,
