@@ -13,7 +13,8 @@ use rune::{
     WideColorDepth, WindowSpec,
 };
 use sakana_core::{
-    Core, CoreConfig, CoreEffect, CoreEvent, HostEvent, ModuleRegistry, TaskSpawner,
+    Core, CoreConfig, CoreEffect, CoreEvent, HostEvent, HotkeyBackend, HotkeyBindError,
+    HotkeyController, ModuleRegistry, TaskSpawner,
 };
 use sakana_macos::ime::SavedInputSource;
 use sakana_macos::{launch, malloc, paste};
@@ -34,7 +35,6 @@ use sakana_ui::{
 };
 use sakana_util_common::favorites_store::{self, CustomFavorite, FavoriteKind};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -54,22 +54,12 @@ const SHORTCUT_CLIPBOARD_DESC: &str = "直接打开 sakana 剪贴板历史";
 const SHORTCUT_FAVORITES_ID: &str = "sakana.favorites";
 const SHORTCUT_FAVORITES_DESC: &str = "直接打开 sakana 统一收藏夹";
 
+const EMBEDDED_APP_ICNS: &[u8] = include_bytes!("../../../macos/AppIcon.icns");
+
 #[derive(Clone, Copy)]
 enum HotkeyDispatch {
     ToggleLauncher,
     OpenPrefix(&'static str),
-}
-
-struct BoundHotkeySlot {
-    active_id: ShortcutId,
-    active_hotkey: Hotkey,
-}
-
-/// 运行时多热键动态绑定表：每个槽位均先注册新热键、成功后再注销旧热键，冲突时零窗口期保留原热键。
-#[derive(Default)]
-struct LiveHotkeyBinding {
-    handle: Option<AppHandle<LauncherState>>,
-    slots: HashMap<String, BoundHotkeySlot>,
 }
 
 fn hotkey_meta(setting_key: &str) -> Option<(&'static str, &'static str, HotkeyDispatch)> {
@@ -93,47 +83,27 @@ fn hotkey_meta(setting_key: &str) -> Option<(&'static str, &'static str, HotkeyD
     }
 }
 
-fn apply_live_hotkey(
-    slot: &Arc<Mutex<LiveHotkeyBinding>>,
-    setting_key: &str,
-    hotkey: &Hotkey,
-) -> Result<(), String> {
-    let Some((shortcut_id, desc, dispatch)) = hotkey_meta(setting_key) else {
-        return Ok(());
-    };
-    let accel = hotkey.to_rune_accelerator();
-    let shortcut: Shortcut = accel
-        .parse()
-        .map_err(|e| format!("无效快捷键 {hotkey} ({accel}): {e}"))?;
-    shortcut
-        .require_modifier()
-        .map_err(|_| "全局热键至少需要 ⌘ / ⌃ / ⌥ 修饰键或功能键".to_string())?;
+#[derive(Clone)]
+struct RuneHotkeyBackend {
+    handle: AppHandle<LauncherState>,
+}
 
-    let (handle, prev_id) = {
-        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.slots.get(setting_key)
-            && existing.active_hotkey == *hotkey
-        {
-            return Ok(());
-        }
-        // 禁止本应用内不同入口绑定到同一个热键
-        for (other_key, bound) in &guard.slots {
-            if other_key != setting_key && bound.active_hotkey == *hotkey {
-                return Err(format!(
-                    "热键 {hotkey} 已绑定给 {other_key}，请换一个组合键"
-                ));
-            }
-        }
-        let Some(handle) = guard.handle.clone() else {
-            return Err("热键服务尚未就绪，请稍后重试".into());
+impl HotkeyBackend for RuneHotkeyBackend {
+    type RegId = ShortcutId;
+
+    fn register(&self, slot: &str, hotkey: &Hotkey) -> Result<Self::RegId, HotkeyBindError> {
+        let Some((shortcut_id, desc, dispatch)) = hotkey_meta(slot) else {
+            return Err(HotkeyBindError::Invalid(format!("未知热键槽位 {slot}")));
         };
-        (handle, guard.slots.get(setting_key).map(|b| b.active_id))
-    };
-
-    // 事务化切换：先注册新热键，成功后再注销旧热键；任何冲突/权限错误均完整保留旧热键。
-    let register_res =
-        handle.register_shortcut_named(shortcut.clone(), shortcut_id, desc, move |s, tx| {
-            match dispatch {
+        let accel = hotkey.to_rune_accelerator();
+        let shortcut: Shortcut = accel
+            .parse()
+            .map_err(|e| HotkeyBindError::Invalid(format!("{accel}: {e}")))?;
+        shortcut
+            .require_modifier()
+            .map_err(|_| HotkeyBindError::Invalid("缺少 ⌘ / ⌃ / ⌥ 修饰键".into()))?;
+        self.handle
+            .register_shortcut_named(shortcut, shortcut_id, desc, move |s, tx| match dispatch {
                 HotkeyDispatch::ToggleLauncher => {
                     s.dispatch_core_event(CoreEvent::Host(HostEvent::HotkeyPressed), tx);
                 }
@@ -143,45 +113,39 @@ fn apply_live_hotkey(
                         tx,
                     );
                 }
-            }
-        });
-    let new_id = match register_res {
-        Ok(id) => id,
-        Err(ShortcutError::Conflict) => {
-            if let Some(owner) = handle.shortcut_owner(&shortcut) {
-                return Err(format!("热键 {hotkey} 已被 {owner} 占用，保留原热键"));
-            }
-            return Err(format!("热键 {hotkey} 已被其他应用占用，保留原热键"));
-        }
-        Err(ShortcutError::PermissionDenied) => {
-            return Err("系统拒绝了全局热键权限请求，保留原热键".into());
-        }
-        Err(err) => {
-            return Err(format!("注册热键 {hotkey} 失败: {err}"));
-        }
-    };
-
-    let old_to_drop = {
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .slots
-            .insert(
-                setting_key.to_string(),
-                BoundHotkeySlot {
-                    active_id: new_id,
-                    active_hotkey: *hotkey,
-                },
-            )
-            .map(|b| b.active_id)
-            .or(prev_id)
-    };
-    if let Some(old_id) = old_to_drop
-        && old_id != new_id
-    {
-        let _ = handle.unregister_shortcut(old_id);
+            })
+            .map_err(|err| match err {
+                ShortcutError::Conflict => HotkeyBindError::Conflict,
+                ShortcutError::PermissionDenied => HotkeyBindError::PermissionDenied,
+                ShortcutError::NotRunning => HotkeyBindError::NotRunning,
+                other => HotkeyBindError::Other(other.to_string()),
+            })
     }
-    logln!("[hotkey] live bound {setting_key}={accel}");
-    Ok(())
+
+    fn unregister(&self, id: Self::RegId) {
+        let _ = self.handle.unregister_shortcut(id);
+    }
+
+    fn conflict_owner(&self, hotkey: &Hotkey) -> Option<String> {
+        let shortcut: Shortcut = hotkey.to_rune_accelerator().parse().ok()?;
+        self.handle.shortcut_owner(&shortcut)
+    }
+}
+
+fn install_runtime_app_icon() {
+    if rune::is_headless() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = rune::set_app_icon(EMBEDDED_APP_ICNS.to_vec());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(png) = sakana_macos::icns::extract_best_png(EMBEDDED_APP_ICNS) {
+            let _ = rune::set_app_icon(png.to_vec());
+        }
+    }
 }
 
 /// 极轻量双线程异步执行器（零 Tokio / async-std 常驻开销）。
@@ -233,35 +197,77 @@ fn parse_hotkey_env() -> Option<Hotkey> {
     std::env::var("SAKANA_HOTKEY").ok()?.parse().ok()
 }
 
-/// 生成极简 18×18 单色模板菜单栏图标（macOS 自动适配浅/深色菜单栏，零外部资源依赖）。
-fn build_tray_icon() -> TrayIcon {
-    const W: u32 = 18;
-    const H: u32 = 18;
-    let mut rgba = vec![0u8; (W * H * 4) as usize];
-    let mut put = |x: u32, y: u32, alpha: u8| {
-        if x < W && y < H {
-            let i = ((y * W + x) * 4) as usize;
-            rgba[i] = 0;
-            rgba[i + 1] = 0;
-            rgba[i + 2] = 0;
-            rgba[i + 3] = alpha;
-        }
+/// 渲染解析抗锯齿几何鱼形单色模板位图（支持 1× 18px 与 2× Retina 36px 像素级锐利显示）。
+fn render_tray_fish_rgba(size: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let inv = 2.0 / (size as f32);
+    let aa = inv * 1.1;
+
+    let clamp01 = |v: f32| v.clamp(0.0, 1.0);
+    let smoothstep = |e0: f32, e1: f32, x: f32| {
+        let t = clamp01((x - e0) / (e1 - e0));
+        t * t * (3.0 - 2.0 * t)
     };
-    for y in 4..14 {
-        let dy = (y as i32 - 9).unsigned_abs();
-        let span = 5u32.saturating_sub(dy);
-        for dx in 0..=span {
-            let alpha = if dx == span { 230 } else { 190 };
-            put(7u32.saturating_sub(dx), y, alpha);
-            put(7 + dx, y, alpha);
+    let sd_tri = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| -> f32 {
+        let (e0x, e0y) = (bx - ax, by - ay);
+        let (e1x, e1y) = (cx - bx, cy - by);
+        let (e2x, e2y) = (ax - cx, ay - cy);
+        let (v0x, v0y) = (px - ax, py - ay);
+        let (v1x, v1y) = (px - bx, py - by);
+        let (v2x, v2y) = (px - cx, py - cy);
+        let t0 = clamp01((v0x * e0x + v0y * e0y) / (e0x * e0x + e0y * e0y));
+        let t1 = clamp01((v1x * e1x + v1y * e1y) / (e1x * e1x + e1y * e1y));
+        let t2 = clamp01((v2x * e2x + v2y * e2y) / (e2x * e2x + e2y * e2y));
+        let (p0x, p0y) = (v0x - e0x * t0, v0y - e0y * t0);
+        let (p1x, p1y) = (v1x - e1x * t1, v1y - e1y * t1);
+        let (p2x, p2y) = (v2x - e2x * t2, v2y - e2y * t2);
+        let s = if e0x * e2y - e0y * e2x > 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let d = (p0x * p0x + p0y * p0y)
+            .min(p1x * p1x + p1y * p1y)
+            .min(p2x * p2x + p2y * p2y);
+        let c = (s * (v0x * e0y - v0y * e0x))
+            .min(s * (v1x * e1y - v1y * e1x))
+            .min(s * (v2x * e2y - v2y * e2x));
+        if c > 0.0 { -d.sqrt() } else { d.sqrt() }
+    };
+
+    for y in 0..size {
+        let v = (y as f32 + 0.5) * inv - 1.0;
+        for x in 0..size {
+            let u = (x as f32 + 0.5) * inv - 1.0;
+            // 与 AppIcon 一致的几何鱼形（占满 18pt 菜单栏安全视觉框）
+            let bx = u + 0.14;
+            let d_body = (bx.hypot(v + 0.44) - 0.72).max(bx.hypot(v - 0.44) - 0.72);
+            let d_tail_tri = sd_tri(u, v, 0.25, 0.0, 0.78, -0.38, 0.78, 0.38);
+            let d_notch = -((u - 0.87).hypot(v) - 0.31);
+            let d_tail = d_tail_tri.max(d_notch) - 0.025;
+            let h = clamp01(0.5 + 0.5 * (d_tail - d_body) / 0.05);
+            let d_fish = (d_tail + (d_body - d_tail) * h) - 0.05 * h * (1.0 - h);
+            let d_eye = (u + 0.42).hypot(v + 0.055) - 0.075;
+            let d = d_fish.max(-d_eye);
+            let alpha = ((1.0 - smoothstep(-aa, aa, d)) * 255.0).round() as u8;
+            if alpha > 0 {
+                let idx = ((y * size + x) * 4) as usize;
+                rgba[idx] = 0;
+                rgba[idx + 1] = 0;
+                rgba[idx + 2] = 0;
+                rgba[idx + 3] = alpha;
+            }
         }
     }
-    for y in 6..12 {
-        let dy = (y as i32 - 9).unsigned_abs();
-        put(13 + dy / 2, y, 220);
-        put(14 + dy / 2, y, 220);
-    }
-    TrayIcon::rgba(W, H, rgba).template(true)
+    rgba
+}
+
+/// 生成 1× (18px) + 2× Retina (36px) 单色模板菜单栏图标（macOS 自动适配浅/深色菜单栏）。
+fn build_tray_icon() -> TrayIcon {
+    TrayIcon::rgba(18, 18, render_tray_fish_rgba(18))
+        .with_rgba(36, 36, render_tray_fish_rgba(36))
+        .point_size(18.0, 18.0)
+        .template(true)
 }
 
 fn collect_diagnostics(
@@ -435,18 +441,33 @@ fn main() -> ExitCode {
         let cc = sakana_macos::pasteboard::change_count();
         let concealed = sakana_macos::pasteboard::is_concealed();
         #[cfg(target_os = "macos")]
-        let (sys_apps, icon_ok) = {
+        let (sys_apps, icon_ok, bundle_icon_ok) = {
             let apps = sakana_macos::apps::discover_apps(&[PathBuf::from("/System/Applications")]);
             let icon_ok = apps.first().is_some_and(|a| {
-                sakana_macos::icon::workspace_icon_png(&a.bundle_path, 32)
-                    .is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
+                sakana_macos::icon::load_app_icon_rgba(&a.bundle_path, a.icon_path.as_deref(), 64)
+                    .is_some_and(|img| sakana_macos::icon::has_visible_pixels(&img))
             });
-            (apps.len(), icon_ok)
+            let bundle_icon_ok = std::env::current_exe()
+                .ok()
+                .and_then(|exe| {
+                    let macos_dir = exe.parent()?;
+                    if macos_dir.file_name()?.to_str()? != "MacOS" {
+                        return None;
+                    }
+                    let bundle = macos_dir.parent()?.parent()?;
+                    let icns = bundle.join("Contents/Resources/AppIcon.icns");
+                    Some(
+                        sakana_macos::icon::load_app_icon_rgba(bundle, Some(&icns), 64)
+                            .is_some_and(|img| sakana_macos::icon::has_visible_pixels(&img)),
+                    )
+                })
+                .unwrap_or(true);
+            (apps.len(), icon_ok, bundle_icon_ok)
         };
         #[cfg(not(target_os = "macos"))]
-        let (sys_apps, icon_ok) = (0usize, false);
+        let (sys_apps, icon_ok, bundle_icon_ok) = (0usize, false, false);
         println!(
-            "[OK] native-bridge: ime_switched={switched} ax_trusted={trusted} change_count={cc} concealed={concealed} sys_apps={sys_apps} icon_ok={icon_ok}"
+            "[OK] native-bridge: ime_switched={switched} ax_trusted={trusted} change_count={cc} concealed={concealed} sys_apps={sys_apps} icon_ok={icon_ok} bundle_icon_ok={bundle_icon_ok}"
         );
         return ExitCode::SUCCESS;
     }
@@ -506,20 +527,23 @@ fn main() -> ExitCode {
         .register(Box::new(ext_module))
         .expect("register ext module");
 
-    let live_hotkey = Arc::new(Mutex::new(LiveHotkeyBinding::default()));
-    let hotkey_for_core = Arc::clone(&live_hotkey);
+    let hotkey_ctrl = Arc::new(HotkeyController::<RuneHotkeyBackend>::new());
+    let hotkey_for_core = Arc::clone(&hotkey_ctrl);
     let apply_hotkey = move |hk: &Hotkey| -> Result<(), String> {
         if rune::is_headless() {
             return Ok(());
         }
-        apply_live_hotkey(&hotkey_for_core, "core.hotkey", hk)
+        hotkey_for_core.apply("core.hotkey", *hk)
     };
-    let mod_hotkey_for_core = Arc::clone(&live_hotkey);
+    let mod_hotkey_for_core = Arc::clone(&hotkey_ctrl);
     let apply_module_hotkey = move |key: &str, hk: &Hotkey| -> Result<(), String> {
         if rune::is_headless() {
             return Ok(());
         }
-        apply_live_hotkey(&mod_hotkey_for_core, key, hk)
+        if hotkey_meta(key).is_none() {
+            return Ok(());
+        }
+        mod_hotkey_for_core.apply(key, *hk)
     };
     let apply_start_on_boot = |on: bool| -> Result<(), String> {
         rune::login_item::set_enabled(on)
@@ -575,7 +599,19 @@ fn main() -> ExitCode {
     let fav_slot = favorites_handle;
     let ext_slot = ext_handle;
     let clip_tx_slot = clip_tx.clone();
-    let hotkey_for_run = Arc::clone(&live_hotkey);
+    {
+        let mut seed_slots = vec![("core.hotkey", initial_hotkey)];
+        if let Some(hk) = initial_clip_hotkey {
+            seed_slots.push((KEY_CLIPBOARD_HOTKEY, hk));
+        }
+        if let Some(hk) = initial_fav_hotkey {
+            seed_slots.push((KEY_FAVORITES_HOTKEY, hk));
+        }
+        hotkey_ctrl.seed_desired(&seed_slots);
+    }
+    let hotkey_for_run = Arc::clone(&hotkey_ctrl);
+
+    install_runtime_app_icon();
 
     rune::run_windows(move |_displays| {
         let launcher_spec = AppSpec::<LauncherState> {
@@ -615,10 +651,9 @@ fn main() -> ExitCode {
         let settings_handle = settings_app.handle();
         let me = handle.clone();
         let me_tray = handle.clone();
-        {
-            let mut guard = hotkey_for_run.lock().unwrap_or_else(|e| e.into_inner());
-            guard.handle = Some(handle.clone());
-        }
+        hotkey_for_run.attach_backend(RuneHotkeyBackend {
+            handle: handle.clone(),
+        });
 
         let open_settings_window: Arc<dyn Fn(SettingsWindowMode) + Send + Sync> = {
             let lh = handle.clone();
@@ -645,28 +680,38 @@ fn main() -> ExitCode {
             })
         };
 
-        // 在宿主事件循环就绪后的首个 UI 回调动态注册全部全局热键；首次安装自动打开 4 步引导向导。
+        // 在宿主事件循环就绪后的单个 UI 回调内原子注册初始全局热键，并单跳打开首次引导向导，
+        // 避免冷启动双跳与用户引导操作竞争覆写热键或步骤。
         if !rune::is_headless() {
-            let boot_slot = Arc::clone(&hotkey_for_run);
-            let open_ob = Arc::clone(&open_settings_window);
-            handle.update(move |_s, _tx| {
-                if let Err(err) = apply_live_hotkey(&boot_slot, "core.hotkey", &initial_hotkey) {
-                    logln!("[warn] initial global hotkey bind failed: {err}");
+            let boot_ctrl = Arc::clone(&hotkey_for_run);
+            let sh_boot = settings_handle.clone();
+            let ah_boot = app_trim_slot.clone();
+            let ch_boot = clip_slot.clone();
+            let fh_boot = fav_slot.clone();
+            let eh_boot = ext_slot.clone();
+            handle.update(move |launcher, _tx| {
+                let mut boot_slots = vec![("core.hotkey", initial_hotkey)];
+                if let Some(hk) = initial_clip_hotkey {
+                    boot_slots.push((KEY_CLIPBOARD_HOTKEY, hk));
                 }
-                if let Some(hk) = initial_clip_hotkey
-                    && let Err(err) = apply_live_hotkey(&boot_slot, KEY_CLIPBOARD_HOTKEY, &hk)
-                {
-                    logln!("[warn] clipboard hotkey bind failed: {err}");
+                if let Some(hk) = initial_fav_hotkey {
+                    boot_slots.push((KEY_FAVORITES_HOTKEY, hk));
                 }
-                if let Some(hk) = initial_fav_hotkey
-                    && let Err(err) = apply_live_hotkey(&boot_slot, KEY_FAVORITES_HOTKEY, &hk)
-                {
-                    logln!("[warn] favorites hotkey bind failed: {err}");
+                let boot_warnings = boot_ctrl.init_boot(&boot_slots);
+                for (slot, err) in &boot_warnings {
+                    logln!("[warn] initial global hotkey bind failed ({slot}): {err}");
                 }
                 if !initial_onboarding_done {
-                    open_ob(SettingsWindowMode::Onboarding(
-                        OnboardingStep::WelcomePermissions,
-                    ));
+                    let boot_warn = boot_warnings
+                        .first()
+                        .map(|(_, err)| format!("{err}，可在「2 快捷键」重新录制"));
+                    let model = launcher.core.settings_snapshot();
+                    let diag = collect_diagnostics(&ah_boot, &ch_boot, &fh_boot, &eh_boot, false);
+                    sh_boot.update(move |sw, _tx| {
+                        sw.sync_snapshot_initial(model, diag, boot_warn);
+                    });
+                    sh_boot.open();
+                    sh_boot.focus();
                 }
             });
         }
@@ -693,6 +738,7 @@ fn main() -> ExitCode {
         let clip_for_trim = clip_slot.clone();
         let clip_trigger = clip_tx_slot.clone();
         let open_settings_for_launcher = Arc::clone(&open_settings_window);
+        let launcher_hk_ctrl = Arc::clone(&hotkey_for_run);
 
         let app = app
             .init(move || {
@@ -707,6 +753,11 @@ fn main() -> ExitCode {
                 }));
                 ui.set_open_settings_window_hook(Box::new(move || {
                     open_settings_for_launcher(SettingsWindowMode::Settings);
+                }));
+                ui.set_hotkey_capture_hook(Box::new(move |capturing| {
+                    for (slot, err) in launcher_hk_ctrl.set_capture_suspended(capturing) {
+                        logln!("[warn] hotkey resume failed ({slot}): {err}");
+                    }
                 }));
 
                 let me_eff = me.clone();
@@ -793,161 +844,189 @@ fn main() -> ExitCode {
         let sw_clip = clip_slot.clone();
         let sw_fav = fav_slot.clone();
         let sw_ext = ext_slot.clone();
+        let sw_hk_ctrl = Arc::clone(&hotkey_for_run);
         let initial_mode = if initial_onboarding_done {
             SettingsWindowMode::Settings
         } else {
             SettingsWindowMode::Onboarding(OnboardingStep::WelcomePermissions)
         };
 
-        let settings_app = settings_app.init(move || {
-            let diag = collect_diagnostics(&sw_app, &sw_clip, &sw_fav, &sw_ext, false);
-            let mut state = SettingsWindowState::new(initial_mode, initial_model, diag);
-            state.set_action_handler(Box::new(move |action| {
-                let lh = sw_launcher.clone();
-                let sh = sw_self.clone();
-                let ah = sw_app.clone();
-                let ch = sw_clip.clone();
-                let fh = sw_fav.clone();
-                let eh = sw_ext.clone();
-                lh.update(move |launcher, tx| {
-                    let result: Result<SettingsRefreshPayload, String> = (|| {
-                        let mut force_fav = false;
-                        let notice = match action {
-                            SettingsAction::ApplySetting { key, value } => {
-                                launcher.core.apply_setting(&key, value)?;
-                                Some("设置已保存并生效".to_string())
-                            }
-                            SettingsAction::ApplySettingText { key, text } => {
-                                launcher.core.apply_setting_text(&key, &text)?;
-                                if key == "module.favorites.extra_dirs" {
+        let settings_app = settings_app
+            .init(move || {
+                let diag = collect_diagnostics(&sw_app, &sw_clip, &sw_fav, &sw_ext, false);
+                let mut state = SettingsWindowState::new(initial_mode, initial_model, diag);
+                state.set_ticketed_action_handler(Box::new(move |ticket, action| {
+                    // 进入热键录制时在当前 UI 帧立即挂起全部全局热键（0ms 消除 Carbon 劫持）；
+                    // 退出录制时排入 lh.update FIFO 队列，确保先完成前面的 ApplySetting 再恢复。
+                    if let SettingsAction::SetHotkeyCapture(capturing) = action {
+                        if capturing {
+                            let _ = sw_hk_ctrl.set_capture_suspended(true);
+                        } else {
+                            let ctrl = Arc::clone(&sw_hk_ctrl);
+                            sw_launcher.update(move |_launcher, _tx| {
+                                for (slot, err) in ctrl.set_capture_suspended(false) {
+                                    logln!("[warn] hotkey resume failed ({slot}): {err}");
+                                }
+                            });
+                        }
+                        return Ok(SettingsActionOutcome::Pending);
+                    }
+                    let lh = sw_launcher.clone();
+                    let sh = sw_self.clone();
+                    let ah = sw_app.clone();
+                    let ch = sw_clip.clone();
+                    let fh = sw_fav.clone();
+                    let eh = sw_ext.clone();
+                    lh.update(move |launcher, tx| {
+                        let result: Result<SettingsRefreshPayload, String> = (|| {
+                            let mut force_fav = false;
+                            let notice = match action {
+                                SettingsAction::ApplySetting { key, value } => {
+                                    launcher.core.apply_setting(&key, value)?;
+                                    Some("设置已保存并生效".to_string())
+                                }
+                                SettingsAction::ApplySettingText { key, text } => {
+                                    launcher.core.apply_setting_text(&key, &text)?;
+                                    if key == "module.favorites.extra_dirs" {
+                                        force_fav = true;
+                                    }
+                                    Some("设置已保存并生效".to_string())
+                                }
+                                SettingsAction::OpenSettingPath { key } => {
+                                    launcher.core.open_setting_path(&key)?;
+                                    Some("已在系统默认程序中打开".to_string())
+                                }
+                                SettingsAction::OpenAccessibilitySettings => {
+                                    launch::open_accessibility_settings()?;
+                                    Some(
+                                        "已打开「系统设置 → 辅助功能」，授权后请点击「重新检测」"
+                                            .to_string(),
+                                    )
+                                }
+                                SettingsAction::OpenFullDiskAccessSettings => {
+                                    launch::open_full_disk_access_settings()?;
+                                    Some(
+                                        "已打开「系统设置 → 完全磁盘访问权限」，授权后请点击「重新检测」"
+                                            .to_string(),
+                                    )
+                                }
+                                SettingsAction::RefreshDiagnostics => {
                                     force_fav = true;
+                                    Some("已刷新权限与数据源状态".to_string())
                                 }
-                                Some("设置已保存并生效".to_string())
-                            }
-                            SettingsAction::OpenSettingPath { key } => {
-                                launcher.core.open_setting_path(&key)?;
-                                Some("已在系统默认程序中打开".to_string())
-                            }
-                            SettingsAction::OpenAccessibilitySettings => {
-                                launch::open_accessibility_settings()?;
-                                Some(
-                                    "已打开「系统设置 → 辅助功能」，授权后请点击「重新检测」"
-                                        .to_string(),
-                                )
-                            }
-                            SettingsAction::OpenFullDiskAccessSettings => {
-                                launch::open_full_disk_access_settings()?;
-                                Some(
-                                    "已打开「系统设置 → 完全磁盘访问权限」，授权后请点击「重新检测」"
-                                        .to_string(),
-                                )
-                            }
-                            SettingsAction::RefreshDiagnostics => {
-                                force_fav = true;
-                                Some("已刷新权限与数据源状态".to_string())
-                            }
-                            SettingsAction::RescanApps => {
-                                let count = ah.rescan_now();
-                                Some(format!("应用重扫完成，共索引 {count} 个应用"))
-                            }
-                            SettingsAction::RescanFavorites => {
-                                force_fav = true;
-                                Some("浏览器书签与收藏夹已重新扫描".to_string())
-                            }
-                            SettingsAction::ClearClipboardNonFavorites => {
-                                let removed = ch.clear_non_favorites()?;
-                                Some(format!("已清空 {removed} 条非收藏历史（收藏项已永久保留）"))
-                            }
-                            SettingsAction::AddCustomFavorite(draft) => {
-                                let fav_dir = fh.fav_dir();
-                                let kind = match draft.kind {
-                                    CustomFavKind::Url => FavoriteKind::Url,
-                                    CustomFavKind::Path => FavoriteKind::Path,
-                                    CustomFavKind::Snippet => FavoriteKind::Snippet,
-                                };
-                                favorites_store::upsert_custom(
-                                    &fav_dir,
-                                    CustomFavorite {
-                                        title: draft.title,
-                                        kind,
-                                        target: draft.target,
-                                        alias: if draft.alias.is_empty() {
-                                            None
-                                        } else {
-                                            Some(draft.alias)
-                                        },
-                                        browser: None,
-                                    },
-                                )
-                                .map_err(|e| format!("保存自定义收藏失败: {e}"))?;
-                                force_fav = true;
-                                Some("已添加到统一收藏夹".to_string())
-                            }
-                            SettingsAction::UpdateCustomFavorite {
-                                old_title,
-                                old_target,
-                                draft,
-                            } => {
-                                let fav_dir = fh.fav_dir();
-                                let kind = match draft.kind {
-                                    CustomFavKind::Url => FavoriteKind::Url,
-                                    CustomFavKind::Path => FavoriteKind::Path,
-                                    CustomFavKind::Snippet => FavoriteKind::Snippet,
-                                };
-                                favorites_store::replace_custom(
-                                    &fav_dir,
-                                    &old_title,
-                                    &old_target,
-                                    CustomFavorite {
-                                        title: draft.title,
-                                        kind,
-                                        target: draft.target,
-                                        alias: if draft.alias.is_empty() {
-                                            None
-                                        } else {
-                                            Some(draft.alias)
-                                        },
-                                        browser: None,
-                                    },
-                                )
-                                .map_err(|e| format!("更新自定义收藏失败: {e}"))?;
-                                force_fav = true;
-                                Some("已保存自定义收藏修改".to_string())
-                            }
-                            SettingsAction::RemoveCustomFavorite { title, target } => {
-                                let fav_dir = fh.fav_dir();
-                                favorites_store::remove_custom(&fav_dir, &title, &target)
-                                    .map_err(|e| format!("删除自定义收藏失败: {e}"))?;
-                                force_fav = true;
-                                Some("已从自定义收藏移除".to_string())
-                            }
-                            SettingsAction::CompleteOnboarding { open_launcher } => {
-                                launcher.core.set_onboarding_completed(true);
-                                if open_launcher {
-                                    launcher.dispatch_core_event(
-                                        CoreEvent::Host(HostEvent::ShowRequested),
-                                        tx,
-                                    );
+                                SettingsAction::RescanApps => {
+                                    let count = ah.rescan_now();
+                                    Some(format!("应用重扫完成，共索引 {count} 个应用"))
                                 }
-                                None
-                            }
-                        };
-                        let model = launcher.core.settings_snapshot();
-                        let diagnostics = collect_diagnostics(&ah, &ch, &fh, &eh, force_fav);
-                        Ok(SettingsRefreshPayload {
-                            model,
-                            diagnostics,
-                            notice,
-                        })
-                    })();
-                    sh.update(move |sw, _tx| {
-                        sw.apply_refresh_result(result);
+                                SettingsAction::RescanFavorites => {
+                                    force_fav = true;
+                                    Some("浏览器书签与收藏夹已重新扫描".to_string())
+                                }
+                                SettingsAction::ClearClipboardNonFavorites => {
+                                    let removed = ch.clear_non_favorites()?;
+                                    Some(format!(
+                                        "已清空 {removed} 条非收藏历史（收藏项已永久保留）"
+                                    ))
+                                }
+                                SettingsAction::AddCustomFavorite(draft) => {
+                                    let fav_dir = fh.fav_dir();
+                                    let kind = match draft.kind {
+                                        CustomFavKind::Url => FavoriteKind::Url,
+                                        CustomFavKind::Path => FavoriteKind::Path,
+                                        CustomFavKind::Snippet => FavoriteKind::Snippet,
+                                    };
+                                    favorites_store::upsert_custom(
+                                        &fav_dir,
+                                        CustomFavorite {
+                                            title: draft.title,
+                                            kind,
+                                            target: draft.target,
+                                            alias: if draft.alias.is_empty() {
+                                                None
+                                            } else {
+                                                Some(draft.alias)
+                                            },
+                                            browser: None,
+                                        },
+                                    )
+                                    .map_err(|e| format!("保存自定义收藏失败: {e}"))?;
+                                    force_fav = true;
+                                    Some("已添加到统一收藏夹".to_string())
+                                }
+                                SettingsAction::UpdateCustomFavorite {
+                                    old_title,
+                                    old_target,
+                                    draft,
+                                } => {
+                                    let fav_dir = fh.fav_dir();
+                                    let kind = match draft.kind {
+                                        CustomFavKind::Url => FavoriteKind::Url,
+                                        CustomFavKind::Path => FavoriteKind::Path,
+                                        CustomFavKind::Snippet => FavoriteKind::Snippet,
+                                    };
+                                    favorites_store::replace_custom(
+                                        &fav_dir,
+                                        &old_title,
+                                        &old_target,
+                                        CustomFavorite {
+                                            title: draft.title,
+                                            kind,
+                                            target: draft.target,
+                                            alias: if draft.alias.is_empty() {
+                                                None
+                                            } else {
+                                                Some(draft.alias)
+                                            },
+                                            browser: None,
+                                        },
+                                    )
+                                    .map_err(|e| format!("更新自定义收藏失败: {e}"))?;
+                                    force_fav = true;
+                                    Some("已保存自定义收藏修改".to_string())
+                                }
+                                SettingsAction::RemoveCustomFavorite { title, target } => {
+                                    let fav_dir = fh.fav_dir();
+                                    favorites_store::remove_custom(&fav_dir, &title, &target)
+                                        .map_err(|e| format!("删除自定义收藏失败: {e}"))?;
+                                    force_fav = true;
+                                    Some("已从自定义收藏移除".to_string())
+                                }
+                                SettingsAction::CompleteOnboarding { open_launcher } => {
+                                    launcher.core.set_onboarding_completed(true);
+                                    if open_launcher {
+                                        launcher.dispatch_core_event(
+                                            CoreEvent::Host(HostEvent::ShowRequested),
+                                            tx,
+                                        );
+                                    }
+                                    None
+                                }
+                                SettingsAction::SetHotkeyCapture(_) => None,
+                            };
+                            let model = launcher.core.settings_snapshot();
+                            let diagnostics = collect_diagnostics(&ah, &ch, &fh, &eh, force_fav);
+                            Ok(SettingsRefreshPayload {
+                                model,
+                                diagnostics,
+                                notice,
+                            })
+                        })();
+                        sh.update(move |sw, _tx| {
+                            let _ = sw.apply_refresh_result_for_ticket(ticket, result);
+                        });
                     });
-                });
-                Ok(SettingsActionOutcome::Pending)
-            }));
-            state
-        });
+                    Ok(SettingsActionOutcome::Pending)
+                }));
+                state
+            })
+            .on_close(|sw, tx| {
+                sw.on_window_closed(tx);
+            })
+            .on_focus(|sw, focused, tx| {
+                if !focused {
+                    sw.on_window_focus_lost(tx);
+                }
+            });
 
         vec![
             WindowSpec::from_app("sakana", app)

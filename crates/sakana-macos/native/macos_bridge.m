@@ -367,8 +367,79 @@ int sakana_send_cmd_v(void) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. NSWorkspace 原生应用/文件图标提取（100% 兼容 Assets.car / Sequoia 图标）
+// 4. NSWorkspace 原生应用/文件图标提取（线程安全 CoreGraphics + 非空白校验）
 // ---------------------------------------------------------------------------
+
+static int rgba_buffer_has_visible_pixels(const uint8_t *rgba, size_t byte_len) {
+    if (rgba == NULL || byte_len < 4) {
+        return 0;
+    }
+    for (size_t i = 3; i < byte_len; i += 4) {
+        if (rgba[i] > 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static NSData *encode_cgimage_as_png(CGImageRef cgImage) {
+    if (cgImage == NULL) {
+        return nil;
+    }
+    NSMutableData *pngData = [NSMutableData data];
+    CGImageDestinationRef dest =
+        CGImageDestinationCreateWithData((__bridge CFMutableDataRef)pngData, CFSTR("public.png"), 1, NULL);
+    if (dest == NULL) {
+        return nil;
+    }
+    CGImageDestinationAddImage(dest, cgImage, NULL);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    if (!ok || [pngData length] == 0) {
+        return nil;
+    }
+    return pngData;
+}
+
+static NSData *render_cgimage_to_png(CGImageRef src, int px) {
+    if (src == NULL || px <= 0) {
+        return nil;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (cs == NULL) {
+        cs = CGColorSpaceCreateDeviceRGB();
+    }
+    if (cs == NULL) {
+        return nil;
+    }
+    size_t rowBytes = (size_t)px * 4;
+    size_t totalBytes = rowBytes * (size_t)px;
+    uint8_t *pixels = (uint8_t *)calloc(1, totalBytes);
+    if (pixels == NULL) {
+        CGColorSpaceRelease(cs);
+        return nil;
+    }
+    CGBitmapInfo info = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(pixels, (size_t)px, (size_t)px, 8, rowBytes, cs, info);
+    CGColorSpaceRelease(cs);
+    if (ctx == NULL) {
+        free(pixels);
+        return nil;
+    }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)px, (CGFloat)px), src);
+    NSData *png = nil;
+    if (rgba_buffer_has_visible_pixels(pixels, totalBytes)) {
+        CGImageRef rendered = CGBitmapContextCreateImage(ctx);
+        if (rendered != NULL) {
+            png = encode_cgimage_as_png(rendered);
+            CGImageRelease(rendered);
+        }
+    }
+    CGContextRelease(ctx);
+    free(pixels);
+    return png;
+}
 
 int sakana_workspace_icon_png(
     const char *file_path,
@@ -393,32 +464,50 @@ int sakana_workspace_icon_png(
                 return 0;
             }
             int px = target_px > 512 ? 512 : target_px;
-            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-                initWithBitmapDataPlanes:NULL
-                              pixelsWide:px
-                              pixelsHigh:px
-                           bitsPerSample:8
-                         samplesPerPixel:4
-                                hasAlpha:YES
-                                isPlanar:NO
-                          colorSpaceName:NSCalibratedRGBColorSpace
-                             bytesPerRow:0
-                            bitsPerPixel:0];
-            if (rep == nil) {
-                return 0;
-            }
-            rep.size = NSMakeSize((CGFloat)px, (CGFloat)px);
-            [NSGraphicsContext saveGraphicsState];
-            NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-            [NSGraphicsContext setCurrentContext:ctx];
-            [ctx setImageInterpolation:NSImageInterpolationHigh];
-            [icon drawInRect:NSMakeRect(0, 0, (CGFloat)px, (CGFloat)px)
-                    fromRect:NSZeroRect
-                   operation:NSCompositingOperationSourceOver
-                    fraction:1.0];
-            [NSGraphicsContext restoreGraphicsState];
+            NSData *png = nil;
 
-            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            // 优先走线程安全的 CGImageForProposedRect + CGBitmapContext（避免后台线程
+            // NSGraphicsContext 绘制 ISIconImageRep 时产出全透明空白图）。
+            NSRect proposed = NSMakeRect(0, 0, (CGFloat)px, (CGFloat)px);
+            CGImageRef cg = [icon CGImageForProposedRect:&proposed context:NULL hints:nil];
+            if (cg != NULL) {
+                png = render_cgimage_to_png(cg, px);
+            }
+
+            // 兜底：若 CGImageForProposedRect 为空或全透明，尝试显式 bestRepresentation / NSBitmapImageRep
+            // 并严格校验非全透明后才返回，否则返回 0 交由 Rust `.icns` 解析兜底。
+            if (png == nil) {
+                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+                    initWithBitmapDataPlanes:NULL
+                                  pixelsWide:px
+                                  pixelsHigh:px
+                               bitsPerSample:8
+                             samplesPerPixel:4
+                                    hasAlpha:YES
+                                    isPlanar:NO
+                              colorSpaceName:NSCalibratedRGBColorSpace
+                                 bytesPerRow:px * 4
+                                bitsPerPixel:32];
+                if (rep != nil) {
+                    rep.size = NSMakeSize((CGFloat)px, (CGFloat)px);
+                    [NSGraphicsContext saveGraphicsState];
+                    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+                    if (ctx != nil) {
+                        [NSGraphicsContext setCurrentContext:ctx];
+                        [ctx setImageInterpolation:NSImageInterpolationHigh];
+                        [icon drawInRect:NSMakeRect(0, 0, (CGFloat)px, (CGFloat)px)
+                                fromRect:NSZeroRect
+                               operation:NSCompositingOperationSourceOver
+                                fraction:1.0];
+                        [ctx flushGraphics];
+                    }
+                    [NSGraphicsContext restoreGraphicsState];
+                    if (rgba_buffer_has_visible_pixels([rep bitmapData], (size_t)px * (size_t)px * 4)) {
+                        png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    }
+                }
+            }
+
             if (png == nil || [png length] == 0) {
                 return 0;
             }

@@ -63,6 +63,9 @@ def main() -> int:
         if "icon_ok=true" not in bridge_out:
             print(f"FAIL: macOS NSWorkspace app icon extraction failed: {bridge_out!r}", file=sys.stderr)
             return 1
+        if "bundle_icon_ok=true" not in bridge_out:
+            print(f"FAIL: macOS bundle icon extraction failed: {bridge_out!r}", file=sys.stderr)
+            return 1
         if binary.parent.name == "MacOS":
             icns = binary.parent.parent / "Resources" / "AppIcon.icns"
             if not icns.is_file() or not icns.read_bytes().startswith(b"icns"):

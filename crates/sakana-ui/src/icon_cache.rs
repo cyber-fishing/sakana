@@ -1,7 +1,8 @@
 //! 有界 GPU 像素缓存（最多 96 槽，窗口隐藏 / 休眠 / 内存告警时一键清零）。
 //!
 //! 按 `Arc::as_ptr(&icon.rgba)` 指针索引并钉住 `Arc<[u8]>` 防止 ABA 复址冒名；
-//! 使用 `Pixels::from_rgba_gpu_only` 避免在 CPU 侧保留多余像素副本。
+//! 使用 `Pixels::from_shared` 直接零拷贝共享已缓存的 `Arc<[u8]>`，既零额外内存开销，
+//! 又彻底避免 `rest_after` / 隐藏唤醒 / GPU 图集整理后 `from_rgba_gpu_only` 丢失像素变空白。
 
 use rune::Pixels;
 use sakana_protocol::IconImage;
@@ -33,7 +34,7 @@ impl PixelCache {
         {
             self.map.remove(&evicted);
         }
-        let pixels = Pixels::from_rgba_gpu_only(icon.width, icon.height, icon.rgba.to_vec());
+        let pixels = Pixels::from_shared(icon.width, icon.height, Arc::clone(&icon.rgba));
         self.order.push_back(key);
         self.map
             .insert(key, (Arc::clone(&icon.rgba), pixels.clone()));

@@ -226,15 +226,39 @@ def downsample_box2(w: int, h: int, rgba: bytes) -> tuple[int, int, bytes]:
     return nw, nh, bytes(out)
 
 
-def build_icns(out_icns: pathlib.Path, preview_png: pathlib.Path | None = None) -> None:
-    # Render crisp 512px master + 1024px master? Actually render 1024px once and box-downsample!
-    # For speed in pure Python, 512x512 takes ~0.4s and 1024x1024 takes ~1.5s.
+def render_all_sizes() -> dict[int, bytes]:
     w, h = 1024, 1024
     rgba = render_icon(1024)
     pngs: dict[int, bytes] = {1024: encode_png_rgba(w, h, rgba)}
     for target in (512, 256, 128, 64, 32, 16):
         w, h, rgba = downsample_box2(w, h, rgba)
         pngs[target] = encode_png_rgba(w, h, rgba)
+    return pngs
+
+
+def build_iconset(iconset_dir: pathlib.Path, pngs: dict[int, bytes] | None = None) -> None:
+    """Write an Apple-standard 10-file `.iconset` directory for `/usr/bin/iconutil -c icns`."""
+    if pngs is None:
+        pngs = render_all_sizes()
+    iconset_dir.mkdir(parents=True, exist_ok=True)
+    files = [
+        ("icon_16x16.png", 16),
+        ("icon_16x16@2x.png", 32),
+        ("icon_32x32.png", 32),
+        ("icon_32x32@2x.png", 64),
+        ("icon_128x128.png", 128),
+        ("icon_128x128@2x.png", 256),
+        ("icon_256x256.png", 256),
+        ("icon_256x256@2x.png", 512),
+        ("icon_512x512.png", 512),
+        ("icon_512x512@2x.png", 1024),
+    ]
+    for name, sz in files:
+        (iconset_dir / name).write_bytes(pngs[sz])
+
+
+def build_icns(out_icns: pathlib.Path, preview_png: pathlib.Path | None = None) -> None:
+    pngs = render_all_sizes()
 
     if preview_png is not None:
         preview_png.parent.mkdir(parents=True, exist_ok=True)
@@ -267,7 +291,12 @@ def build_icns(out_icns: pathlib.Path, preview_png: pathlib.Path | None = None) 
 
 
 if __name__ == "__main__":
-    icns_out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("macos/AppIcon.icns")
-    preview = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
-    build_icns(icns_out, preview)
-    print(f"generated {icns_out} ({icns_out.stat().st_size} bytes)")
+    if len(sys.argv) >= 3 and sys.argv[1] == "--iconset":
+        out_dir = pathlib.Path(sys.argv[2])
+        build_iconset(out_dir)
+        print(f"generated iconset {out_dir}")
+    else:
+        icns_out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("macos/AppIcon.icns")
+        preview = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
+        build_icns(icns_out, preview)
+        print(f"generated {icns_out} ({icns_out.stat().st_size} bytes)")

@@ -313,7 +313,7 @@ fn build_entries(discovered: Vec<DiscoveredApp>) -> Vec<Arc<AppEntry>> {
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| app.bundle_path.to_string_lossy().into_owned());
-            let icon_cache_key = format!("v2:{item_key}@{}", app.bundle_path.display());
+            let icon_cache_key = format!("v3:{item_key}@{}", app.bundle_path.display());
             let id = stable_app_id(&item_key);
             Arc::new(AppEntry {
                 id,
@@ -667,7 +667,7 @@ impl Module for AppModule {
 
     fn load(&mut self, ctx: ModuleContext) -> Result<(), ModuleError> {
         self.usage = Some(ctx.usage.clone());
-        let icon_dir = ctx.storage.cache.join("icons");
+        let icon_dir = ctx.storage.cache.join("icons-v3");
         self.icons.start(icon_dir, ctx.events.clone());
 
         let mut roots = self

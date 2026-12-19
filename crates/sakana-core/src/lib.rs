@@ -8,6 +8,7 @@
 
 mod effects;
 mod event;
+pub mod hotkey_controller;
 mod registry;
 mod session;
 mod settings;
@@ -17,6 +18,7 @@ mod usage;
 
 pub use effects::CoreEffect;
 pub use event::{ActivationTicket, CoreEvent, HostEvent, QueryTicket};
+pub use hotkey_controller::{HotkeyBackend, HotkeyBindError, HotkeyController};
 pub use registry::{ModuleRegistry, RegistryError};
 pub use session::{ActionMenuState, ActivationOrigin, InlinePromptState, SessionId, SessionState};
 pub use settings::{

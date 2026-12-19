@@ -17,26 +17,43 @@
 
 use futures::future::BoxFuture;
 use rune::a11y::Role;
-use rune::{App, AppSpec, Env, Ime, Key, KeyEvent, Mods, Runtime, WheelEvent};
+use rune::{
+    App, AppSpec, Chrome, ChromeInsets, Env, Ime, Key, KeyEvent, Mods, PhysicalInput,
+    PhysicalKeyCode, Runtime, WheelEvent,
+};
 use sakana_core::state_graph::catalog;
 use sakana_core::state_graph::harness::{
     CoverageGuidedScheduler, DeterministicRng, shrink_minimal,
 };
 use sakana_core::{
     Core, CoreConfig, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, G4Node, G5Node, HostEvent,
-    KEY_FORCE_ENGLISH, ModuleRegistry, SubgraphId, TaskSpawner, TransitionOutcome,
+    HotkeyBackend, HotkeyBindError, HotkeyController, KEY_DND_MODE, KEY_FORCE_ENGLISH,
+    KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY, ModuleRegistry, SubgraphId, TaskSpawner, TransitionOutcome,
 };
 use sakana_macos::ime::SavedInputSource;
 use sakana_macos::pasteboard::{self, CapturedImagePayload, ClipboardCapture};
 use sakana_module_app::AppModule;
-use sakana_module_clipboard::{ClipboardG4State, ClipboardHandle, ClipboardModule};
+use sakana_module_clipboard::{
+    ClipboardG4State, ClipboardHandle, ClipboardModule, KEY_CLIPBOARD_HOTKEY,
+};
 use sakana_module_ext::ExtModule;
-use sakana_module_favorites::FavoritesModule;
-use sakana_protocol::{SettingValue, WakeWidget, WakeWidgetItem, WakeWidgetProvider};
-use sakana_ui::{LauncherState, WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view};
+use sakana_module_favorites::{FavoritesModule, KEY_FAVORITES_HOTKEY};
+use sakana_protocol::{
+    Hotkey, Key as ProtoKey, Modifiers as ProtoModifiers, ResultIcon, SettingValue,
+    Shortcut as ProtoShortcut, WakeWidget, WakeWidgetItem, WakeWidgetProvider,
+};
+use sakana_ui::{
+    BrowserSourceInfo, CustomFavKind, CustomFavoriteDraft, CustomFavoriteItemView, LauncherState,
+    OnboardingStep, SETTINGS_TITLEBAR_HEIGHT, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH,
+    SettingsAction, SettingsActionOutcome, SettingsDiagnostics, SettingsRefreshPayload,
+    SettingsTab, SettingsWindowMode, SettingsWindowState, WINDOW_HEIGHT, WINDOW_WIDTH,
+    launcher_view, settings_window_titlebar, settings_window_view,
+};
+use sakana_util_common::favorites_store::{self, CustomFavorite, FavoriteKind};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -2604,5 +2621,1247 @@ fn l5_macos_native_bridge_headless_runtime_seam() {
     assert!(
         env.paste_handoff_probes.load(Ordering::Relaxed) > probes_before,
         "PasteToPreviousApp native handoff hook must fire on clipboard activation"
+    );
+}
+
+// =========================================================================
+// 全量场景猴子测试扩展：
+// 1) 双窗首次引导 + 初始化快捷键设置竞争压测（乱序回执、录制挂起、外部/自冲突、物理键捕获）
+// 2) 应用图标异步提取 + 空白/损坏图拒收 + 隐藏回收/重载全链路压测
+// 3) 设置中心 5 标签页 + 自定义收藏 + 剪贴板清理 + 启动器双向同步全场景压测
+// =========================================================================
+
+#[derive(Default)]
+struct SimOsHotkeyState {
+    next_id: u64,
+    live: HashMap<u64, (String, Hotkey)>,
+    external: HashMap<Hotkey, String>,
+    hijacks_during_capture: usize,
+}
+
+#[derive(Clone, Default)]
+struct SimOsHotkeyBackend {
+    inner: Arc<Mutex<SimOsHotkeyState>>,
+}
+
+impl SimOsHotkeyBackend {
+    fn reserve_external(&self, hk: Hotkey, owner: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .external
+            .insert(hk, owner.to_string());
+    }
+
+    fn live_count(&self) -> usize {
+        self.inner.lock().unwrap().live.len()
+    }
+
+    fn live_map(&self) -> BTreeMap<String, Hotkey> {
+        self.inner
+            .lock()
+            .unwrap()
+            .live
+            .values()
+            .map(|(slot, hk)| (slot.clone(), *hk))
+            .collect()
+    }
+
+    /// 模拟用户在系统任意位置按下某全局热键：若本应用当前仍在 OS 注册着该热键，则返回命中的槽位名。
+    fn try_intercept_os_hotkey(&self, hk: &Hotkey, sw_capturing: bool) -> Option<String> {
+        let mut g = self.inner.lock().unwrap();
+        let hit = g
+            .live
+            .values()
+            .find(|(_, bound)| bound == hk)
+            .map(|(slot, _)| slot.clone());
+        if hit.is_some() && sw_capturing {
+            g.hijacks_during_capture += 1;
+        }
+        hit
+    }
+
+    fn hijacks_during_capture(&self) -> usize {
+        self.inner.lock().unwrap().hijacks_during_capture
+    }
+}
+
+impl HotkeyBackend for SimOsHotkeyBackend {
+    type RegId = u64;
+
+    fn register(&self, slot: &str, hotkey: &Hotkey) -> Result<Self::RegId, HotkeyBindError> {
+        let mut g = self.inner.lock().unwrap();
+        if g.external.contains_key(hotkey) {
+            return Err(HotkeyBindError::Conflict);
+        }
+        if g.live.values().any(|(_, bound)| bound == hotkey) {
+            return Err(HotkeyBindError::Conflict);
+        }
+        g.next_id += 1;
+        let id = g.next_id;
+        g.live.insert(id, (slot.to_string(), *hotkey));
+        Ok(id)
+    }
+
+    fn unregister(&self, id: Self::RegId) {
+        self.inner.lock().unwrap().live.remove(&id);
+    }
+
+    fn conflict_owner(&self, hotkey: &Hotkey) -> Option<String> {
+        self.inner.lock().unwrap().external.get(hotkey).cloned()
+    }
+}
+
+fn rects_intersect_monkey(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+fn assert_settings_window_chrome_healthy(rt: &Runtime<SettingsWindowState>, ctx: &str) {
+    let chrome = settings_window_titlebar().mac_chrome(Chrome::DEFAULT);
+    let lights = chrome
+        .traffic_light_rects_in(SETTINGS_WINDOW_WIDTH, false)
+        .expect("macOS traffic lights");
+    let keys: &[&str] = match rt.state.mode {
+        SettingsWindowMode::Onboarding(_) => &[
+            "sw-ob-title",
+            "sw-step-0",
+            "sw-step-1",
+            "sw-step-2",
+            "sw-step-3",
+        ],
+        SettingsWindowMode::Settings => &[
+            "sw-sidebar-brand",
+            "sw-right-header",
+            "sw-tab-general",
+            "sw-reopen-onboarding",
+        ],
+    };
+    for &k in keys {
+        let Some((rect, _)) = rt.presented(k) else {
+            panic!(
+                "{ctx}: missing presented key {k} in mode {:?}",
+                rt.state.mode
+            );
+        };
+        assert!(
+            rect[2] > 1.0 && rect[3] > 1.0,
+            "{ctx}: collapsed rect for {k}: {rect:?}"
+        );
+        for (li, light) in lights.iter().enumerate() {
+            assert!(
+                !rects_intersect_monkey(rect, *light),
+                "{ctx}: {k} {rect:?} overlaps traffic light #{li} {light:?}"
+            );
+        }
+    }
+}
+
+fn click_sw_key(rt: &mut Runtime<SettingsWindowState>, key: &str) {
+    rt.frame(0.0);
+    if let Some((x, y)) = rt.find(key) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn build_dual_window_diag(
+    app_trim: &sakana_module_app::AppTrimHandle,
+    clip: &ClipboardHandle,
+    fav: &sakana_module_favorites::FavoritesHandle,
+    ext: &sakana_module_ext::ExtHandle,
+    force_fav: bool,
+) -> SettingsDiagnostics {
+    let cs = clip.stats();
+    let fs = if force_fav {
+        fav.force_rescan()
+    } else {
+        fav.scan_report()
+    };
+    let custom_favorites = favorites_store::load_custom(&fs.fav_dir)
+        .into_iter()
+        .map(|item| CustomFavoriteItemView {
+            title: item.title,
+            kind: match item.kind {
+                FavoriteKind::Path => CustomFavKind::Path,
+                FavoriteKind::Snippet => CustomFavKind::Snippet,
+                FavoriteKind::Url | FavoriteKind::Image | FavoriteKind::Files => CustomFavKind::Url,
+            },
+            target: item.target,
+            alias: item.alias,
+        })
+        .collect();
+    let browser_sources = fs
+        .browser_sources
+        .into_iter()
+        .map(|src| BrowserSourceInfo {
+            browser_name: src.browser_name,
+            profile: src.profile,
+            count: src.count,
+            permission_denied: false,
+            parse_error: false,
+        })
+        .collect();
+    SettingsDiagnostics {
+        is_macos: true,
+        ax_trusted: false,
+        fda_granted: false,
+        app_count: app_trim.app_count(),
+        clipboard_total: cs.total_count,
+        clipboard_favorites: cs.favorite_count,
+        clipboard_bytes: cs.storage_bytes,
+        pinned_count: fs.pinned_count,
+        custom_favorites,
+        browser_bookmark_count: fs.browser_bookmark_count,
+        browser_sources,
+        ext_count: ext.command_count(),
+        ext_dir: ext.ext_dir().to_string_lossy().into_owned(),
+    }
+}
+
+#[test]
+fn l5_dual_window_onboarding_hotkey_race_monkey() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDirGuard::new("onboarding-hotkey-race");
+    let (storage_root, apps_dir, fake_home) = seed_fixtures(temp.path());
+
+    let sim_os = SimOsHotkeyBackend::default();
+    // 模拟 macOS 系统占用的外部热键：Spotlight (Cmd+Space) 与 Input Sources (Ctrl+Space)
+    sim_os.reserve_external(
+        Hotkey {
+            modifiers: ProtoModifiers {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                super_key: true,
+            },
+            key: ProtoKey::Space,
+        },
+        "Spotlight",
+    );
+    sim_os.reserve_external(
+        Hotkey {
+            modifiers: ProtoModifiers {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                super_key: false,
+            },
+            key: ProtoKey::Space,
+        },
+        "Input Sources",
+    );
+
+    let hk_ctrl = Arc::new(HotkeyController::<SimOsHotkeyBackend>::new());
+    hk_ctrl.attach_backend(sim_os.clone());
+
+    let spawner = Arc::new(ChaosSpawner::default());
+    let app_mod = AppModule::with_roots(vec![apps_dir]);
+    let app_trim = app_mod.trim_handle();
+    let clip_mod = ClipboardModule::new();
+    let clip_handle = clip_mod.handle();
+    let fav_mod = FavoritesModule::with_home(fake_home);
+    let fav_handle = fav_mod.handle();
+    let ext_mod = ExtModule::new();
+    let ext_handle = ext_mod.handle();
+
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(app_mod)).unwrap();
+    reg.register(Box::new(clip_mod)).unwrap();
+    reg.register(Box::new(fav_mod)).unwrap();
+    reg.register(Box::new(ext_mod)).unwrap();
+
+    let c_main = Arc::clone(&hk_ctrl);
+    let c_mod = Arc::clone(&hk_ctrl);
+    let core = Core::new(
+        CoreConfig {
+            storage_root: storage_root.clone(),
+            usage_file: Some(storage_root.join("usage.tsv")),
+            settings_file: Some(storage_root.join("settings.tsv")),
+            apply_hotkey: Some(Box::new(move |hk| c_main.apply(KEY_HOTKEY, *hk))),
+            apply_module_hotkey: Some(Box::new(move |k, hk| {
+                if k == KEY_CLIPBOARD_HOTKEY || k == KEY_FAVORITES_HOTKEY {
+                    c_mod.apply(k, *hk)
+                } else {
+                    Ok(())
+                }
+            })),
+            ..CoreConfig::default()
+        },
+        reg,
+        spawner,
+    )
+    .unwrap();
+
+    let initial_hk = core.hotkey();
+    let initial_clip_hk = core.module_hotkey(KEY_CLIPBOARD_HOTKEY);
+    let initial_fav_hk = core.module_hotkey(KEY_FAVORITES_HOTKEY);
+    {
+        let mut seed_slots = vec![(KEY_HOTKEY, initial_hk)];
+        if let Some(hk) = initial_clip_hk {
+            seed_slots.push((KEY_CLIPBOARD_HOTKEY, hk));
+        }
+        if let Some(hk) = initial_fav_hk {
+            seed_slots.push((KEY_FAVORITES_HOTKEY, hk));
+        }
+        hk_ctrl.seed_desired(&seed_slots);
+    }
+    let initial_model = core.settings_snapshot();
+    let initial_diag =
+        build_dual_window_diag(&app_trim, &clip_handle, &fav_handle, &ext_handle, false);
+
+    let mut launcher_rt = Runtime::new(
+        LauncherState::new(core),
+        launcher_view,
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env::new(true, 2.0),
+    );
+    let launcher_hk = Arc::clone(&hk_ctrl);
+    launcher_rt
+        .state
+        .set_hotkey_capture_hook(Box::new(move |cap| {
+            let _ = launcher_hk.set_capture_suspended(cap);
+        }));
+
+    enum PendingLauncherJob {
+        Action { ticket: u64, action: SettingsAction },
+        ResumeCapture,
+        BootInit,
+    }
+    struct PendingSwReply {
+        ticket: u64,
+        result: Result<SettingsRefreshPayload, String>,
+    }
+
+    let launcher_queue: Arc<Mutex<VecDeque<PendingLauncherJob>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let reply_queue: Arc<Mutex<VecDeque<PendingSwReply>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    // 故意先将冷启动 BootInit 压入延迟队列（模拟首帧未执行完时用户就开始点击引导页与录制热键！）
+    launcher_queue
+        .lock()
+        .unwrap()
+        .push_back(PendingLauncherJob::BootInit);
+
+    let mut sw_state = SettingsWindowState::new(
+        SettingsWindowMode::Onboarding(OnboardingStep::WelcomePermissions),
+        initial_model,
+        initial_diag,
+    );
+    let lq_for_sw = Arc::clone(&launcher_queue);
+    let hk_for_sw = Arc::clone(&hk_ctrl);
+    sw_state.set_ticketed_action_handler(Box::new(move |ticket, action| {
+        if let SettingsAction::SetHotkeyCapture(cap) = action {
+            if cap {
+                let _ = hk_for_sw.set_capture_suspended(true);
+            } else {
+                lq_for_sw
+                    .lock()
+                    .unwrap()
+                    .push_back(PendingLauncherJob::ResumeCapture);
+            }
+            return Ok(SettingsActionOutcome::Pending);
+        }
+        lq_for_sw
+            .lock()
+            .unwrap()
+            .push_back(PendingLauncherJob::Action { ticket, action });
+        Ok(SettingsActionOutcome::Pending)
+    }));
+
+    let chrome = settings_window_titlebar().mac_chrome(Chrome::DEFAULT);
+    let insets = ChromeInsets::new(chrome.titlebar_inset(), 0.0, SETTINGS_TITLEBAR_HEIGHT);
+    let mut sw_rt = Runtime::new(
+        sw_state,
+        settings_window_view,
+        (SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT),
+        Env::new(true, 2.0),
+    );
+    sw_rt.set_chrome_insets(insets);
+    sw_rt.frame(0.0);
+
+    let run_one_launcher_job = |launcher_rt: &mut Runtime<LauncherState>,
+                                sw_rt: &mut Runtime<SettingsWindowState>,
+                                job: PendingLauncherJob| {
+        match job {
+            PendingLauncherJob::BootInit => {
+                let mut boot_slots = vec![(KEY_HOTKEY, initial_hk)];
+                if let Some(hk) = initial_clip_hk {
+                    boot_slots.push((KEY_CLIPBOARD_HOTKEY, hk));
+                }
+                if let Some(hk) = initial_fav_hk {
+                    boot_slots.push((KEY_FAVORITES_HOTKEY, hk));
+                }
+                let boot_warns = hk_ctrl.init_boot(&boot_slots);
+                let boot_warn = boot_warns.first().map(|(_, e)| e.clone());
+                let model = launcher_rt.state.core.settings_snapshot();
+                let diag = build_dual_window_diag(
+                    &app_trim,
+                    &clip_handle,
+                    &fav_handle,
+                    &ext_handle,
+                    false,
+                );
+                sw_rt.update(|sw, _| sw.sync_snapshot_initial(model, diag, boot_warn));
+            }
+            PendingLauncherJob::ResumeCapture => {
+                let _ = hk_ctrl.set_capture_suspended(false);
+            }
+            PendingLauncherJob::Action { ticket, action } => {
+                let res: Result<SettingsRefreshPayload, String> = (|| {
+                    let notice = match action {
+                        SettingsAction::ApplySetting { key, value } => {
+                            launcher_rt.state.core.apply_setting(&key, value)?;
+                            Some("设置已保存并生效".into())
+                        }
+                        SettingsAction::CompleteOnboarding { .. } => {
+                            launcher_rt.state.core.set_onboarding_completed(true);
+                            None
+                        }
+                        _ => None,
+                    };
+                    let model = launcher_rt.state.core.settings_snapshot();
+                    let diag = build_dual_window_diag(
+                        &app_trim,
+                        &clip_handle,
+                        &fav_handle,
+                        &ext_handle,
+                        false,
+                    );
+                    Ok(SettingsRefreshPayload {
+                        model,
+                        diagnostics: diag,
+                        notice,
+                    })
+                })();
+                reply_queue.lock().unwrap().push_back(PendingSwReply {
+                    ticket,
+                    result: res,
+                });
+            }
+        }
+    };
+
+    let candidate_physical: &[(PhysicalKeyCode, Mods)] = &[
+        // macOS Option+Space / Option+Shift+V / Option+Shift+F / Cmd+K / Cmd+J / Ctrl+Alt+P
+        (
+            PhysicalKeyCode::Space,
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            PhysicalKeyCode::KeyV,
+            Mods {
+                alt: true,
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            PhysicalKeyCode::KeyF,
+            Mods {
+                alt: true,
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            PhysicalKeyCode::KeyK,
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            PhysicalKeyCode::KeyJ,
+            Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            PhysicalKeyCode::KeyP,
+            Mods {
+                alt: true,
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+        // 外部系统占用冲突（Spotlight / Input Sources）
+        (
+            PhysicalKeyCode::Space,
+            Mods {
+                logo: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            PhysicalKeyCode::Space,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        ),
+        // 非法无修饰键 / 仅 Shift
+        (PhysicalKeyCode::Space, Mods::default()),
+        (
+            PhysicalKeyCode::KeyA,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+        // 纯修饰键与 Esc 取消
+        (
+            PhysicalKeyCode::AltLeft,
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        ),
+        (PhysicalKeyCode::Escape, Mods::default()),
+    ];
+
+    let hotkey_slots = [KEY_HOTKEY, KEY_CLIPBOARD_HOTKEY, KEY_FAVORITES_HOTKEY];
+    let mut rng = DeterministicRng::new(0x5A4A_B007_0001);
+    let mut stale_replies_dropped = 0usize;
+    let mut os_probe_checks = 0usize;
+    let mut successful_commits = 0usize;
+
+    for step in 0..800 {
+        let pick = rng.next_usize(100);
+        if pick < 12 {
+            // 引导步骤切换 / 重新开启引导
+            let s_idx = rng.next_usize(4);
+            sw_rt.update(|sw, _| sw.set_step(OnboardingStep::ALL[s_idx]));
+        } else if pick < 22 {
+            // 点击录制某热键槽位
+            let slot = hotkey_slots[rng.next_usize(hotkey_slots.len())];
+            sw_rt.update(|sw, tx| sw.toggle_hotkey_capture(slot, tx));
+        } else if pick < 52 {
+            // 向物理键捕获器投喂按键（含 Option+Space / 冲突 / 重复 / 松键）
+            let (pk, mods) = candidate_physical[rng.next_usize(candidate_physical.len())];
+            let pressed = rng.next_usize(5) != 0;
+            let repeat = pressed && rng.next_usize(6) == 0;
+            let before_seq = sw_rt.state.current_action_seq();
+            sw_rt.update(|sw, tx| {
+                let _ = sw.handle_physical_input(
+                    &PhysicalInput::Key {
+                        key: pk,
+                        mods,
+                        pressed,
+                        repeat,
+                        text: None,
+                        consumed_mods: Mods::default(),
+                    },
+                    tx,
+                );
+            });
+            if sw_rt.state.current_action_seq() > before_seq {
+                successful_commits += 1;
+            }
+        } else if pick < 60 {
+            // 录制期间模拟按下当前已绑定的 OS 热键 -> 严禁被系统截获弹出启动器！
+            let capturing = sw_rt.state.capturing_hotkey_key.is_some();
+            let desired = hk_ctrl.desired_snapshot();
+            for hk in desired.values() {
+                let intercepted = sim_os.try_intercept_os_hotkey(hk, capturing);
+                if capturing {
+                    assert!(
+                        intercepted.is_none(),
+                        "step {step}: OS hotkey {hk} hijacked input during capture! live={:?}",
+                        sim_os.live_map()
+                    );
+                    os_probe_checks += 1;
+                }
+            }
+        } else if pick < 68 {
+            // 切到设置中心标签页或切换开关
+            let tab = SettingsTab::ALL[rng.next_usize(SettingsTab::ALL.len())];
+            sw_rt.update(|sw, _| {
+                sw.mode = SettingsWindowMode::Settings;
+                sw.select_tab(tab);
+            });
+        } else if pick < 74 {
+            // 模拟窗口失焦或关闭（必须立刻退出录制并恢复全局热键）
+            if rng.next_usize(2) == 0 {
+                sw_rt.update(|sw, tx| sw.on_window_focus_lost(tx));
+            } else {
+                sw_rt.update(|sw, tx| sw.on_window_closed(tx));
+            }
+        } else if pick < 86 {
+            // 消费 1 条 launcher 队列任务（保证 FIFO，模拟主事件循环）
+            if let Some(job) = launcher_queue.lock().unwrap().pop_front() {
+                run_one_launcher_job(&mut launcher_rt, &mut sw_rt, job);
+            }
+        } else if pick < 96 {
+            // 故意以随机顺序（含 LIFO 乱序！）回推 settings 刷新快照，检验单调版本栅栏！
+            let reply = {
+                let mut q = reply_queue.lock().unwrap();
+                if q.is_empty() {
+                    None
+                } else if rng.next_usize(2) == 0 {
+                    q.pop_back()
+                } else {
+                    q.pop_front()
+                }
+            };
+            if let Some(rep) = reply {
+                let applied = sw_rt
+                    .state
+                    .apply_refresh_result_for_ticket(rep.ticket, rep.result);
+                if !applied {
+                    stale_replies_dropped += 1;
+                }
+            }
+        } else {
+            // 模拟迟到的二次冷启动同步或重新切回引导步骤 2
+            let model = launcher_rt.state.core.settings_snapshot();
+            let diag =
+                build_dual_window_diag(&app_trim, &clip_handle, &fav_handle, &ext_handle, false);
+            sw_rt.update(|sw, _| sw.sync_snapshot_initial(model, diag, None));
+        }
+
+        // 每 25 步做一次全界面渲染与交通灯零重叠审计
+        if step % 25 == 0 {
+            sw_rt.frame(1.0 / 60.0);
+            assert_settings_window_chrome_healthy(&sw_rt, &format!("hotkey-race step {step}"));
+        }
+    }
+
+    // 结束收尾：退出任意残余录制态，排空全部双窗队列
+    sw_rt.update(|sw, tx| sw.on_window_closed(tx));
+    while let Some(job) = launcher_queue.lock().unwrap().pop_front() {
+        run_one_launcher_job(&mut launcher_rt, &mut sw_rt, job);
+    }
+    while let Some(rep) = reply_queue.lock().unwrap().pop_front() {
+        let _ = sw_rt
+            .state
+            .apply_refresh_result_for_ticket(rep.ticket, rep.result);
+    }
+
+    // 核心不变量收尾审计：
+    assert_eq!(
+        sim_os.hijacks_during_capture(),
+        0,
+        "global hotkey must NEVER hijack keystrokes during hotkey capture"
+    );
+    assert!(
+        os_probe_checks > 0 && successful_commits > 0,
+        "monkey must exercise capture probes ({os_probe_checks}) and hotkey commits ({successful_commits})"
+    );
+    assert!(
+        !hk_ctrl.is_suspended(),
+        "hotkey controller must not remain suspended after capture exits"
+    );
+    let desired = hk_ctrl.desired_snapshot();
+    let registered = hk_ctrl.registered_snapshot();
+    assert_eq!(
+        desired, registered,
+        "after resume every desired slot must be live-registered"
+    );
+    assert_eq!(
+        sim_os.live_count(),
+        registered.len(),
+        "zero leaked OS ShortcutIds allowed: live={:?}",
+        sim_os.live_map()
+    );
+    assert_eq!(
+        desired.get(KEY_HOTKEY).copied(),
+        Some(launcher_rt.state.core.hotkey()),
+        "Core core.hotkey must match HotkeyController desired state"
+    );
+    assert_eq!(
+        desired.get(KEY_CLIPBOARD_HOTKEY).copied(),
+        launcher_rt.state.core.module_hotkey(KEY_CLIPBOARD_HOTKEY),
+        "Core clipboard hotkey must match HotkeyController"
+    );
+    assert_eq!(
+        desired.get(KEY_FAVORITES_HOTKEY).copied(),
+        launcher_rt.state.core.module_hotkey(KEY_FAVORITES_HOTKEY),
+        "Core favorites hotkey must match HotkeyController"
+    );
+    // 验证 settings.tsv 落盘与内存完全一致（冷重启零漂移）
+    let reloaded_settings = std::fs::read_to_string(storage_root.join("settings.tsv")).unwrap();
+    assert!(
+        reloaded_settings.contains(&launcher_rt.state.core.hotkey().to_string()),
+        "settings.tsv must persist latest core.hotkey ({}), got:\n{reloaded_settings}",
+        launcher_rt.state.core.hotkey()
+    );
+    let _ = stale_replies_dropped;
+}
+
+#[test]
+fn l5_app_icon_async_pipeline_and_trim_reload_monkey() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDirGuard::new("app-icon-pipeline");
+    let storage_root = temp.path().join("storage");
+    let apps_dir = temp.path().join("Applications");
+    std::fs::create_dir_all(&storage_root).unwrap();
+    std::fs::create_dir_all(&apps_dir).unwrap();
+
+    let make_bundle = |name: &str, bid: &str, icns_data: Option<&[u8]>| {
+        let b = apps_dir.join(format!("{name}.app"));
+        std::fs::create_dir_all(b.join("Contents/Resources")).unwrap();
+        std::fs::write(
+            b.join("Contents/Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>{bid}</string>
+  <key>CFBundleDisplayName</key><string>{name}</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+        if let Some(bytes) = icns_data {
+            std::fs::write(b.join("Contents/Resources/AppIcon.icns"), bytes).unwrap();
+        }
+        b
+    };
+
+    let valid_icns = sample_icns_bytes();
+    // 100% 全透明空白 PNG：必须被严格拒收且绝不污染磁盘缓存！
+    let blank_png = {
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]));
+        let mut out = Vec::new();
+        let mut cur = std::io::Cursor::new(&mut out);
+        img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        out
+    };
+    let mut blank_icns = Vec::new();
+    blank_icns.extend_from_slice(b"icns");
+    blank_icns.extend_from_slice(&((16 + blank_png.len()) as u32).to_be_bytes());
+    blank_icns.extend_from_slice(b"ic07");
+    blank_icns.extend_from_slice(&((8 + blank_png.len()) as u32).to_be_bytes());
+    blank_icns.extend_from_slice(&blank_png);
+
+    make_bundle("AlphaValid", "com.test.alpha", Some(&valid_icns));
+    make_bundle("BetaValid", "com.test.beta", Some(&valid_icns));
+    make_bundle("GammaBlank", "com.test.blank", Some(&blank_icns));
+    make_bundle(
+        "DeltaCorrupt",
+        "com.test.corrupt",
+        Some(b"not-a-valid-icns-buffer"),
+    );
+    make_bundle("EpsilonNoIcon", "com.test.noicon", None);
+
+    let spawner = Arc::new(ChaosSpawner::default());
+    let app_mod = AppModule::with_roots(vec![apps_dir]);
+    let app_trim = app_mod.trim_handle();
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(app_mod)).unwrap();
+
+    let mut core = Core::new(
+        CoreConfig {
+            storage_root: storage_root.clone(),
+            ..CoreConfig::default()
+        },
+        reg,
+        spawner.clone(),
+    )
+    .unwrap();
+    let mut rx = core.take_event_receiver();
+
+    let mut rt = Runtime::new(
+        LauncherState::new(core),
+        launcher_view,
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env::new(true, 2.0),
+    );
+    let trim_for_ui = app_trim.clone();
+    rt.state.set_trim_hook(Box::new(move || {
+        trim_for_ui.trim_memory();
+    }));
+
+    let pump_all =
+        |rt: &mut Runtime<LauncherState>,
+         spawner: &ChaosSpawner,
+         rx: &mut futures::channel::mpsc::UnboundedReceiver<CoreEvent>| {
+            spawner.pump_in_order();
+            for _ in 0..8 {
+                let mut got = false;
+                while let Ok(ev) = rx.try_recv() {
+                    got = true;
+                    rt.update(|s, tx| s.dispatch_core_event(ev, tx));
+                }
+                if !got {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            rt.frame(1.0 / 60.0);
+        };
+
+    // 首次打开并等待后台图标线程完成提取
+    rt.update(|s, tx| {
+        s.dispatch_core_event(CoreEvent::Host(HostEvent::ShowRequested), tx);
+    });
+    for _ in 0..15 {
+        pump_all(&mut rt, &spawner, &mut rx);
+        let alpha_ready = rt.state.rows.iter().any(|r| {
+            r.title.as_ref() == "AlphaValid" && matches!(r.icon, Some(ResultIcon::Raster(_)))
+        });
+        if alpha_ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    // 随机压测 200 步：切换查询、隐藏回收缓存、重扫目录、重新打开并验证图标零变空
+    let queries = ["", "alpha", "beta", "gamma", "delta", "epsilon", "valid"];
+    let mut rng = DeterministicRng::new(0x1C05_9999);
+    for step in 0..200 {
+        match rng.next_usize(5) {
+            0 => {
+                // 隐藏 -> 触发 trim_memory() -> 再打开
+                rt.update(|s, tx| {
+                    s.dispatch_core_event(CoreEvent::Host(HostEvent::FocusLost), tx);
+                });
+                assert_eq!(
+                    rt.state.icon_cache.len(),
+                    0,
+                    "hide must clear GPU PixelCache"
+                );
+                rt.update(|s, tx| {
+                    s.dispatch_core_event(CoreEvent::Host(HostEvent::ShowRequested), tx);
+                });
+            }
+            1 => {
+                let q = queries[rng.next_usize(queries.len())];
+                rt.update(|s, tx| {
+                    s.core.input_changed(q.into());
+                    s.after_core_change(true, tx);
+                });
+            }
+            2 => {
+                let _ = app_trim.rescan_now();
+            }
+            3 => {
+                rt.state.trim_memory();
+            }
+            _ => {
+                pump_all(&mut rt, &spawner, &mut rx);
+            }
+        }
+        if step % 20 == 0 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    // 最终稳态校验：有效应用 100% 加载出可见非空白图标 + PixelCache 命中；空白/损坏应用绝不产出空白光栅图
+    rt.update(|s, tx| {
+        s.dispatch_core_event(CoreEvent::Host(HostEvent::ShowRequested), tx);
+        s.core.input_changed(String::new());
+        s.after_core_change(true, tx);
+    });
+    for _ in 0..20 {
+        pump_all(&mut rt, &spawner, &mut rx);
+        let both_ready = ["AlphaValid", "BetaValid"].iter().all(|name| {
+            rt.state
+                .rows
+                .iter()
+                .any(|r| r.title.as_ref() == *name && matches!(r.icon, Some(ResultIcon::Raster(_))))
+        });
+        if both_ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    for name in ["AlphaValid", "BetaValid"] {
+        let row = rt
+            .state
+            .rows
+            .iter()
+            .find(|r| r.title.as_ref() == name)
+            .unwrap_or_else(|| panic!("missing app {name}"));
+        match &row.icon {
+            Some(ResultIcon::Raster(img)) => {
+                assert!(
+                    sakana_macos::icon::has_visible_pixels(img),
+                    "{name} icon must contain visible pixels"
+                );
+                assert!(
+                    rt.state.lookup_pixels(img).is_some(),
+                    "{name} icon must be uploaded into PixelCache"
+                );
+            }
+            other => panic!("expected raster icon for {name}, got {other:?}"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    for bad in ["GammaBlank", "DeltaCorrupt", "EpsilonNoIcon"] {
+        let row = rt
+            .state
+            .rows
+            .iter()
+            .find(|r| r.title.as_ref() == bad)
+            .unwrap_or_else(|| panic!("missing app {bad}"));
+        assert!(
+            row.icon.is_none(),
+            "blank/corrupt app {bad} must NEVER produce a blank raster icon"
+        );
+    }
+
+    // 校验磁盘缓存 icons-v3 目录内无任何全透明空白 PNG
+    let icon_cache_dir = storage_root.join("cache/icons-v3");
+    if let Ok(entries) = std::fs::read_dir(&icon_cache_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("png") {
+                let bytes = std::fs::read(&path).unwrap();
+                let img = sakana_macos::icns::decode_and_resize_rgba(&bytes, 64)
+                    .expect("cached icon PNG must decode");
+                assert!(
+                    sakana_macos::icon::has_visible_pixels(&img),
+                    "disk cache {} must never store a blank transparent PNG",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn l5_settings_center_full_workflow_monkey() {
+    let _pb_shared = PASTEBOARD_RWLOCK.read().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDirGuard::new("settings-center-workflow");
+    let (storage_root, apps_dir, fake_home) = seed_fixtures(temp.path());
+
+    let spawner = Arc::new(ChaosSpawner::default());
+    let app_mod = AppModule::with_roots(vec![apps_dir]);
+    let app_trim = app_mod.trim_handle();
+    let clip_mod = ClipboardModule::new();
+    let clip_handle = clip_mod.handle();
+    let fav_mod = FavoritesModule::with_home(fake_home);
+    let fav_handle = fav_mod.handle();
+    let ext_mod = ExtModule::new();
+    let ext_handle = ext_mod.handle();
+
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(app_mod)).unwrap();
+    reg.register(Box::new(clip_mod)).unwrap();
+    reg.register(Box::new(fav_mod)).unwrap();
+    reg.register(Box::new(ext_mod)).unwrap();
+
+    let mut core = Core::new(
+        CoreConfig {
+            storage_root: storage_root.clone(),
+            usage_file: Some(storage_root.join("usage.tsv")),
+            settings_file: Some(storage_root.join("settings.tsv")),
+            ..CoreConfig::default()
+        },
+        reg,
+        spawner.clone(),
+    )
+    .unwrap();
+    let mut rx = core.take_event_receiver();
+
+    // 预写入 3 条剪贴板历史，并通过真实 Core `⌘P` 快捷键把 Beta 置顶为永久收藏（检验清理非收藏绝不删收藏）
+    clip_handle
+        .record_capture(ClipboardCapture::Text("普通剪贴板条目 Alpha".into()))
+        .unwrap();
+    clip_handle
+        .record_capture(ClipboardCapture::Text("永久保留的收藏片段 Beta".into()))
+        .unwrap();
+    clip_handle
+        .record_capture(ClipboardCapture::Text("普通剪贴板条目 Gamma".into()))
+        .unwrap();
+    core.open_with_input("c 永久保留的收藏片段 Beta".into());
+    spawner.pump_in_order();
+    while let Ok(ev) = rx.try_recv() {
+        core.handle_event(ev);
+    }
+    assert!(
+        core.activate_selected_shortcut(ProtoShortcut::cmd(ProtoKey::Char('p'))),
+        "Cmd+P must pin Beta as permanent favorite"
+    );
+    spawner.pump_in_order();
+    while let Ok(ev) = rx.try_recv() {
+        core.handle_event(ev);
+    }
+    core.close_session();
+    assert_eq!(clip_handle.stats().favorite_count, 1);
+
+    let shared_core = Rc::new(RefCell::new(core));
+    let model0 = shared_core.borrow().settings_snapshot();
+    let diag0 = build_dual_window_diag(&app_trim, &clip_handle, &fav_handle, &ext_handle, true);
+    let mut sw_state = SettingsWindowState::new(SettingsWindowMode::Settings, model0, diag0);
+
+    let sc = Rc::clone(&shared_core);
+    let ah = app_trim.clone();
+    let ch = clip_handle.clone();
+    let fh = fav_handle.clone();
+    let eh = ext_handle.clone();
+    sw_state.set_action_handler(Box::new(move |action| {
+        let mut force_fav = false;
+        let notice = match action {
+            SettingsAction::ApplySetting { key, value } => {
+                sc.borrow_mut().apply_setting(&key, value)?;
+                Some("已保存".into())
+            }
+            SettingsAction::ApplySettingText { key, text } => {
+                sc.borrow_mut().apply_setting_text(&key, &text)?;
+                Some("已保存".into())
+            }
+            SettingsAction::RescanApps => {
+                let _ = ah.rescan_now();
+                Some("已重扫应用".into())
+            }
+            SettingsAction::RescanFavorites | SettingsAction::RefreshDiagnostics => {
+                force_fav = true;
+                Some("已刷新".into())
+            }
+            SettingsAction::ClearClipboardNonFavorites => {
+                let _ = ch.clear_non_favorites()?;
+                Some("已清理非收藏".into())
+            }
+            SettingsAction::AddCustomFavorite(draft) => {
+                let fav_dir = fh.fav_dir();
+                favorites_store::upsert_custom(
+                    &fav_dir,
+                    CustomFavorite {
+                        title: draft.title,
+                        kind: match draft.kind {
+                            CustomFavKind::Url => FavoriteKind::Url,
+                            CustomFavKind::Path => FavoriteKind::Path,
+                            CustomFavKind::Snippet => FavoriteKind::Snippet,
+                        },
+                        target: draft.target,
+                        alias: (!draft.alias.is_empty()).then_some(draft.alias),
+                        browser: None,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                force_fav = true;
+                Some("已添加收藏".into())
+            }
+            SettingsAction::UpdateCustomFavorite {
+                old_title,
+                old_target,
+                draft,
+            } => {
+                let fav_dir = fh.fav_dir();
+                favorites_store::replace_custom(
+                    &fav_dir,
+                    &old_title,
+                    &old_target,
+                    CustomFavorite {
+                        title: draft.title,
+                        kind: match draft.kind {
+                            CustomFavKind::Url => FavoriteKind::Url,
+                            CustomFavKind::Path => FavoriteKind::Path,
+                            CustomFavKind::Snippet => FavoriteKind::Snippet,
+                        },
+                        target: draft.target,
+                        alias: (!draft.alias.is_empty()).then_some(draft.alias),
+                        browser: None,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                force_fav = true;
+                Some("已更新收藏".into())
+            }
+            SettingsAction::RemoveCustomFavorite { title, target } => {
+                let fav_dir = fh.fav_dir();
+                favorites_store::remove_custom(&fav_dir, &title, &target)
+                    .map_err(|e| e.to_string())?;
+                force_fav = true;
+                Some("已删除收藏".into())
+            }
+            SettingsAction::CompleteOnboarding { .. } => {
+                sc.borrow_mut().set_onboarding_completed(true);
+                None
+            }
+            SettingsAction::SetHotkeyCapture(_)
+            | SettingsAction::OpenSettingPath { .. }
+            | SettingsAction::OpenAccessibilitySettings
+            | SettingsAction::OpenFullDiskAccessSettings => None,
+        };
+        let model = sc.borrow().settings_snapshot();
+        let diagnostics = build_dual_window_diag(&ah, &ch, &fh, &eh, force_fav);
+        Ok(SettingsActionOutcome::Applied(Box::new(
+            SettingsRefreshPayload {
+                model,
+                diagnostics,
+                notice,
+            },
+        )))
+    }));
+
+    let chrome = settings_window_titlebar().mac_chrome(Chrome::DEFAULT);
+    let insets = ChromeInsets::new(chrome.titlebar_inset(), 0.0, SETTINGS_TITLEBAR_HEIGHT);
+    let mut rt = Runtime::new(
+        sw_state,
+        settings_window_view,
+        (SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT),
+        Env::new(true, 2.0),
+    );
+    rt.set_chrome_insets(insets);
+    rt.frame(0.0);
+
+    let mut rng = DeterministicRng::new(0x5E77_1C65);
+    for step in 0..350 {
+        match rng.next_usize(12) {
+            0..=2 => {
+                // 点击 5 个侧栏标签页
+                let tab = SettingsTab::ALL[rng.next_usize(SettingsTab::ALL.len())];
+                rt.update(|sw, _| {
+                    sw.mode = SettingsWindowMode::Settings;
+                    sw.select_tab(tab);
+                });
+            }
+            3 => {
+                // 常规页开关切换
+                let keys = [KEY_FORCE_ENGLISH, KEY_HIDE_ON_FOCUS_LOSS, KEY_DND_MODE];
+                let k = keys[rng.next_usize(keys.len())];
+                let cur = rt
+                    .state
+                    .model
+                    .rows
+                    .iter()
+                    .find(|r| r.key.as_ref() == k)
+                    .and_then(|r| match r.value {
+                        SettingValue::Bool(b) => Some(b),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                let _ = rt.state.dispatch(SettingsAction::ApplySetting {
+                    key: k.into(),
+                    value: SettingValue::Bool(!cur),
+                });
+            }
+            4 => {
+                // 剪贴板枚举与非法/合法整数设置校验
+                let choice = if rng.next_usize(2) == 0 {
+                    "paste"
+                } else {
+                    "copy"
+                };
+                let _ = rt.state.dispatch(SettingsAction::ApplySetting {
+                    key: "module.clipboard.primary_action".into(),
+                    value: SettingValue::Enum(choice.into()),
+                });
+                let bad_or_good = if rng.next_usize(2) == 0 {
+                    "not-a-number"
+                } else {
+                    "45"
+                };
+                rt.update(|sw, tx| {
+                    sw.begin_inline_edit("module.clipboard.retention_days", bad_or_good, tx);
+                    sw.commit_inline_edit(tx);
+                });
+            }
+            5 => {
+                // 添加自定义收藏（URL / Path / Snippet）
+                let kind = [
+                    CustomFavKind::Url,
+                    CustomFavKind::Path,
+                    CustomFavKind::Snippet,
+                ][rng.next_usize(3)];
+                let idx = step % 5;
+                let draft = CustomFavoriteDraft {
+                    title: format!("猴子收藏{idx}"),
+                    kind,
+                    target: match kind {
+                        CustomFavKind::Url => format!("https://example.com/{idx}"),
+                        CustomFavKind::Path => format!("/tmp/monkey-path-{idx}"),
+                        CustomFavKind::Snippet => format!("常用片段文本 {idx}"),
+                    },
+                    alias: format!("mk{idx}"),
+                };
+                let _ = rt.state.dispatch(SettingsAction::AddCustomFavorite(draft));
+            }
+            6 => {
+                // 编辑现有第一条自定义收藏
+                if let Some(first) = rt.state.diagnostics.custom_favorites.first().cloned() {
+                    rt.update(|sw, tx| {
+                        sw.begin_edit_custom_favorite(&first, tx);
+                        sw.fav_alias = rune::TextEdit::new("edited");
+                        sw.submit_custom_favorite();
+                    });
+                }
+            }
+            7 => {
+                // 删除最后一条自定义收藏
+                if let Some(last) = rt.state.diagnostics.custom_favorites.last().cloned() {
+                    let _ = rt.state.dispatch(SettingsAction::RemoveCustomFavorite {
+                        title: last.title,
+                        target: last.target,
+                    });
+                }
+            }
+            8 => {
+                // 清理剪贴板非收藏历史，硬断言收藏项永不被删除
+                let _ = rt
+                    .state
+                    .dispatch(SettingsAction::ClearClipboardNonFavorites);
+                let stats = clip_handle.stats();
+                assert!(
+                    stats.favorite_count >= 1,
+                    "step {step}: clearing non-favorites must NEVER delete favorite clipboard entries!"
+                );
+            }
+            9 => {
+                // 触发应用/书签重扫
+                if rng.next_usize(2) == 0 {
+                    click_sw_key(&mut rt, "sw-rescan-apps");
+                } else {
+                    let _ = rt.state.dispatch(SettingsAction::RescanFavorites);
+                }
+            }
+            10 => {
+                // 重开引导向导并走一步
+                rt.update(|sw, _| sw.start_onboarding());
+                let target_step = OnboardingStep::ALL[rng.next_usize(4)];
+                rt.update(|sw, _| sw.set_step(target_step));
+            }
+            _ => {
+                // 验证浅/深色切换渲染无崩溃
+                rt.frame(1.0 / 60.0);
+            }
+        }
+        if step % 20 == 0 {
+            rt.frame(1.0 / 60.0);
+            assert_settings_window_chrome_healthy(&rt, &format!("settings-workflow step {step}"));
+        }
+    }
+
+    // 最终添加一条确定性自定义收藏，验证 Core 启动器 "f " 检索立即可见！
+    rt.state
+        .dispatch(SettingsAction::AddCustomFavorite(CustomFavoriteDraft {
+            title: "最终验证收藏".into(),
+            kind: CustomFavKind::Url,
+            target: "https://github.com/cyber-fishing/sakana".into(),
+            alias: "finalcheck".into(),
+        }))
+        .expect("add final custom favorite");
+
+    {
+        let mut core_mut = shared_core.borrow_mut();
+        core_mut.open_with_input("f finalcheck".into());
+    }
+    spawner.pump_in_order();
+    while let Ok(ev) = rx.try_recv() {
+        shared_core.borrow_mut().handle_event(ev);
+    }
+    let found_final = shared_core.borrow().session().is_some_and(|sess| {
+        sess.results.iter().any(|item| {
+            shared_core
+                .borrow()
+                .present(item)
+                .is_some_and(|p| p.title.as_ref().contains("最终验证收藏"))
+        })
+    });
+    assert!(
+        found_final,
+        "custom favorite added in Settings Center must be immediately searchable via `f finalcheck`"
     );
 }
