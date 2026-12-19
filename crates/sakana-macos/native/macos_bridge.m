@@ -9,11 +9,81 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <Sparkle/Sparkle.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+
+// ---------------------------------------------------------------------------
+// 0. Sparkle 2 安全更新（标准原生 UI；EdDSA 校验，由正式 app bundle 配置启用）
+// ---------------------------------------------------------------------------
+
+static SPUStandardUpdaterController *sakana_updater_controller = nil;
+static BOOL sakana_updater_started = NO;
+
+static SPUStandardUpdaterController *sakana_updater_ensure(void) {
+    if (![NSThread isMainThread]) {
+        return nil;
+    }
+    NSString *feed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"SUFeedURL"];
+    NSString *public_key = [NSBundle.mainBundle objectForInfoDictionaryKey:@"SUPublicEDKey"];
+    if (![feed isKindOfClass:NSString.class] || feed.length == 0 ||
+        ![public_key isKindOfClass:NSString.class] || public_key.length == 0 ||
+        [public_key hasPrefix:@"SPARKLE_PUBLIC_KEY_PENDING"]) {
+        return nil;
+    }
+    if (sakana_updater_controller == nil) {
+        sakana_updater_controller = [[SPUStandardUpdaterController alloc]
+            initWithStartingUpdater:NO updaterDelegate:nil userDriverDelegate:nil];
+        // 在启动调度器前禁止自动下载；用户的自动检查偏好也在 startUpdater 前同步。
+        sakana_updater_controller.updater.automaticallyDownloadsUpdates = NO;
+    }
+    return sakana_updater_controller;
+}
+
+static SPUStandardUpdaterController *sakana_updater_start(void) {
+    SPUStandardUpdaterController *controller = sakana_updater_ensure();
+    if (controller != nil && !sakana_updater_started) {
+        [controller startUpdater];
+        sakana_updater_started = YES;
+    }
+    return controller;
+}
+
+// 0 = 非正式包或配置缺失；1 = 已同步。
+int sakana_updater_configure(int automatically_checks) {
+    @autoreleasepool {
+        SPUStandardUpdaterController *controller = sakana_updater_ensure();
+        if (controller == nil) {
+            return 0;
+        }
+        BOOL enabled = automatically_checks != 0;
+        if (controller.updater.automaticallyChecksForUpdates != enabled) {
+            controller.updater.automaticallyChecksForUpdates = enabled;
+        }
+        if (sakana_updater_start() == nil) {
+            return 0;
+        }
+        return 1;
+    }
+}
+
+// 0 = 非正式包或配置缺失；1 = 已发起；2 = 上一次更新会话尚未结束。
+int sakana_updater_check_now(void) {
+    @autoreleasepool {
+        SPUStandardUpdaterController *controller = sakana_updater_start();
+        if (controller == nil) {
+            return 0;
+        }
+        if (!controller.updater.canCheckForUpdates) {
+            return 2;
+        }
+        [controller checkForUpdates:nil];
+        return 1;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. 强制切换英文输入法（Carbon HIToolbox TIS）

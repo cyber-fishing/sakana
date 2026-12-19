@@ -1,9 +1,9 @@
 //! Rune 无头自动化 UI 与交互回归套件（零显示器依赖，Linux / macOS CI 均可执行）。
 
-use crate::{LauncherState, WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view};
+use crate::{LauncherState, QUERY_DEBOUNCE, WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view};
 use futures::future::BoxFuture;
-use rune::{Env, Key, KeyEvent, Runtime};
-use sakana_core::{Core, CoreConfig, ModuleRegistry, TaskSpawner};
+use rune::{App, AppSpec, Env, Key, KeyEvent, Runtime};
+use sakana_core::{Core, CoreConfig, KEY_QUERY_DEBOUNCE_MS, ModuleRegistry, TaskSpawner};
 use sakana_protocol::*;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -303,6 +303,237 @@ fn headless_clipboard_modal_shows_badge_split_preview_and_action_menu() {
     let _ = PathBuf::new();
 }
 
+#[test]
+fn headless_trigger_space_latches_modality_through_arbitrary_input_and_deletion() {
+    let spawner = Arc::new(ManualSpawner::default());
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(MockModule {
+        desc: ModuleDescriptor {
+            id: ModuleId::from_static("app"),
+            name: "应用",
+            version: "0.8.0",
+        },
+        launcher: LauncherDescriptor::default_module(),
+        with_preview: false,
+    }))
+    .unwrap();
+    reg.register(Box::new(MockModule {
+        desc: ModuleDescriptor {
+            id: ModuleId::from_static("clipboard"),
+            name: "剪贴板",
+            version: "0.8.0",
+        },
+        launcher: LauncherDescriptor::triggered("c", &["cb"]),
+        with_preview: true,
+    }))
+    .unwrap();
+    reg.register(Box::new(MockModule {
+        desc: ModuleDescriptor {
+            id: ModuleId::from_static("favorites"),
+            name: "收藏夹",
+            version: "0.8.0",
+        },
+        launcher: LauncherDescriptor::triggered("f", &["b"]),
+        with_preview: false,
+    }))
+    .unwrap();
+    let mut core = Core::new(CoreConfig::default(), reg, spawner.clone()).unwrap();
+    core.open_session();
+    let mut rx = core.take_event_receiver();
+    let mut rt = App::new(AppSpec {
+        poll: Some(|s: &mut LauncherState, _dt, tx| s.poll_ui(tx)),
+        on_key: Some(|s: &mut LauncherState, ev, tx| s.handle_input_key(ev, tx)),
+        ..AppSpec::without_init(
+            "sakana-latched-modality-test",
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            launcher_view,
+        )
+    })
+    .with_state(LauncherState::new(core))
+    .headless_runtime(
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // 裸 c 仍是应用查询；只有后续 Space 才确认模态并消费整个前缀。
+    rt.key(KeyEvent::from(Key::Text("c".into())));
+    rt.frame(0.01);
+    assert_eq!(rt.state.query.text, "c");
+    assert_eq!(
+        rt.state.core.session().unwrap().active_module.as_str(),
+        "app"
+    );
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    rt.frame(0.02);
+    assert_eq!(rt.state.query.text, "");
+    assert_eq!(
+        rt.state.core.session().unwrap().active_module.as_str(),
+        "clipboard"
+    );
+    assert_eq!(rt.state.modal_badge.as_deref(), Some("剪贴板"));
+
+    // 模态内的另一个触发词只是普通文本，模块收到的查询与可见结果保持一致。
+    for ch in "hello f ".chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(0.03);
+        assert_eq!(
+            rt.state.core.session().unwrap().active_module.as_str(),
+            "clipboard",
+            "输入 {ch:?} 后意外退出剪贴板模态"
+        );
+    }
+    rt.frame(0.09);
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    rt.frame(0.04);
+    assert_eq!(rt.state.query.text, "hello f ");
+    assert!(rt.find("modal-badge").is_some());
+    assert_eq!(rt.state.rows[0].title.as_ref(), "剪贴板 第一项 hello f ");
+
+    // 逐字删空以及空输入上的额外 Backspace 都不得隐式退出模态。
+    for _ in 0.."hello f ".chars().count() + 1 {
+        rt.key(KeyEvent::from(Key::Backspace));
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.core.session().unwrap().active_module.as_str(),
+            "clipboard"
+        );
+    }
+    rt.frame(0.09);
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    rt.frame(0.06);
+    assert_eq!(rt.state.query.text, "");
+    assert_eq!(rt.state.rows[0].title.as_ref(), "剪贴板 第一项 ");
+
+    // Esc 是唯一键盘模态退出路径：第一次回应用，第二次才关闭 Launcher。
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.07);
+    assert_eq!(
+        rt.state.core.session().unwrap().active_module.as_str(),
+        "app"
+    );
+    assert_eq!(rt.state.query.text, "");
+    assert!(rt.state.modal_badge.is_none());
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.08);
+    assert!(!rt.state.core.is_visible());
+}
+
+#[test]
+fn headless_typing_debounces_query_dispatch_without_flickering_rows() {
+    let spawner = Arc::new(ManualSpawner::default());
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(MockModule {
+        desc: ModuleDescriptor {
+            id: ModuleId::from_static("app"),
+            name: "应用",
+            version: "0.8.0",
+        },
+        launcher: LauncherDescriptor::default_module(),
+        with_preview: false,
+    }))
+    .unwrap();
+    let mut core = Core::new(CoreConfig::default(), reg, spawner.clone()).unwrap();
+    core.open_session();
+    let mut rx = core.take_event_receiver();
+    let mut rt = App::new(AppSpec {
+        poll: Some(|s: &mut LauncherState, _dt, tx| s.poll_ui(tx)),
+        on_key: Some(|s: &mut LauncherState, ev, tx| s.handle_input_key(ev, tx)),
+        ..AppSpec::without_init(
+            "sakana-debounce-test",
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            launcher_view,
+        )
+    })
+    .with_state(LauncherState::new(core))
+    .headless_runtime(
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.rows.len(), 2);
+    assert_eq!(spawner.queue.lock().unwrap().len(), 0);
+
+    for ch in "notes".chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(0.01);
+        assert!(rt.state.core.has_deferred_query());
+        assert_eq!(spawner.queue.lock().unwrap().len(), 0);
+        assert_eq!(rt.state.rows[0].title.as_ref(), "应用 第一项 ");
+    }
+    assert_eq!(rt.state.query.text, "notes");
+    assert_eq!(rt.state.core.session().unwrap().raw_input, "notes");
+
+    // 最后一键后 40ms 仍未发射；越过 80ms 只发射最终的 notes。
+    rt.frame(0.04);
+    assert_eq!(spawner.queue.lock().unwrap().len(), 0);
+    rt.frame(QUERY_DEBOUNCE.as_secs_f64() - 0.04 + 0.001);
+    assert!(!rt.state.core.has_deferred_query());
+    assert_eq!(spawner.queue.lock().unwrap().len(), 1);
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.rows[0].title.as_ref(), "应用 第一项 notes");
+
+    // 同一设置可切换为立即查询：按键后无需推进防抖时钟便已入队。
+    rt.update(|s, _tx| {
+        s.core
+            .apply_setting(KEY_QUERY_DEBOUNCE_MS, SettingValue::Integer(0))
+            .unwrap();
+    });
+    rt.key(KeyEvent::from(Key::Text("!".into())));
+    rt.frame(0.0);
+    assert!(!rt.state.core.has_deferred_query());
+    assert_eq!(spawner.queue.lock().unwrap().len(), 1);
+    spawner.pump();
+    rt.update(|s, tx| {
+        while let Ok(ev) = rx.try_recv() {
+            s.dispatch_core_event(ev, tx);
+        }
+    });
+
+    // 延迟也读取当前设置，而不是写死 80ms。
+    rt.update(|s, _tx| {
+        s.core
+            .apply_setting(KEY_QUERY_DEBOUNCE_MS, SettingValue::Integer(120))
+            .unwrap();
+    });
+    rt.key(KeyEvent::from(Key::Text("?".into())));
+    rt.frame(0.0);
+    rt.frame(0.08);
+    assert!(rt.state.core.has_deferred_query());
+    assert_eq!(spawner.queue.lock().unwrap().len(), 0);
+    rt.frame(0.041);
+    assert!(!rt.state.core.has_deferred_query());
+    assert_eq!(spawner.queue.lock().unwrap().len(), 1);
+}
+
 const CLIP_PRIMARY_OPTS: &[SettingOption] = &[
     SettingOption {
         value: "paste",
@@ -332,6 +563,30 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
                 value: SettingValue::Hotkey(Hotkey::default()),
             },
             sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_QUERY_DEBOUNCE_MS),
+                label: Arc::from("查询响应延迟"),
+                description: Some(Arc::from("停止输入后更新结果；0 表示立即")),
+                kind: SettingKind::Integer {
+                    min: 0,
+                    max: 500,
+                    step: 10,
+                    unit: "ms",
+                },
+                value: SettingValue::Integer(80),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_RESULT_LIMIT),
+                label: Arc::from("每次结果上限"),
+                description: Some(Arc::from("单模块单次查询结果预算")),
+                kind: SettingKind::Integer {
+                    min: 5,
+                    max: 100,
+                    step: 5,
+                    unit: "条",
+                },
+                value: SettingValue::Integer(20),
+            },
+            sakana_core::SettingsRow {
                 key: Arc::from(sakana_core::KEY_FORCE_ENGLISH),
                 label: Arc::from("强制切英文"),
                 description: Some(Arc::from("唤起自动切英文")),
@@ -351,6 +606,13 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
                 description: None,
                 kind: SettingKind::Bool,
                 value: SettingValue::Bool(false),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from(sakana_core::KEY_AUTO_UPDATE_CHECK),
+                label: Arc::from("自动检查更新"),
+                description: Some(Arc::from("每天检查，确认后安装")),
+                kind: SettingKind::Bool,
+                value: SettingValue::Bool(true),
             },
             sakana_core::SettingsRow {
                 key: Arc::from(sakana_core::KEY_DND_MODE),
@@ -384,7 +646,12 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
                 key: Arc::from("module.clipboard.text_retention_days"),
                 label: Arc::from("文本保留天数"),
                 description: None,
-                kind: SettingKind::Integer { min: 1, max: 365 },
+                kind: SettingKind::Integer {
+                    min: 1,
+                    max: 365,
+                    step: 1,
+                    unit: "天",
+                },
                 value: SettingValue::Integer(30),
             },
             sakana_core::SettingsRow {
@@ -638,21 +905,73 @@ fn headless_onboarding_wizard_walks_all_four_steps_and_completes() {
 }
 
 #[test]
+fn headless_settings_controls_fit_minimum_window_on_general_and_clipboard_tabs() {
+    let state = crate::SettingsWindowState::new(
+        crate::SettingsWindowMode::Settings,
+        sample_settings_model(),
+        sample_diagnostics(true),
+    );
+    let viewport = (740.0, 500.0);
+    let mut rt = rune::App::new(rune::AppSpec {
+        on_key: Some(|s: &mut crate::SettingsWindowState, ev, tx| s.handle_key(ev, tx)),
+        ..rune::AppSpec::without_init(
+            "sakana-settings-minimum-test",
+            viewport,
+            crate::settings_window_view,
+        )
+    })
+    .with_state(state)
+    .headless_runtime(
+        viewport,
+        Env {
+            system_dark: false,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    for tab in ["general", "clipboard"] {
+        if tab != "general" {
+            click_key_sw(&mut rt, &format!("sw-tab-{tab}"));
+            rt.frame(0.05);
+        }
+        let issues = crate::layout_audit::layout_violations(&rt.elements(), viewport);
+        assert!(
+            issues.is_empty(),
+            "minimum settings viewport overflow on {tab}:\n{}",
+            issues.join("\n")
+        );
+        assert!(rt.find("sw-step-up-core.query_debounce_ms").is_some() == (tab == "general"));
+        assert!(
+            rt.find("sw-step-up-module.clipboard.text_retention_days")
+                .is_some()
+                == (tab == "clipboard")
+        );
+    }
+}
+
+#[test]
 fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() {
     let mut model = sample_settings_model();
     model.restart_required = true;
     let diag = sample_diagnostics(true);
     let state_model = Arc::new(Mutex::new(model.clone()));
     let state_diag = Arc::new(Mutex::new(diag.clone()));
+    let update_checked = Arc::new(Mutex::new(false));
 
     let mut state =
         crate::SettingsWindowState::new(crate::SettingsWindowMode::Settings, model, diag);
     let m_h = Arc::clone(&state_model);
     let d_h = Arc::clone(&state_diag);
+    let update_h = Arc::clone(&update_checked);
     state.set_action_handler(Box::new(move |act| {
         let mut m = m_h.lock().unwrap();
         let mut d = d_h.lock().unwrap();
         match act {
+            crate::SettingsAction::ApplySetting { key, value } => {
+                if let Some(r) = m.rows.iter_mut().find(|r| r.key.as_ref() == key) {
+                    r.value = value;
+                }
+            }
             crate::SettingsAction::ApplySettingText { key, text } => {
                 if text == "bad-int" {
                     return Err("请输入有效整数".into());
@@ -706,6 +1025,9 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
                 d.custom_favorites
                     .retain(|x| !(x.title == title && x.target == target));
             }
+            crate::SettingsAction::CheckForUpdates => {
+                *update_h.lock().unwrap() = true;
+            }
             crate::SettingsAction::OpenSettingPath { .. }
             | crate::SettingsAction::OpenFullDiskAccessSettings => {
                 return Ok(crate::SettingsActionOutcome::Pending);
@@ -740,8 +1062,34 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
     rt.frame(0.0);
     assert!(rt.find("sw-dual-pane").is_some());
     assert!(rt.find("sw-banner-restart").is_some());
-    // General tab Path button
+    // General tab Path button + 有单位的 Integer 步进控件
     click_key_sw(&mut rt, "sw-setting-core.log_file");
+    click_key_sw(&mut rt, "sw-step-up-core.query_debounce_ms");
+    rt.frame(0.02);
+    assert!(rt.state.model.rows.iter().any(|r| {
+        r.key.as_ref() == sakana_core::KEY_QUERY_DEBOUNCE_MS && r.value == SettingValue::Integer(90)
+    }));
+    click_key_sw(&mut rt, "sw-check-updates");
+    click_key_sw(&mut rt, "sw-setting-core.auto_update_check");
+    rt.frame(0.025);
+    assert!(*update_checked.lock().unwrap());
+    assert!(rt.state.model.rows.iter().any(|r| {
+        r.key.as_ref() == sakana_core::KEY_AUTO_UPDATE_CHECK && r.value == SettingValue::Bool(false)
+    }));
+    click_key_sw(&mut rt, "sw-step-down-core.query_debounce_ms");
+    rt.frame(0.03);
+    click_key_sw(&mut rt, "sw-step-up-core.result_limit");
+    rt.frame(0.04);
+    assert!(rt.state.model.rows.iter().any(|r| {
+        r.key.as_ref() == sakana_core::KEY_RESULT_LIMIT && r.value == SettingValue::Integer(25)
+    }));
+    assert!(
+        crate::layout_audit::layout_violations(
+            &rt.elements(),
+            (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT)
+        )
+        .is_empty()
+    );
 
     // Apps tab + inline String edit (cancel + save)
     click_key_sw(&mut rt, "sw-tab-apps");
@@ -1060,9 +1408,17 @@ fn headless_launcher_compact_settings_click_and_footer_settings_hook() {
     assert!(rt.state.core.in_settings());
     assert!(rt.find("setting-row-2").is_some());
 
-    // 点击 Bool 设置行（第 2 行 = core.force_english）立即翻转
+    // 按稳定设置 key 找到行，避免新增无关系项改变点击目标。
+    let force_row = rt
+        .state
+        .core
+        .settings_snapshot()
+        .rows
+        .iter()
+        .position(|r| r.key.as_ref() == sakana_core::KEY_FORCE_ENGLISH)
+        .unwrap();
     let before = rt.state.core.force_english();
-    rt.click("setting-row-2");
+    rt.click(&format!("setting-row-{force_row}"));
     rt.frame(0.1);
     assert_eq!(rt.state.core.force_english(), !before);
 
@@ -1186,6 +1542,7 @@ fn headless_launcher_wox_ergonomics_scroll_wrap_digits_highlights_and_shortcuts(
     rt.update(|s, tx| {
         s.query.text = "chr 应".into();
         s.on_query_text_changed(tx);
+        assert!(s.flush_query_now(tx));
     });
     spawner.pump();
     rt.update(|s, tx| {

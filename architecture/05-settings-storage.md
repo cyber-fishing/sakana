@@ -53,20 +53,27 @@ pub struct SettingSpec {
 
 # 39. SettingKind
 
-V1：
+v0.8 修订（§157）：设置中心采用统一的声明式控件体系，普通配置不得要求用户手改
+持久化文件。
 
 ```rust
 pub enum SettingKind {
-    Bool,
-    Integer,
-    String,
-    Enum,
-    Path,
-    Hotkey,
+    Bool,                                                // 开关
+    Integer { min: i64, max: i64, step: i64, unit: &'static str }, // 步进 + 填空
+    String,                                              // 单行填空
+    Enum,                                                // 单选
+    Path,                                                // 只读资源 + 系统打开
+    Hotkey,                                              // 热键录制
 }
 ```
 
-不要一开始建立复杂表单 framework。
+数值控件同时提供减/加步进与直接输入，展示范围、步进和单位；直接输入非法时
+保留旧值和编辑态。Path 用于日志、扩展目录等资源入口，不冒充可编辑路径设置。
+需要用户改变位置或列表时，使用 String 或后续统一的列表控件。
+
+不是建立模块各自为政的表单 framework：Core 出模型，Rune UI 统一渲染；只有收藏
+复合对象等普通控件无法表达的领域管理才使用专用卡片，并复用 SettingsAction、
+事务、错误与异步票据机制。完整 item 结构与新增类型约束见 §157。
 
 ---
 
@@ -140,6 +147,14 @@ Enum / Path 出现时按 §39 再加，不提前建表单 framework。
 Path 行随 §122 落地，其 Enter = 用系统默认程序打开路径值，
 不是值变更、不走 §42 事务。
 ```
+
+v0.8 修订（§157）：上述“只覆盖 Bool 与 Hotkey”“出现时再加”的历史限制废止。
+独立 Rune 设置中心完整支持 Bool、Enum、Integer、String、Path、Hotkey，以及收藏
+复合对象管理；所有常用项均在 GUI 内修改并持久化。每项采用标签、描述、控件、
+约束和状态五段式结构，具体交互见 §157。
+
+v0.9 新增 `core.auto_update_check` Bool 与“立即检查更新”SettingsAction；前者由 Core
+持久化，后者属于宿主管理操作而不是伪造的设置值。Sparkle 配置、公钥与签名发布约束见 §158。
 
 ---
 

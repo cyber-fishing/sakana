@@ -177,17 +177,22 @@ ext:pdf
 
 意味着什么。
 
-词边界规则（v0.2 增补，随 BookmarkModule 引入）：
+词边界与模态锁存规则（v0.2 增补，§155 修订）：
 
-以字母/数字结尾的触发词（`b`）要求**词边界**——trigger 之后必须是
-空白或输入结束才命中，边界空白不进查询；以标点结尾的触发词（`/`）
-逐字前缀匹配，查询原样传递。
+以字母/数字结尾的触发词（`b`）必须由**空白边界显式确认**才进入模态；
+裸触发词仍是默认模块的普通查询。以标点结尾的触发词（`/`）逐字前缀匹配。
+触发词与边界空白被消费，`raw_input` 只保存可见查询，不保存模态前缀。
+
+只有默认模态解析触发词。非默认模态进入后即锁存：任意后续文本都交给当前
+模块，逐字删空及空查询上的 Backspace 均不退出；Esc 显式回到默认模态。
+Host 的 `OpenWithInput("c …")` 仍可直达指定模态。
 
 ```text
-b github   → module = bookmark, input = "github"
-b          → module = bookmark, input = ""
-baidu      → module = app,      input = "baidu"（不被 b 吞掉）
-/paper     → module = file,     input = "paper"
+b github   → module = bookmark, raw_input = "github"
+b          → module = app,      raw_input = "b"（尚未确认）
+baidu      → module = app,      raw_input = "baidu"（不被 b 吞掉）
+b github 内再输入 f 空格 → 仍为 bookmark，f 空格属于 bookmark 查询
+/paper     → module = file,     raw_input = "paper"
 ```
 
 ---

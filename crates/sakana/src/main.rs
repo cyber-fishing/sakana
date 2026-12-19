@@ -14,10 +14,10 @@ use rune::{
 };
 use sakana_core::{
     Core, CoreConfig, CoreEffect, CoreEvent, HostEvent, HotkeyBackend, HotkeyBindError,
-    HotkeyController, ModuleRegistry, TaskSpawner,
+    HotkeyController, KEY_AUTO_UPDATE_CHECK, ModuleRegistry, TaskSpawner,
 };
 use sakana_macos::ime::SavedInputSource;
-use sakana_macos::{launch, malloc, paste};
+use sakana_macos::{launch, malloc, paste, updater};
 use sakana_module_app::{AppModule, AppTrimHandle};
 use sakana_module_clipboard::image_pipeline::{HELPER_FLAG, run_image_thumb_helper};
 use sakana_module_clipboard::{ClipboardHandle, ClipboardModule, KEY_CLIPBOARD_HOTKEY};
@@ -610,10 +610,16 @@ fn execute_settings_action(
     let notice = match action {
         SettingsAction::ApplySetting { key, value } => {
             core.apply_setting(&key, value)?;
+            if key == KEY_AUTO_UPDATE_CHECK {
+                updater::configure(core.auto_update_check());
+            }
             Some("设置已保存并生效".to_string())
         }
         SettingsAction::ApplySettingText { key, text } => {
             core.apply_setting_text(&key, &text)?;
+            if key == KEY_AUTO_UPDATE_CHECK {
+                updater::configure(core.auto_update_check());
+            }
             if key == "module.favorites.extra_dirs" {
                 force_fav = true;
             }
@@ -630,6 +636,10 @@ fn execute_settings_action(
         SettingsAction::OpenFullDiskAccessSettings => {
             launch::open_full_disk_access_settings()?;
             Some("已打开「系统设置 → 完全磁盘访问权限」，授权后请点击「重新检测」".to_string())
+        }
+        SettingsAction::CheckForUpdates => {
+            updater::check_now()?;
+            Some("正在检查更新，结果将在系统更新窗口中显示".to_string())
         }
         SettingsAction::RefreshDiagnostics => {
             force_fav = true;
@@ -785,7 +795,7 @@ fn main() -> ExitCode {
     rune::run_windows(move |_displays| {
         let launcher_spec = AppSpec::<LauncherState> {
             setup: Some(|s, waker| s.attach_waker(waker)),
-            poll: Some(|s, _dt, tx| s.drain_core_events(tx)),
+            poll: Some(|s, _dt, tx| s.poll_ui(tx)),
             on_key: Some(|s, ev, tx| s.handle_input_key(ev, tx)),
             ..AppSpec::new(
                 "sakana",
@@ -850,6 +860,7 @@ fn main() -> ExitCode {
             let sh_boot = settings_handle.clone();
             let h_boot = handles.clone();
             handle.update(move |launcher, _tx| {
+                updater::configure(launcher.core.auto_update_check());
                 let boot_slots =
                     initial_hotkey_slots(initial_hotkey, initial_clip_hotkey, initial_fav_hotkey);
                 let boot_warnings = boot_ctrl.init_boot(&boot_slots);
@@ -1360,6 +1371,42 @@ mod tests {
             },
         )
         .expect("apply extra_dirs");
+
+        // 搜索行为同样走真实独立设置窗动作桥，并立即反映到 Core 查询配置。
+        execute_settings_action(
+            &mut core,
+            &handles,
+            SettingsAction::ApplySettingText {
+                key: "core.query_debounce_ms".into(),
+                text: "120".into(),
+            },
+        )
+        .expect("apply query debounce");
+        assert_eq!(core.query_debounce_ms(), 120);
+        execute_settings_action(
+            &mut core,
+            &handles,
+            SettingsAction::ApplySetting {
+                key: "core.result_limit".into(),
+                value: SettingValue::Integer(35),
+            },
+        )
+        .expect("apply result limit");
+        assert_eq!(core.result_limit(), 35);
+        execute_settings_action(
+            &mut core,
+            &handles,
+            SettingsAction::ApplySetting {
+                key: KEY_AUTO_UPDATE_CHECK.into(),
+                value: SettingValue::Bool(false),
+            },
+        )
+        .expect("apply automatic update preference");
+        assert!(!core.auto_update_check());
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            execute_settings_action(&mut core, &handles, SettingsAction::CheckForUpdates).is_err()
+        );
 
         // 无效路径键应安全返回 Err（不启动外部程序）
         assert!(

@@ -38,10 +38,13 @@ pub enum ActivationOrigin {
 /// SessionState。
 pub struct SessionState {
     pub id: SessionId,
+    /// 输入框中的可见查询。非默认模态不包含已消费的触发前缀。
     pub raw_input: String,
     pub active_module: ModuleId,
     /// session 内单调递增;输入每次变化 +1。
     pub generation: u64,
+    /// 可见输入已更新，但查询仍在 UI 防抖窗口内，尚未分发给模块。
+    pub query_deferred: bool,
     /// 本次 generation 参与并发查询的模块集合（非空默认搜索可包含全局混搜模块，其余仅 1 个）。
     pub query_participants: Vec<ModuleId>,
     /// 本次 generation 仍在途的模块集合。
@@ -76,6 +79,7 @@ impl SessionState {
             raw_input: String::new(),
             active_module,
             generation: 0,
+            query_deferred: false,
             query_participants: Vec::new(),
             pending_query_modules: HashSet::new(),
             merged_batches: HashMap::new(),

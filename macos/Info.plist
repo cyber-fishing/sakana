@@ -19,11 +19,19 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.8.2</string>
+  <string>0.9.0</string>
   <key>CFBundleVersion</key>
-  <string>0.8.2</string>
+  <string>0.9.0</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
+  <key>SUFeedURL</key>
+  <string>https://github.com/cyber-fishing/sakana/releases/latest/download/appcast.xml</string>
+  <key>SUPublicEDKey</key>
+  <string>HRYEbnTXRZWZPPHJL+J9zJAKmuK0lr6Cd9hUAJ8iTbY=</string>
+  <key>SUEnableAutomaticChecks</key>
+  <true/>
+  <key>SUScheduledCheckInterval</key>
+  <integer>86400</integer>
   <!-- 菜单栏常驻应用：不占 Dock 图标 -->
   <key>LSUIElement</key>
   <true/>

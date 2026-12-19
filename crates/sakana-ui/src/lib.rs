@@ -7,6 +7,8 @@
 //!   窗口休眠自动回收缓存）。
 
 mod icon_cache;
+#[doc(hidden)]
+pub mod layout_audit;
 mod settings_window;
 mod state;
 mod theme;
@@ -23,7 +25,8 @@ pub use settings_window::{
     settings_window_view,
 };
 pub use state::{
-    EffectContext, EffectHandler, LauncherState, VISIBLE_ROWS, WINDOW_HEIGHT, WINDOW_WIDTH,
+    EffectContext, EffectHandler, LauncherState, QUERY_DEBOUNCE, VISIBLE_ROWS, WINDOW_HEIGHT,
+    WINDOW_WIDTH,
 };
 pub use view::launcher_view;
 

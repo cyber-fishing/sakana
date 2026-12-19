@@ -5,6 +5,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 PROFILE="${SAKANA_PROFILE:-release}"
+SPARKLE_DIR="${SAKANA_SPARKLE_DIR:-$ROOT/target/sparkle/2.11.0}"
+bash "$ROOT/scripts/fetch-sparkle.sh" "$SPARKLE_DIR"
+SPARKLE_DIR="$(cd "$SPARKLE_DIR" && pwd)"
+export SAKANA_SPARKLE_DIR="$SPARKLE_DIR"
+if /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$ROOT/macos/Info.plist" 2>/dev/null | grep -q 'SPARKLE_PUBLIC_KEY_PENDING'; then
+  echo 'Refusing to build an updater-enabled app without its Sparkle EdDSA public key' >&2
+  exit 1
+fi
 if [[ "$PROFILE" == "debug" ]]; then
   cargo build --locked -p sakana
   BIN_PATH="$ROOT/target/debug/sakana"
@@ -19,9 +27,14 @@ fi
 
 APP_DIR="$ROOT/dist/sakana.app"
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Frameworks"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/sakana"
 cp "$ROOT/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
+ditto "$SPARKLE_DIR/Sparkle.framework" "$APP_DIR/Contents/Frameworks/Sparkle.framework"
+# 开发二进制可链接 target/sparkle；正式 bundle 只保留相对 @rpath。
+if otool -l "$APP_DIR/Contents/MacOS/sakana" | grep -A2 LC_RPATH | grep -q "path $SPARKLE_DIR"; then
+  install_name_tool -delete_rpath "$SPARKLE_DIR" "$APP_DIR/Contents/MacOS/sakana"
+fi
 if command -v iconutil >/dev/null 2>&1; then
   # 在 macOS 上用 Apple 官方 iconutil 编译标准 .icns（含完整 TOC 与多倍图，确保 Finder/Spotlight/IconServices 100% 识别）
   ICONSET_TMP="$(mktemp -d "${TMPDIR:-/tmp}/sakana-iconset.XXXXXX")"
