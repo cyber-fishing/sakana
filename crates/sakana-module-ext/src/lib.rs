@@ -151,6 +151,30 @@ const EXAMPLE_DISABLED: &str = r#"# sakana L0 声明式扩展包示例
 # timeout_ms = 1500
 "#;
 
+/// 供设置页查询已加载扩展命令数与扩展目录的轻量句柄（共享同一缓存，零额外线程）。
+#[derive(Clone)]
+pub struct ExtHandle {
+    cache: Arc<Mutex<ExtCache>>,
+}
+
+impl ExtHandle {
+    pub fn command_count(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh_if_needed()
+            .len()
+    }
+
+    pub fn ext_dir(&self) -> PathBuf {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dir
+            .clone()
+    }
+}
+
 pub struct ExtModule {
     descriptor: ModuleDescriptor,
     cache: Arc<Mutex<ExtCache>>,
@@ -167,6 +191,12 @@ impl ExtModule {
             },
             cache: Arc::new(Mutex::new(ExtCache::default())),
             usage: None,
+        }
+    }
+
+    pub fn handle(&self) -> ExtHandle {
+        ExtHandle {
+            cache: Arc::clone(&self.cache),
         }
     }
 }
