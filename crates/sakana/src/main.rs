@@ -305,7 +305,7 @@ fn main() -> ExitCode {
         let concealed = sakana_macos::pasteboard::is_concealed();
         #[cfg(target_os = "macos")]
         let sys_apps =
-            sakana_macos::apps::scan_applications(&[PathBuf::from("/System/Applications")]).len();
+            sakana_macos::apps::discover_apps(&[PathBuf::from("/System/Applications")]).len();
         #[cfg(not(target_os = "macos"))]
         let sys_apps = 0usize;
         println!(

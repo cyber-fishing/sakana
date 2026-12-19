@@ -2574,8 +2574,7 @@ fn l5_macos_native_bridge_headless_runtime_seam() {
         );
 
         // 4e. 真实 macOS /System/Applications 只读扫描验证
-        let sys_apps =
-            sakana_macos::apps::scan_applications(&[PathBuf::from("/System/Applications")]);
+        let sys_apps = sakana_macos::apps::discover_apps(&[PathBuf::from("/System/Applications")]);
         assert!(
             !sys_apps.is_empty(),
             "/System/Applications scan should find macOS system apps"
