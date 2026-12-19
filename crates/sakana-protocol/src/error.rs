@@ -27,3 +27,30 @@ impl fmt::Display for ModuleError {
 }
 
 impl std::error::Error for ModuleError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_formats_all_variants() {
+        let cases = [
+            (
+                ModuleError::Unavailable("x".into()),
+                "module unavailable: x",
+            ),
+            (ModuleError::QueryFailed("q".into()), "query failed: q"),
+            (
+                ModuleError::ActivationFailed("a".into()),
+                "activation failed: a",
+            ),
+            (ModuleError::Io("disk".into()), "io error: disk"),
+            (ModuleError::InvalidState("s".into()), "invalid state: s"),
+            (ModuleError::Internal("i".into()), "internal error: i"),
+        ];
+        for (err, expected) in cases {
+            let as_std: &dyn std::error::Error = &err;
+            assert_eq!(as_std.to_string(), expected);
+        }
+    }
+}

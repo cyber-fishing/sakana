@@ -74,3 +74,25 @@ impl fmt::Debug for ModuleItem {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_accessors_downcast_and_debug() {
+        let item = ModuleItem::new(ItemId(7), "payload".to_string())
+            .with_score(42)
+            .with_owner(ModuleId::from_static("app"));
+        assert_eq!(item.id(), ItemId(7));
+        assert_eq!(item.score(), 42);
+        assert_eq!(item.owner().map(ModuleId::as_str), Some("app"));
+        assert_eq!(
+            item.downcast_ref::<String>().map(String::as_str),
+            Some("payload")
+        );
+        assert!(item.downcast_ref::<u32>().is_none());
+        let dbg = format!("{item:?}");
+        assert!(dbg.contains("ModuleItem") && dbg.contains("42"));
+    }
+}

@@ -62,3 +62,14 @@ impl Drop for SavedInputSource {
         }
     }
 }
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_macos_ime_stub_returns_none() {
+        assert!(SavedInputSource::switch_to_english().is_none());
+        SavedInputSource {}.restore();
+    }
+}

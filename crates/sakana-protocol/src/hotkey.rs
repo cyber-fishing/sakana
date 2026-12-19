@@ -281,11 +281,99 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_invalid() {
-        assert!(Hotkey::from_str("space").is_err()); // 无修饰键
-        assert!(Hotkey::from_str("alt+").is_err()); // 无键
-        assert!(Hotkey::from_str("alt+space+tab").is_err()); // 多键
-        assert!(Hotkey::from_str("alt+nope").is_err()); // 未知键
+    fn all_keys_roundtrip_and_rune_accelerator() {
+        let all_keys = [
+            Key::Space,
+            Key::Tab,
+            Key::Enter,
+            Key::Escape,
+            Key::Backspace,
+            Key::Delete,
+            Key::Insert,
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+            Key::F1,
+            Key::F2,
+            Key::F3,
+            Key::F4,
+            Key::F5,
+            Key::F6,
+            Key::F7,
+            Key::F8,
+            Key::F9,
+            Key::F10,
+            Key::F11,
+            Key::F12,
+            Key::Char('z'),
+        ];
+        let all_mods = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            super_key: true,
+        };
+        for key in all_keys {
+            let hk = Hotkey {
+                modifiers: all_mods,
+                key,
+            };
+            let text = hk.to_string();
+            assert_eq!(Hotkey::from_str(&text), Ok(hk));
+            let accel = hk.to_rune_accelerator();
+            if key == Key::Escape {
+                assert_eq!(accel, "ctrl+alt+shift+cmd+escape");
+            } else {
+                assert_eq!(accel, text);
+            }
+        }
+
+        // 无修饰键的显示与 accelerator 格式化
+        let bare = Hotkey {
+            modifiers: Modifiers::NONE,
+            key: Key::Escape,
+        };
+        assert_eq!(bare.to_string(), "esc");
+        assert_eq!(bare.to_rune_accelerator(), "escape");
+
+        // 修饰键别名解析
+        assert_eq!(
+            Hotkey::from_str("Control+Option+Shift+Command+Space").unwrap(),
+            Hotkey {
+                modifiers: all_mods,
+                key: Key::Space,
+            }
+        );
+        assert_eq!(
+            Hotkey::from_str("opt+meta+A").unwrap(),
+            Hotkey {
+                modifiers: Modifiers {
+                    alt: true,
+                    super_key: true,
+                    ..Modifiers::NONE
+                },
+                key: Key::Char('a'),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rejects_invalid_with_readable_error() {
+        let err_no_mod = Hotkey::from_str("space").unwrap_err();
+        assert!(err_no_mod.to_string().contains("modifier"));
+        let err_no_key = Hotkey::from_str("alt+").unwrap_err();
+        assert!(err_no_key.to_string().contains("unknown key"));
+        let err_only_mod = Hotkey::from_str("alt").unwrap_err();
+        assert!(err_only_mod.to_string().contains("no key"));
+        let err_multi = Hotkey::from_str("alt+space+tab").unwrap_err();
+        assert!(err_multi.to_string().contains("multiple keys"));
+        assert!(Hotkey::from_str("alt+nope").is_err());
+        assert!(Hotkey::from_str("alt+f0").is_err());
         assert!(Hotkey::from_str("alt+f13").is_err());
     }
 }

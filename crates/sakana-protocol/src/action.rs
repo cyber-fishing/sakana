@@ -86,3 +86,34 @@ impl Shortcut {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_and_keycap_formatting() {
+        let primary = ActionDescriptor::primary("打开");
+        assert_eq!(primary.id, ActionId::PRIMARY);
+        assert_eq!(&*primary.label, "打开");
+        assert!(primary.shortcut.is_none());
+
+        assert_eq!(Shortcut::cmd(Key::Char('p')).display_keycap(), "⌘P");
+        assert_eq!(Shortcut::cmd_shift(Key::Enter).display_keycap(), "⇧⌘↵");
+        assert_eq!(Shortcut::cmd(Key::Backspace).display_keycap(), "⌘⌫");
+        assert_eq!(Shortcut::cmd(Key::Delete).display_keycap(), "⌘⌦");
+        assert_eq!(Shortcut::cmd(Key::Tab).display_keycap(), "⌘⇥");
+        assert_eq!(Shortcut::cmd(Key::Space).display_keycap(), "⌘Space");
+
+        let all = Shortcut {
+            modifiers: Modifiers {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                super_key: true,
+            },
+            key: Key::F5,
+        };
+        assert_eq!(all.display_keycap(), "⌃⌥⇧⌘F5");
+    }
+}
