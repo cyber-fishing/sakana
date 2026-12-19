@@ -23,6 +23,8 @@ pub struct ModuleOutcome {
     pub refresh_query: bool,
     /// 在 `SessionDisposition::KeepOpen` 时请求 Core 打开单行行内输入浮层（如设置别名）。
     pub prompt: Option<PromptRequest>,
+    /// 可选状态图声明边标签（供 Core 轨迹与 `catalog.rs` 逐边对账，不影响业务逻辑）。
+    pub trace_action: Option<&'static str>,
 }
 
 impl ModuleOutcome {
@@ -34,6 +36,7 @@ impl ModuleOutcome {
             post_close: PostCloseAction::None,
             refresh_query: false,
             prompt: None,
+            trace_action: None,
         }
     }
 
@@ -45,6 +48,7 @@ impl ModuleOutcome {
             post_close: PostCloseAction::Paste,
             refresh_query: false,
             prompt: None,
+            trace_action: None,
         }
     }
 
@@ -56,6 +60,7 @@ impl ModuleOutcome {
             post_close: PostCloseAction::None,
             refresh_query: true,
             prompt: None,
+            trace_action: None,
         }
     }
 
@@ -67,6 +72,7 @@ impl ModuleOutcome {
             post_close: PostCloseAction::None,
             refresh_query: false,
             prompt: Some(prompt),
+            trace_action: None,
         }
     }
 
@@ -79,7 +85,15 @@ impl ModuleOutcome {
             post_close: PostCloseAction::None,
             refresh_query: false,
             prompt: None,
+            trace_action: None,
         }
+    }
+
+    /// 为成功结果附加状态图声明边动作标签。
+    #[must_use]
+    pub fn with_trace_action(mut self, action: &'static str) -> Self {
+        self.trace_action = Some(action);
+        self
     }
 }
 

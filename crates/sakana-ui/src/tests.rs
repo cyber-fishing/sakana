@@ -298,5 +298,6 @@ fn headless_clipboard_modal_shows_badge_split_preview_and_action_menu() {
     rt.frame(0.2);
     assert!(rt.find("settings-view").is_some());
     assert!(rt.find("setting-row-0").is_some());
+    let _opts = crate::launcher_window_options();
     let _ = PathBuf::new();
 }

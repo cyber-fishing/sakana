@@ -8,7 +8,8 @@ use futures::StreamExt;
 use rune::{Ime, Key, KeyEvent, Mods, Pixels, TextEdit, Tx, Waker};
 use sakana_core::{
     ActionMenuModel, Core, CoreEffect, CoreEvent, G1Node, G2Node, G3Node, InlinePromptModel,
-    KEY_HOTKEY, SettingsModel,
+    KEY_HOTKEY, SettingsModel, StoreAccess, StoreId, StoreOp, SubgraphId, TransitionEntry,
+    TransitionOutcome,
 };
 use sakana_protocol::{
     Hotkey, IconImage, Key as ProtoKey, Modifiers as ProtoModifiers, ModuleId, ResultPresentation,
@@ -117,15 +118,65 @@ impl LauncherState {
         self.core.force_english()
     }
 
+    fn record_ui_g2(&mut self, from: G2Node, action: &str, to: G2Node, effects: Vec<StoreOp>) {
+        self.core.record_transition(TransitionEntry {
+            subgraph: SubgraphId::G2FocusOverlay,
+            actor: "ui".to_owned(),
+            from_node: from.node_id().to_owned(),
+            action: action.to_owned(),
+            to_node: to.node_id().to_owned(),
+            outcome: TransitionOutcome::Allowed,
+            effects,
+        });
+    }
+
+    fn set_g3_ime(&mut self, action: &str, to: G3Node, effects: Vec<StoreOp>) {
+        let from = self.g3_ime;
+        if from == to && action != "ime_preedit_update" {
+            return;
+        }
+        self.g3_ime = to;
+        self.core.record_transition(TransitionEntry {
+            subgraph: SubgraphId::G3ImeLifecycle,
+            actor: "ui".to_owned(),
+            from_node: from.node_id().to_owned(),
+            action: action.to_owned(),
+            to_node: to.node_id().to_owned(),
+            outcome: TransitionOutcome::Allowed,
+            effects,
+        });
+    }
+
     /// 供设置页行内输入框 `on_edit` 使用的无 panic 访问器：
     /// 若在同帧失焦/提交已清掉 `editing_setting`，安全回退到空缓冲，永不 panic。
     pub fn inline_edit_mut(&mut self) -> &mut TextEdit {
+        if self.editing_setting.is_some() {
+            self.record_ui_g2(
+                G2Node::SettingsTextEdit,
+                "edit_chars",
+                G2Node::SettingsTextEdit,
+                Vec::new(),
+            );
+        }
         if let Some((_, edit)) = self.editing_setting.as_mut() {
             edit
         } else {
             self.inline_edit_fallback.clear();
             &mut self.inline_edit_fallback
         }
+    }
+
+    /// 供协议级单行行内输入浮层 `on_edit` 使用的访问器，同步记录 `G2::prompt_edit` 跃迁。
+    pub fn prompt_edit_mut(&mut self) -> &mut TextEdit {
+        if self.core.in_inline_prompt() {
+            self.record_ui_g2(
+                G2Node::InlinePromptOverlay,
+                "prompt_edit",
+                G2Node::InlinePromptOverlay,
+                Vec::new(),
+            );
+        }
+        &mut self.prompt_edit
     }
 
     /// 当前 `G1` 表面与模态节点（委托给 Core 单一真相）。
@@ -182,7 +233,7 @@ impl LauncherState {
             self.query.cancel_composition();
             self.preedit.clear();
             if self.core.is_visible() {
-                self.g3_ime = G3Node::ImeCancelledDrain;
+                self.set_g3_ime("ime_cancel_or_blur", G3Node::ImeCancelledDrain, Vec::new());
             }
         }
     }
@@ -196,7 +247,7 @@ impl LauncherState {
                 self.query.cancel_composition();
                 self.preedit.clear();
                 if self.core.is_visible() {
-                    self.g3_ime = G3Node::ImeCancelledDrain;
+                    self.set_g3_ime("ime_cancel_or_blur", G3Node::ImeCancelledDrain, Vec::new());
                 }
             }
             self.query.focused = false;
@@ -210,6 +261,21 @@ impl LauncherState {
             self.prompt_edit.focused = false;
         }
         if !self.core.is_visible() {
+            if self.capturing_hotkey {
+                self.record_ui_g2(
+                    G2Node::HotkeyCapture,
+                    "deactivate",
+                    G2Node::Inactive,
+                    Vec::new(),
+                );
+            } else if self.editing_setting.is_some() {
+                self.record_ui_g2(
+                    G2Node::SettingsTextEdit,
+                    "deactivate",
+                    G2Node::Inactive,
+                    Vec::new(),
+                );
+            }
             self.query.cancel_composition();
             self.query.focused = false;
             self.prompt_edit.cancel_composition();
@@ -217,30 +283,63 @@ impl LauncherState {
             self.prompt_edit.focused = false;
             self.prompt_signature = None;
             self.preedit.clear();
-            self.g3_ime = G3Node::Restored;
+            if self.g3_ime == G3Node::ImeComposing {
+                self.set_g3_ime("ime_cancel_or_blur", G3Node::ImeCancelledDrain, Vec::new());
+            }
+            self.set_g3_ime(
+                "hide_restore",
+                G3Node::Restored,
+                vec![StoreOp::new(
+                    StoreAccess::AsyncCommit,
+                    StoreId::S6HostSystem,
+                )],
+            );
             self.capturing_hotkey = false;
             self.editing_setting = None;
         } else if self.g3_ime == G3Node::Restored {
-            self.g3_ime = if self.core.force_english() {
-                G3Node::ForcedEnglish
+            if self.core.force_english() {
+                self.set_g3_ime(
+                    "wake_force_english",
+                    G3Node::ForcedEnglish,
+                    vec![
+                        StoreOp::new(StoreAccess::Read, StoreId::S2Settings),
+                        StoreOp::new(StoreAccess::AsyncCommit, StoreId::S6HostSystem),
+                    ],
+                );
             } else {
-                G3Node::UserSwitchedIme
-            };
+                self.set_g3_ime(
+                    "wake_keep_ime",
+                    G3Node::UserSwitchedIme,
+                    vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+                );
+            }
         }
     }
 
     /// 处理系统 IME 事件（受 `G2` 焦点范围与 `G3` 僵尸提交防线门控）。
     pub fn handle_ime(&mut self, ime: &Ime, tx: &mut Tx) -> bool {
         match ime {
-            Ime::Enabled | Ime::Select(_) => false,
+            Ime::Enabled => false,
+            Ime::Select(_) => {
+                if self.g3_ime == G3Node::ForcedEnglish && self.core.is_visible() {
+                    self.set_g3_ime("user_switch_ime", G3Node::UserSwitchedIme, Vec::new());
+                }
+                false
+            }
             Ime::Disabled => {
                 if self.g3_ime == G3Node::ImeComposing {
                     self.preedit.clear();
-                    self.g3_ime = if self.core.is_visible() {
-                        G3Node::ImeCancelledDrain
-                    } else {
-                        G3Node::Restored
-                    };
+                    self.set_g3_ime("ime_cancel_or_blur", G3Node::ImeCancelledDrain, Vec::new());
+                    if !self.core.is_visible() {
+                        self.set_g3_ime(
+                            "hide_restore",
+                            G3Node::Restored,
+                            vec![StoreOp::new(
+                                StoreAccess::AsyncCommit,
+                                StoreId::S6HostSystem,
+                            )],
+                        );
+                    }
                     true
                 } else {
                     false
@@ -252,14 +351,28 @@ impl LauncherState {
                     self.preedit.clear();
                     return true;
                 }
+                if self.g3_ime == G3Node::ImeCancelledDrain {
+                    self.set_g3_ime("next_clean_input", G3Node::UserSwitchedIme, Vec::new());
+                }
                 if text.is_empty() {
                     self.preedit.clear();
                     if self.g3_ime == G3Node::ImeComposing {
-                        self.g3_ime = G3Node::UserSwitchedIme;
+                        self.set_g3_ime(
+                            "ime_commit",
+                            G3Node::UserSwitchedIme,
+                            vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+                        );
+                    } else if self.g3_ime == G3Node::ForcedEnglish {
+                        self.set_g3_ime("user_switch_ime", G3Node::UserSwitchedIme, Vec::new());
                     }
                 } else {
                     self.preedit = text.clone();
-                    self.g3_ime = G3Node::ImeComposing;
+                    let action = if self.g3_ime == G3Node::ImeComposing {
+                        "ime_preedit_update"
+                    } else {
+                        "ime_preedit"
+                    };
+                    self.set_g3_ime(action, G3Node::ImeComposing, Vec::new());
                 }
                 true
             }
@@ -267,11 +380,22 @@ impl LauncherState {
                 if self.g3_ime == G3Node::ImeCancelledDrain {
                     // 吞噬取消/失焦后的平台滞后僵尸提交，不污染搜索输入
                     self.preedit.clear();
-                    self.g3_ime = if self.core.is_visible() {
-                        G3Node::UserSwitchedIme
+                    if self.core.is_visible() {
+                        self.set_g3_ime(
+                            "consume_stale_commit",
+                            G3Node::UserSwitchedIme,
+                            Vec::new(),
+                        );
                     } else {
-                        G3Node::Restored
-                    };
+                        self.set_g3_ime(
+                            "hide_restore",
+                            G3Node::Restored,
+                            vec![StoreOp::new(
+                                StoreAccess::AsyncCommit,
+                                StoreId::S6HostSystem,
+                            )],
+                        );
+                    }
                     return true;
                 }
                 if !self.g1_node().is_search() || self.g2_node() != G2Node::SearchInput {
@@ -279,7 +403,17 @@ impl LauncherState {
                     return true;
                 }
                 self.preedit.clear();
-                self.g3_ime = G3Node::UserSwitchedIme;
+                match self.g3_ime {
+                    G3Node::ImeComposing => self.set_g3_ime(
+                        "ime_commit",
+                        G3Node::UserSwitchedIme,
+                        vec![StoreOp::new(StoreAccess::Write, StoreId::S1Session)],
+                    ),
+                    G3Node::ForcedEnglish => {
+                        self.set_g3_ime("user_switch_ime", G3Node::UserSwitchedIme, Vec::new())
+                    }
+                    _ => {}
+                }
                 if !text.is_empty() {
                     self.query.text.push_str(text);
                     self.on_query_text_changed(tx);
@@ -359,17 +493,53 @@ impl LauncherState {
         for effect in effects {
             if effect == CoreEffect::ShowLauncher {
                 self.preedit.clear();
-                self.g3_ime = if eff_ctx.force_english {
-                    G3Node::ForcedEnglish
+                if eff_ctx.force_english {
+                    self.set_g3_ime(
+                        "wake_force_english",
+                        G3Node::ForcedEnglish,
+                        vec![
+                            StoreOp::new(StoreAccess::Read, StoreId::S2Settings),
+                            StoreOp::new(StoreAccess::AsyncCommit, StoreId::S6HostSystem),
+                        ],
+                    );
                 } else {
-                    G3Node::UserSwitchedIme
-                };
+                    self.set_g3_ime(
+                        "wake_keep_ime",
+                        G3Node::UserSwitchedIme,
+                        vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+                    );
+                }
             }
             if effect == CoreEffect::FocusInput {
                 self.query.focused = true;
             }
             if effect == CoreEffect::HideLauncher {
-                self.g3_ime = G3Node::Restored;
+                if self.capturing_hotkey {
+                    self.record_ui_g2(
+                        G2Node::HotkeyCapture,
+                        "deactivate",
+                        G2Node::Inactive,
+                        Vec::new(),
+                    );
+                } else if self.editing_setting.is_some() {
+                    self.record_ui_g2(
+                        G2Node::SettingsTextEdit,
+                        "deactivate",
+                        G2Node::Inactive,
+                        Vec::new(),
+                    );
+                }
+                if self.g3_ime == G3Node::ImeComposing {
+                    self.set_g3_ime("ime_cancel_or_blur", G3Node::ImeCancelledDrain, Vec::new());
+                }
+                self.set_g3_ime(
+                    "hide_restore",
+                    G3Node::Restored,
+                    vec![StoreOp::new(
+                        StoreAccess::AsyncCommit,
+                        StoreId::S6HostSystem,
+                    )],
+                );
                 self.preedit.clear();
                 self.capturing_hotkey = false;
                 self.editing_setting = None;
@@ -519,7 +689,7 @@ impl LauncherState {
                 .unwrap_or_default();
             self.query = TextEdit::new(&clean);
             self.query.focused = true;
-            self.g3_ime = G3Node::UserSwitchedIme;
+            self.set_g3_ime("consume_stale_commit", G3Node::UserSwitchedIme, Vec::new());
             return;
         }
         let text = self.query.text.clone();
@@ -572,11 +742,23 @@ impl LauncherState {
                 {
                     self.prompt_edit.focused = true;
                     self.prompt_edit.text.push_str(t);
+                    self.record_ui_g2(
+                        G2Node::InlinePromptOverlay,
+                        "prompt_edit",
+                        G2Node::InlinePromptOverlay,
+                        Vec::new(),
+                    );
                     true
                 }
                 Key::Backspace if !self.prompt_edit.focused => {
                     self.prompt_edit.focused = true;
                     self.prompt_edit.text.pop();
+                    self.record_ui_g2(
+                        G2Node::InlinePromptOverlay,
+                        "prompt_edit",
+                        G2Node::InlinePromptOverlay,
+                        Vec::new(),
+                    );
                     true
                 }
                 _ => false,
@@ -622,11 +804,11 @@ impl LauncherState {
         {
             self.query.cancel_composition();
             self.preedit.clear();
-            self.g3_ime = G3Node::ImeCancelledDrain;
+            self.set_g3_ime("ime_cancel_or_blur", G3Node::ImeCancelledDrain, Vec::new());
             return true;
         }
         if self.g3_ime == G3Node::ImeCancelledDrain {
-            self.g3_ime = G3Node::UserSwitchedIme;
+            self.set_g3_ime("next_clean_input", G3Node::UserSwitchedIme, Vec::new());
         }
 
         match &ev.key {
@@ -741,10 +923,22 @@ impl LauncherState {
         if self.capturing_hotkey {
             if ev.key == Key::Escape {
                 self.capturing_hotkey = false;
+                self.record_ui_g2(
+                    G2Node::HotkeyCapture,
+                    "cancel_hotkey_capture",
+                    G2Node::SettingsNav,
+                    Vec::new(),
+                );
                 return true;
             }
             if let Some(hk) = key_event_to_hotkey(ev) {
                 self.capturing_hotkey = false;
+                self.record_ui_g2(
+                    G2Node::HotkeyCapture,
+                    "commit_hotkey",
+                    G2Node::SettingsNav,
+                    vec![StoreOp::new(StoreAccess::Write, StoreId::S2Settings)],
+                );
                 let _ = self
                     .core
                     .apply_setting_from_ui(KEY_HOTKEY, SettingValue::Hotkey(hk));
@@ -755,8 +949,22 @@ impl LauncherState {
 
         if let Some((key, edit)) = self.editing_setting.take() {
             match ev.key {
-                Key::Escape => return true,
+                Key::Escape => {
+                    self.record_ui_g2(
+                        G2Node::SettingsTextEdit,
+                        "cancel_inline_edit",
+                        G2Node::SettingsNav,
+                        Vec::new(),
+                    );
+                    return true;
+                }
                 Key::Enter => {
+                    self.record_ui_g2(
+                        G2Node::SettingsTextEdit,
+                        "commit_inline_edit",
+                        G2Node::SettingsNav,
+                        vec![StoreOp::new(StoreAccess::Write, StoreId::S2Settings)],
+                    );
                     let _ = self.core.apply_setting_text_from_ui(&key, &edit.text);
                     self.after_core_change(true, tx);
                     return true;
@@ -815,6 +1023,12 @@ impl LauncherState {
             }
             SettingKind::Hotkey => {
                 self.capturing_hotkey = true;
+                self.record_ui_g2(
+                    G2Node::SettingsNav,
+                    "begin_hotkey_capture",
+                    G2Node::HotkeyCapture,
+                    vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+                );
             }
             SettingKind::Path => {
                 let _ = self.core.open_setting_path_from_ui(row.key.as_ref());
@@ -828,6 +1042,12 @@ impl LauncherState {
                 let mut te = TextEdit::new(initial);
                 te.focused = true;
                 self.editing_setting = Some((row.key.to_string(), te));
+                self.record_ui_g2(
+                    G2Node::SettingsNav,
+                    "begin_inline_edit",
+                    G2Node::SettingsTextEdit,
+                    vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+                );
                 tx.focus_when_shown("settings-inline-input", false);
             }
             SettingKind::Integer { .. } => {
@@ -838,6 +1058,12 @@ impl LauncherState {
                 let mut te = TextEdit::new(&initial);
                 te.focused = true;
                 self.editing_setting = Some((row.key.to_string(), te));
+                self.record_ui_g2(
+                    G2Node::SettingsNav,
+                    "begin_inline_edit",
+                    G2Node::SettingsTextEdit,
+                    vec![StoreOp::new(StoreAccess::Read, StoreId::S2Settings)],
+                );
                 tx.focus_when_shown("settings-inline-input", false);
             }
             SettingKind::Enum(_) => {

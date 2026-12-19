@@ -564,7 +564,10 @@ impl LauncherModule for FavoritesModule {
             if action == ACTION_UNPIN {
                 if let Some(pin_id) = &entry.pinned_id {
                     match favorites_store::remove_pinned(&fav_dir, pin_id) {
-                        Ok(_) => return ModuleOutcome::keep_open_and_refresh(),
+                        Ok(_) => {
+                            return ModuleOutcome::keep_open_and_refresh()
+                                .with_trace_action("remove_pinned");
+                        }
                         Err(e) => return ModuleOutcome::failed(ModuleError::Io(e.to_string())),
                     }
                 }

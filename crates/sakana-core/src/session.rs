@@ -25,6 +25,15 @@ pub struct InlinePromptState {
     pub submit_action: ActionId,
 }
 
+/// 触发一次异步激活时的 `G2` 来源节点（用于回执到达时精确记录状态图声明边）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivationOrigin {
+    #[default]
+    SearchInput,
+    ActionMenuOverlay,
+    InlinePromptOverlay,
+}
+
 /// SessionState。
 pub struct SessionState {
     pub id: SessionId,
@@ -43,6 +52,8 @@ pub struct SessionState {
     pub results_pending: bool,
     /// Enter 后 activation 在途,期间忽略重复 Enter。
     pub activation_in_flight: bool,
+    /// 本次在途激活的 `G2` 来源节点。
+    pub activation_origin: ActivationOrigin,
     /// 正在激活中的条目与标题快照，用于在 `ModuleOutcome::open_prompt` 回到 Core 时打开行内输入浮层。
     pub pending_activation_item: Option<(ModuleItem, Arc<str>)>,
     /// Some 时 UI 渲染动作菜单,↑↓/Enter/Esc 路由给菜单。
@@ -63,6 +74,7 @@ impl SessionState {
             error: None,
             results_pending: false,
             activation_in_flight: false,
+            activation_origin: ActivationOrigin::SearchInput,
             pending_activation_item: None,
             action_menu: None,
             inline_prompt: None,
