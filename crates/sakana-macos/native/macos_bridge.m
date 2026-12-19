@@ -437,3 +437,87 @@ int sakana_workspace_icon_png(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 5. 前台应用与运行中应用查询 / 优雅退出（NSWorkspace / NSRunningApplication）
+// ---------------------------------------------------------------------------
+
+char *sakana_frontmost_app_info(void) {
+    @autoreleasepool {
+        @try {
+            NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            if (app == nil) {
+                return NULL;
+            }
+            NSString *name = [app localizedName];
+            NSString *bid = [app bundleIdentifier];
+            if (name == nil) name = @"";
+            if (bid == nil) bid = @"";
+            if ([name length] == 0 && [bid length] == 0) {
+                return NULL;
+            }
+            NSString *joined = [NSString stringWithFormat:@"%@\t%@", name, bid];
+            const char *utf8 = [joined UTF8String];
+            return utf8 != NULL ? strdup(utf8) : NULL;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
+    }
+}
+
+char *sakana_running_app_bundle_ids(void) {
+    @autoreleasepool {
+        @try {
+            NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+            if (apps == nil || [apps count] == 0) {
+                return NULL;
+            }
+            NSMutableString *joined = [NSMutableString string];
+            for (NSRunningApplication *app in apps) {
+                if ([app activationPolicy] != NSApplicationActivationPolicyRegular) {
+                    continue;
+                }
+                NSString *bid = [app bundleIdentifier];
+                if (bid != nil && [bid length] > 0) {
+                    [joined appendString:[bid lowercaseString]];
+                    [joined appendString:@"\n"];
+                }
+            }
+            if ([joined length] == 0) {
+                return NULL;
+            }
+            const char *utf8 = [joined UTF8String];
+            return utf8 != NULL ? strdup(utf8) : NULL;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
+    }
+}
+
+int sakana_quit_app_by_bundle_id(const char *bundle_id) {
+    if (bundle_id == NULL) {
+        return 0;
+    }
+    @autoreleasepool {
+        @try {
+            NSString *bid = [NSString stringWithUTF8String:bundle_id];
+            if (bid == nil || [bid length] == 0) {
+                return 0;
+            }
+            NSArray<NSRunningApplication *> *apps =
+                [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
+            int count = 0;
+            for (NSRunningApplication *app in apps) {
+                if ([app terminate]) {
+                    count += 1;
+                }
+            }
+            return count;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
+    }
+}
