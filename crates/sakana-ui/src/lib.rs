@@ -7,6 +7,7 @@
 //!   窗口休眠自动回收缓存）。
 
 mod icon_cache;
+mod settings_window;
 mod state;
 mod theme;
 mod view;
@@ -14,6 +15,12 @@ mod view;
 #[cfg(test)]
 mod tests;
 
+pub use settings_window::{
+    BrowserSourceInfo, CustomFavKind, CustomFavoriteDraft, CustomFavoriteItemView, OnboardingStep,
+    SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsAction, SettingsActionHandler,
+    SettingsActionOutcome, SettingsDiagnostics, SettingsRefreshPayload, SettingsTab,
+    SettingsWindowMode, SettingsWindowState, settings_window_view,
+};
 pub use state::{
     EffectContext, EffectHandler, LauncherState, VISIBLE_ROWS, WINDOW_HEIGHT, WINDOW_WIDTH,
 };
@@ -31,4 +38,13 @@ pub fn prepare_desktop_startup() {
 /// 生成 macOS 原生非抢焦 `NSPanel` 启动器窗口配置（Linux/其他平台优雅降级为透明无边框窗）。
 pub fn launcher_window_options() -> WindowOptions {
     WindowOptions::launcher_panel().rest_after(Duration::from_secs(2))
+}
+
+/// 独立设置中心与首次引导向导常规窗口配置（可拖拽、可缩放、失焦不自动关闭、关闭后释放显存）。
+pub fn settings_window_options() -> WindowOptions {
+    WindowOptions::default()
+        .visible(false)
+        .resizable(true)
+        .min_size((700.0, 480.0))
+        .rest_after(Duration::from_secs(2))
 }

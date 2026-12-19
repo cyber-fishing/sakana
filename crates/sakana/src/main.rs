@@ -17,16 +17,20 @@ use sakana_core::{
 };
 use sakana_macos::ime::SavedInputSource;
 use sakana_macos::{launch, malloc, paste};
-use sakana_module_app::AppModule;
+use sakana_module_app::{AppModule, AppTrimHandle};
 use sakana_module_clipboard::ClipboardModule;
 use sakana_module_clipboard::image_pipeline::{HELPER_FLAG, run_image_thumb_helper};
-use sakana_module_ext::ExtModule;
-use sakana_module_favorites::FavoritesModule;
+use sakana_module_ext::{ExtHandle, ExtModule};
+use sakana_module_favorites::{FavoritesHandle, FavoritesModule, SourceScanState};
 use sakana_protocol::{Hotkey, logln};
 use sakana_ui::{
-    LauncherState, WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view, launcher_window_options,
-    prepare_desktop_startup,
+    BrowserSourceInfo, CustomFavKind, CustomFavoriteItemView, LauncherState, OnboardingStep,
+    SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsAction, SettingsActionOutcome,
+    SettingsDiagnostics, SettingsRefreshPayload, SettingsWindowMode, SettingsWindowState,
+    WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view, launcher_window_options, prepare_desktop_startup,
+    settings_window_options, settings_window_view,
 };
+use sakana_util_common::favorites_store::{self, CustomFavorite, FavoriteKind};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -191,7 +195,60 @@ fn build_tray_icon() -> TrayIcon {
     TrayIcon::rgba(W, H, rgba).template(true)
 }
 
-fn install_tray(handle: AppHandle<LauncherState>) -> Option<Tray> {
+fn collect_diagnostics(
+    app_handle: &AppTrimHandle,
+    fav_handle: &FavoritesHandle,
+    ext_handle: &ExtHandle,
+    force_fav_rescan: bool,
+) -> SettingsDiagnostics {
+    let fav_snap = if force_fav_rescan {
+        fav_handle.force_rescan()
+    } else {
+        fav_handle.scan_report()
+    };
+    let custom_favorites = favorites_store::load_custom(&fav_snap.fav_dir)
+        .into_iter()
+        .map(|item| CustomFavoriteItemView {
+            title: item.title,
+            kind: match item.kind {
+                FavoriteKind::Path => CustomFavKind::Path,
+                FavoriteKind::Snippet => CustomFavKind::Snippet,
+                FavoriteKind::Url | FavoriteKind::Image | FavoriteKind::Files => CustomFavKind::Url,
+            },
+            target: item.target,
+            alias: item.alias,
+        })
+        .collect();
+    let browser_sources = fav_snap
+        .browser_sources
+        .into_iter()
+        .map(|src| BrowserSourceInfo {
+            browser_name: src.browser_name,
+            profile: src.profile,
+            count: src.count,
+            permission_denied: src.state == SourceScanState::PermissionDenied,
+            parse_error: src.state == SourceScanState::ParseError,
+        })
+        .collect();
+
+    SettingsDiagnostics {
+        is_macos: cfg!(target_os = "macos"),
+        ax_trusted: paste::is_accessibility_trusted(),
+        fda_granted: paste::has_full_disk_access(),
+        app_count: app_handle.app_count(),
+        pinned_count: fav_snap.pinned_count,
+        custom_favorites,
+        browser_bookmark_count: fav_snap.browser_bookmark_count,
+        browser_sources,
+        ext_count: ext_handle.command_count(),
+        ext_dir: ext_handle.ext_dir().to_string_lossy().into_owned(),
+    }
+}
+
+fn install_tray(
+    handle: AppHandle<LauncherState>,
+    open_settings: Arc<dyn Fn(SettingsWindowMode) + Send + Sync>,
+) -> Option<Tray> {
     if rune::is_headless() {
         return None;
     }
@@ -228,9 +285,9 @@ fn install_tray(handle: AppHandle<LauncherState>) -> Option<Tray> {
                         tx,
                     );
                 }),
-                MENU_SETTINGS => h.update(|s, tx| {
-                    s.dispatch_core_event(CoreEvent::Host(HostEvent::OpenSettings), tx);
-                }),
+                MENU_SETTINGS => {
+                    open_settings(SettingsWindowMode::Settings);
+                }
                 MENU_QUIT => h.update(|s, tx| {
                     s.dispatch_core_event(CoreEvent::Host(HostEvent::QuitRequested), tx);
                 }),
@@ -304,12 +361,18 @@ fn main() -> ExitCode {
         let cc = sakana_macos::pasteboard::change_count();
         let concealed = sakana_macos::pasteboard::is_concealed();
         #[cfg(target_os = "macos")]
-        let sys_apps =
-            sakana_macos::apps::discover_apps(&[PathBuf::from("/System/Applications")]).len();
+        let (sys_apps, icon_ok) = {
+            let apps = sakana_macos::apps::discover_apps(&[PathBuf::from("/System/Applications")]);
+            let icon_ok = apps.first().is_some_and(|a| {
+                sakana_macos::icon::workspace_icon_png(&a.bundle_path, 32)
+                    .is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
+            });
+            (apps.len(), icon_ok)
+        };
         #[cfg(not(target_os = "macos"))]
-        let sys_apps = 0usize;
+        let (sys_apps, icon_ok) = (0usize, false);
         println!(
-            "[OK] native-bridge: ime_switched={switched} ax_trusted={trusted} change_count={cc} concealed={concealed} sys_apps={sys_apps}"
+            "[OK] native-bridge: ime_switched={switched} ax_trusted={trusted} change_count={cc} concealed={concealed} sys_apps={sys_apps} icon_ok={icon_ok}"
         );
         return ExitCode::SUCCESS;
     }
@@ -350,6 +413,10 @@ fn main() -> ExitCode {
     let app_trim_handle = app_module.trim_handle();
     let clipboard_module = ClipboardModule::new();
     let clipboard_handle = clipboard_module.handle();
+    let favorites_module = FavoritesModule::new();
+    let favorites_handle = favorites_module.handle();
+    let ext_module = ExtModule::new();
+    let ext_handle = ext_module.handle();
 
     let mut registry = ModuleRegistry::new();
     registry
@@ -359,10 +426,10 @@ fn main() -> ExitCode {
         .register(Box::new(clipboard_module))
         .expect("register clipboard module");
     registry
-        .register(Box::new(FavoritesModule::new()))
+        .register(Box::new(favorites_module))
         .expect("register favorites module");
     registry
-        .register(Box::new(ExtModule::new()))
+        .register(Box::new(ext_module))
         .expect("register ext module");
 
     let live_hotkey = Arc::new(Mutex::new(LiveHotkeyBinding::default()));
@@ -396,9 +463,11 @@ fn main() -> ExitCode {
     .expect("initialize sakana core");
 
     let initial_hotkey = parse_hotkey_env().unwrap_or_else(|| core.hotkey());
+    let initial_onboarding_done = core.onboarding_completed();
+    let initial_settings_model = core.settings_snapshot();
     let accelerator = initial_hotkey.to_rune_accelerator();
     logln!(
-        "[boot] sakana {} hotkey={accelerator}",
+        "[boot] sakana {} hotkey={accelerator} onboarding_done={initial_onboarding_done}",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -416,8 +485,11 @@ fn main() -> ExitCode {
     }
 
     let core_slot = Mutex::new(Some(core));
+    let initial_model_slot = Mutex::new(Some(initial_settings_model));
     let app_trim_slot = app_trim_handle;
     let clip_slot = clipboard_handle.clone();
+    let fav_slot = favorites_handle;
+    let ext_slot = ext_handle;
     let clip_tx_slot = clip_tx.clone();
     let hotkey_for_run = Arc::clone(&live_hotkey);
 
@@ -434,24 +506,69 @@ fn main() -> ExitCode {
             )
         };
 
+        let settings_spec = AppSpec::<SettingsWindowState> {
+            on_key: Some(|s, ev, tx| s.handle_key(ev, tx)),
+            ..AppSpec::new(
+                "sakana 设置",
+                (SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT),
+                || unreachable!("initialized via App::init"),
+                settings_window_view,
+            )
+        };
+
         let app = App::new(launcher_spec)
             .windowless()
             .keep_running()
             .wide_color_depth(WideColorDepth::Compact);
 
+        let settings_app = App::new(settings_spec)
+            .windowless()
+            .keep_running()
+            .wide_color_depth(WideColorDepth::Compact);
+
         let handle = app.handle();
+        let settings_handle = settings_app.handle();
         let me = handle.clone();
         let me_tray = handle.clone();
         {
             let mut guard = hotkey_for_run.lock().unwrap_or_else(|e| e.into_inner());
             guard.handle = Some(handle.clone());
         }
-        // 在宿主事件循环就绪后的首个 UI 回调动态注册全局热键，支持设置页零重启实时重绑。
+
+        let open_settings_window: Arc<dyn Fn(SettingsWindowMode) + Send + Sync> = {
+            let lh = handle.clone();
+            let sh = settings_handle.clone();
+            let ah = app_trim_slot.clone();
+            let fh = fav_slot.clone();
+            let eh = ext_slot.clone();
+            Arc::new(move |mode: SettingsWindowMode| {
+                let sh2 = sh.clone();
+                let ah2 = ah.clone();
+                let fh2 = fh.clone();
+                let eh2 = eh.clone();
+                lh.update(move |launcher, _tx| {
+                    let model = launcher.core.settings_snapshot();
+                    let diag = collect_diagnostics(&ah2, &fh2, &eh2, false);
+                    sh2.update(move |sw, _tx| {
+                        sw.sync_snapshot(model, diag, Some(mode));
+                    });
+                    sh2.open();
+                });
+            })
+        };
+
+        // 在宿主事件循环就绪后的首个 UI 回调动态注册全局热键；首次安装自动打开 4 步引导向导。
         if !rune::is_headless() {
             let boot_slot = Arc::clone(&hotkey_for_run);
+            let open_ob = Arc::clone(&open_settings_window);
             handle.update(move |_s, _tx| {
                 if let Err(err) = apply_live_hotkey(&boot_slot, &initial_hotkey) {
                     logln!("[warn] initial global hotkey bind failed: {err}");
+                }
+                if !initial_onboarding_done {
+                    open_ob(SettingsWindowMode::Onboarding(
+                        OnboardingStep::WelcomePermissions,
+                    ));
                 }
             });
         }
@@ -460,15 +577,24 @@ fn main() -> ExitCode {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .expect("core initialized once");
+        let initial_model = initial_model_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("initial settings model initialized once");
 
         // macOS 菜单栏常驻模式：不占 Dock 图标
         handle.set_dock_icon(false);
 
-        let tray_guard = Arc::new(Mutex::new(install_tray(me_tray)));
+        let tray_guard = Arc::new(Mutex::new(install_tray(
+            me_tray,
+            Arc::clone(&open_settings_window),
+        )));
         let saved_ime: Rc<RefCell<Option<SavedInputSource>>> = Rc::new(RefCell::new(None));
         let app_for_trim = app_trim_slot.clone();
         let clip_for_trim = clip_slot.clone();
         let clip_trigger = clip_tx_slot.clone();
+        let open_settings_for_launcher = Arc::clone(&open_settings_window);
 
         let app = app
             .init(move || {
@@ -479,6 +605,9 @@ fn main() -> ExitCode {
                 ui.set_trim_hook(Box::new(move || {
                     app_for_trim.trim_memory();
                     clip_for_trim.trim_memory();
+                }));
+                ui.set_open_settings_window_hook(Box::new(move || {
+                    open_settings_for_launcher(SettingsWindowMode::Settings);
                 }));
 
                 let me_eff = me.clone();
@@ -559,7 +688,139 @@ fn main() -> ExitCode {
                 s.dispatch_core_event(CoreEvent::Host(HostEvent::QuitRequested), tx);
             });
 
-        vec![WindowSpec::from_app("sakana", app).options(launcher_window_options())]
+        let sw_launcher = handle.clone();
+        let sw_self = settings_handle.clone();
+        let sw_app = app_trim_slot.clone();
+        let sw_fav = fav_slot.clone();
+        let sw_ext = ext_slot.clone();
+        let initial_mode = if initial_onboarding_done {
+            SettingsWindowMode::Settings
+        } else {
+            SettingsWindowMode::Onboarding(OnboardingStep::WelcomePermissions)
+        };
+
+        let settings_app = settings_app.init(move || {
+            let diag = collect_diagnostics(&sw_app, &sw_fav, &sw_ext, false);
+            let mut state = SettingsWindowState::new(initial_mode, initial_model, diag);
+            state.set_action_handler(Box::new(move |action| {
+                let lh = sw_launcher.clone();
+                let sh = sw_self.clone();
+                let ah = sw_app.clone();
+                let fh = sw_fav.clone();
+                let eh = sw_ext.clone();
+                lh.update(move |launcher, tx| {
+                    let result: Result<SettingsRefreshPayload, String> = (|| {
+                        let mut force_fav = false;
+                        let notice = match action {
+                            SettingsAction::ApplySetting { key, value } => {
+                                launcher.core.apply_setting(&key, value)?;
+                                Some("设置已保存并生效".to_string())
+                            }
+                            SettingsAction::ApplySettingText { key, text } => {
+                                launcher.core.apply_setting_text(&key, &text)?;
+                                if key == "module.favorites.extra_dirs" {
+                                    force_fav = true;
+                                }
+                                Some("设置已保存并生效".to_string())
+                            }
+                            SettingsAction::OpenSettingPath { key } => {
+                                launcher.core.open_setting_path(&key)?;
+                                Some("已在系统默认程序中打开".to_string())
+                            }
+                            SettingsAction::OpenAccessibilitySettings => {
+                                launch::open_accessibility_settings()?;
+                                Some(
+                                    "已打开「系统设置 → 辅助功能」，授权后请点击「重新检测」"
+                                        .to_string(),
+                                )
+                            }
+                            SettingsAction::OpenFullDiskAccessSettings => {
+                                launch::open_full_disk_access_settings()?;
+                                Some(
+                                    "已打开「系统设置 → 完全磁盘访问权限」，授权后请点击「重新检测」"
+                                        .to_string(),
+                                )
+                            }
+                            SettingsAction::RefreshDiagnostics => {
+                                force_fav = true;
+                                Some("已刷新权限与数据源状态".to_string())
+                            }
+                            SettingsAction::RescanApps => {
+                                let count = ah.rescan_now();
+                                Some(format!("应用重扫完成，共索引 {count} 个应用"))
+                            }
+                            SettingsAction::RescanFavorites => {
+                                force_fav = true;
+                                Some("浏览器书签与收藏夹已重新扫描".to_string())
+                            }
+                            SettingsAction::AddCustomFavorite(draft) => {
+                                let fav_dir = fh.fav_dir();
+                                let kind = match draft.kind {
+                                    CustomFavKind::Url => FavoriteKind::Url,
+                                    CustomFavKind::Path => FavoriteKind::Path,
+                                    CustomFavKind::Snippet => FavoriteKind::Snippet,
+                                };
+                                favorites_store::upsert_custom(
+                                    &fav_dir,
+                                    CustomFavorite {
+                                        title: draft.title,
+                                        kind,
+                                        target: draft.target,
+                                        alias: if draft.alias.is_empty() {
+                                            None
+                                        } else {
+                                            Some(draft.alias)
+                                        },
+                                        browser: None,
+                                    },
+                                )
+                                .map_err(|e| format!("保存自定义收藏失败: {e}"))?;
+                                force_fav = true;
+                                Some("已添加到统一收藏夹".to_string())
+                            }
+                            SettingsAction::RemoveCustomFavorite { title, target } => {
+                                let fav_dir = fh.fav_dir();
+                                favorites_store::remove_custom(&fav_dir, &title, &target)
+                                    .map_err(|e| format!("删除自定义收藏失败: {e}"))?;
+                                force_fav = true;
+                                Some("已从自定义收藏移除".to_string())
+                            }
+                            SettingsAction::CompleteOnboarding { open_launcher } => {
+                                launcher.core.set_onboarding_completed(true);
+                                if open_launcher {
+                                    launcher.dispatch_core_event(
+                                        CoreEvent::Host(HostEvent::ShowRequested),
+                                        tx,
+                                    );
+                                }
+                                None
+                            }
+                        };
+                        let model = launcher.core.settings_snapshot();
+                        let diagnostics = collect_diagnostics(&ah, &fh, &eh, force_fav);
+                        Ok(SettingsRefreshPayload {
+                            model,
+                            diagnostics,
+                            notice,
+                        })
+                    })();
+                    sh.update(move |sw, _tx| {
+                        sw.apply_refresh_result(result);
+                    });
+                });
+                Ok(SettingsActionOutcome::Pending)
+            }));
+            state
+        });
+
+        vec![
+            WindowSpec::from_app("sakana", app)
+                .options(launcher_window_options())
+                .boxed(),
+            WindowSpec::from_app("settings", settings_app)
+                .options(settings_window_options())
+                .boxed(),
+        ]
     });
 
     ExitCode::SUCCESS

@@ -150,6 +150,42 @@ pub fn open_url(url: &str, browser_app: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// 跳转到 macOS「系统设置 → 隐私与安全性 → 辅助功能」面板。
+pub fn open_accessibility_settings() -> Result<(), String> {
+    open_macos_privacy_pane(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    )
+}
+
+/// 跳转到 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」面板。
+pub fn open_full_disk_access_settings() -> Result<(), String> {
+    open_macos_privacy_pane(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+    )
+}
+
+fn open_macos_privacy_pane(uri: &str) -> Result<(), String> {
+    if DRY_RUN_FOR_TESTS.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(uri)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开系统设置失败: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = uri;
+        Err("当前非 macOS 平台，无需授予 macOS 隐私权限".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +201,13 @@ mod tests {
             PathBuf::from("./-rf")
         );
         assert!(sanitize_path_arg(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn privacy_pane_helpers_respect_dry_run() {
+        set_dry_run_for_tests(true);
+        assert!(open_accessibility_settings().is_ok());
+        assert!(open_full_disk_access_settings().is_ok());
+        set_dry_run_for_tests(false);
     }
 }

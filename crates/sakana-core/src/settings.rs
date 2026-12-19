@@ -48,6 +48,8 @@ pub const KEY_FORCE_ENGLISH: &str = "core.force_english";
 pub const KEY_HIDE_ON_FOCUS_LOSS: &str = "core.hide_on_focus_loss";
 pub const KEY_START_ON_BOOT: &str = "core.start_on_boot";
 pub const KEY_DND_MODE: &str = "core.dnd_mode";
+/// 首次启动引导向导是否已完成（独立状态键，不渲染为紧凑设置列表原始行）。
+pub const KEY_ONBOARDING_COMPLETED: &str = "core.onboarding_completed";
 /// 诊断日志文件(§132):Path 行,Enter 用系统默认程序打开。
 pub const KEY_LOG_FILE: &str = "core.log_file";
 /// 旧 key(§127,2026-08-24 更名免打扰模式前):read_persisted 读入时
@@ -130,6 +132,14 @@ impl SettingsHost {
         };
         // core.*:V1 四项 Immediate + 日志 Path 行。
         host.register_specs(core_specs(log_path));
+        // 首次引导完成标志：独立持久化在 settings.tsv，但不占据紧凑设置列表的行位。
+        let onboarding = host
+            .persisted
+            .get(KEY_ONBOARDING_COMPLETED)
+            .and_then(|raw| decode_value(SettingKind::Bool, raw))
+            .unwrap_or(SettingValue::Bool(false));
+        host.values
+            .insert(KEY_ONBOARDING_COMPLETED.to_string(), onboarding);
         host
     }
 
@@ -232,6 +242,17 @@ impl SettingsHost {
             Some(SettingValue::Bool(b)) => *b,
             _ => true,
         }
+    }
+
+    pub fn onboarding_completed(&self) -> bool {
+        match self.values.get(KEY_ONBOARDING_COMPLETED) {
+            Some(SettingValue::Bool(b)) => *b,
+            _ => false,
+        }
+    }
+
+    pub fn set_onboarding_completed(&mut self, done: bool) {
+        self.commit(KEY_ONBOARDING_COMPLETED, SettingValue::Bool(done));
     }
 
     /// 模块设置快照(ModuleContext.settings):短 key(去掉
@@ -635,6 +656,26 @@ mod tests {
         let host = SettingsHost::new(Some(file.clone()), None, None, None);
         assert!(!host.hide_on_focus_loss());
         assert_eq!(host.hotkey(), Hotkey::default()); // 未动的保持默认
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_completed_persists_without_altering_spec_rows() {
+        let dir =
+            std::env::temp_dir().join(format!("sakana-settings-onboarding-{}", std::process::id()));
+        let file = dir.join("settings.tsv");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut host = SettingsHost::new(Some(file.clone()), None, None, None);
+        assert!(!host.onboarding_completed());
+        assert_eq!(host.row_count(), 6);
+        host.set_onboarding_completed(true);
+        assert!(host.onboarding_completed());
+        drop(host);
+
+        let reloaded = SettingsHost::new(Some(file.clone()), None, None, None);
+        assert!(reloaded.onboarding_completed());
+        assert_eq!(reloaded.row_count(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

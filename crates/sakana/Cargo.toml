@@ -8,6 +8,7 @@ sakana-protocol.workspace = true
 sakana-core.workspace = true
 sakana-ui.workspace = true
 sakana-macos.workspace = true
+sakana-util-common.workspace = true
 sakana-module-app.workspace = true
 sakana-module-clipboard.workspace = true
 sakana-module-favorites.workspace = true
@@ -18,7 +19,6 @@ rune.workspace = true
 
 [dev-dependencies]
 image.workspace = true
-sakana-util-common.workspace = true
 
 [lints]
 workspace = true
