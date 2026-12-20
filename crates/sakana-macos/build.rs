@@ -7,6 +7,7 @@ fn main() {
         use std::process::Command;
 
         println!("cargo:rerun-if-env-changed=SAKANA_SPARKLE_DIR");
+        println!("cargo:rerun-if-changed=../../scripts/fetch-sparkle.sh");
         let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
             .join("../..");
         let sparkle_dir = std::env::var_os("SAKANA_SPARKLE_DIR")
@@ -15,6 +16,7 @@ fn main() {
         if !sparkle_dir
             .join("Sparkle.framework/Headers/Sparkle.h")
             .is_file()
+            || !sparkle_dir.join("Sparkle.framework/Sparkle").is_file()
         {
             let status = Command::new("bash")
                 .arg(root.join("scripts/fetch-sparkle.sh"))

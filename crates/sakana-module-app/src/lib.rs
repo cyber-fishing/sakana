@@ -790,16 +790,16 @@ impl LauncherModule for AppModule {
                 formatted,
             }) => {
                 let mut pres = ResultPresentation::new(format!("= {formatted}"));
-                pres.subtitle = Some(Arc::from(format!("{expression}  ·  回车粘贴结果")));
+                pres.subtitle = Some(Arc::from(expression.as_str()));
                 pres.glyph = Some(Arc::from("="));
                 pres.badges.push(ResultBadge {
                     text: Arc::from("计算"),
                 });
                 pres
             }
-            Some(AppItemPayload::WebSearch { query, url }) => {
-                let mut pres = ResultPresentation::new(format!("在浏览器中搜索「{query}」"));
-                pres.subtitle = Some(Arc::from(url.as_str()));
+            Some(AppItemPayload::WebSearch { query, .. }) => {
+                let mut pres = ResultPresentation::new(format!("用 Google 搜索「{query}」"));
+                pres.subtitle = Some(Arc::from("没有本地匹配，按回车将搜索词发送给 Google"));
                 pres.glyph = Some(Arc::from("⌕"));
                 pres.badges.push(ResultBadge {
                     text: Arc::from("网页搜索"),

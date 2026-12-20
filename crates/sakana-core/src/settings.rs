@@ -199,8 +199,7 @@ impl SettingsHost {
             key: SettingKey(Arc::from(key.as_str())),
             label: format!("{module_name} · 触发词").into(),
             description: Some(
-                "在输入开头键入它进入该模块;以字母/数字结尾时后面需跟空格(如 `b github`),标点类直接前缀匹配(如 `/路径`)"
-                    .into(),
+                "在主搜索框输入触发词进入。以字母、汉字或数字结尾时，再按空格。".into(),
             ),
             kind: SettingKind::String,
             default: SettingValue::String(default_trigger.to_string()),
@@ -509,9 +508,7 @@ fn core_specs(log_path: PathBuf, default_result_limit: usize) -> Vec<SettingSpec
         SettingSpec {
             key: SettingKey(Arc::from(KEY_LOG_FILE)),
             label: "诊断日志".into(),
-            description: Some(
-                "回车用系统默认程序打开;启动/唤起/模块告警等诊断行,超 1MB 自动滚动一代".into(),
-            ),
+            description: Some("查看启动、唤起和搜索异常的记录。".into()),
             kind: SettingKind::Path,
             default: SettingValue::Path(log_path),
             apply_policy: ApplyPolicy::Immediate,
@@ -519,7 +516,7 @@ fn core_specs(log_path: PathBuf, default_result_limit: usize) -> Vec<SettingSpec
         SettingSpec {
             key: SettingKey(Arc::from(KEY_HOTKEY)),
             label: "全局热键".into(),
-            description: Some("唤起 / 隐藏 Launcher（默认 Option+Space，支持实时生效）".into()),
+            description: Some("显示或隐藏 sakana。".into()),
             kind: SettingKind::Hotkey,
             default: SettingValue::Hotkey(Hotkey::default()),
             apply_policy: ApplyPolicy::Immediate,
@@ -527,10 +524,7 @@ fn core_specs(log_path: PathBuf, default_result_limit: usize) -> Vec<SettingSpec
         SettingSpec {
             key: SettingKey(Arc::from(KEY_QUERY_DEBOUNCE_MS)),
             label: "查询响应延迟".into(),
-            description: Some(
-                "停止输入后再更新结果，减少连续击键时的闪烁；0 表示立即查询，修改后下一次输入生效"
-                    .into(),
-            ),
+            description: Some("停止输入多久后开始搜索。设为 0 可以立即搜索。".into()),
             kind: SettingKind::Integer {
                 min: 0,
                 max: 500,
@@ -543,7 +537,7 @@ fn core_specs(log_path: PathBuf, default_result_limit: usize) -> Vec<SettingSpec
         SettingSpec {
             key: SettingKey(Arc::from(KEY_RESULT_LIMIT)),
             label: "每次结果上限".into(),
-            description: Some("每个模块单次查询最多返回多少条；较小数值可减少搜索与渲染开销".into()),
+            description: Some("限制每次搜索显示的总条数。".into()),
             kind: SettingKind::Integer {
                 min: 5,
                 max: 100,
@@ -555,19 +549,16 @@ fn core_specs(log_path: PathBuf, default_result_limit: usize) -> Vec<SettingSpec
         },
         SettingSpec {
             key: SettingKey(Arc::from(KEY_FORCE_ENGLISH)),
-            label: "唤起时强制切换英文输入法".into(),
-            description: Some(
-                "唤起时自动切到英文输入源（拼音/首字母与触发词直输），隐藏时恢复原输入法；唤起后仍可手动切中文"
-                    .into(),
-            ),
+            label: "唤起时切换到英文输入法".into(),
+            description: Some("隐藏窗口后恢复原输入法。搜索时仍可手动切换。".into()),
             kind: SettingKind::Bool,
             default: SettingValue::Bool(true),
             apply_policy: ApplyPolicy::Immediate,
         },
         SettingSpec {
             key: SettingKey(Arc::from(KEY_HIDE_ON_FOCUS_LOSS)),
-            label: "失焦隐藏".into(),
-            description: Some("前台焦点离开时自动隐藏窗口；关闭后失焦仅退出聚焦态".into()),
+            label: "切换应用时隐藏".into(),
+            description: Some("关闭后，点击其他窗口时保留搜索框。".into()),
             kind: SettingKind::Bool,
             default: SettingValue::Bool(true),
             apply_policy: ApplyPolicy::Immediate,
@@ -583,18 +574,17 @@ fn core_specs(log_path: PathBuf, default_result_limit: usize) -> Vec<SettingSpec
         SettingSpec {
             key: SettingKey(Arc::from(KEY_AUTO_UPDATE_CHECK)),
             label: "自动检查更新".into(),
-            description: Some("每天检查一次新版本；发现更新后先显示版本信息，确认后才下载并安装".into()),
+            description: Some(
+                "每天检查一次新版本；发现更新后先显示版本信息，确认后才下载并安装".into(),
+            ),
             kind: SettingKind::Bool,
             default: SettingValue::Bool(true),
             apply_policy: ApplyPolicy::Immediate,
         },
         SettingSpec {
             key: SettingKey(Arc::from(KEY_DND_MODE)),
-            label: "免打扰模式:全屏时不唤起".into(),
-            description: Some(
-                "前台是全屏应用(游戏、全屏视频)时热键静默失效;只拦截热键唤起,托盘/第二实例照常"
-                    .into(),
-            ),
+            label: "全屏时免打扰".into(),
+            description: Some("全屏时暂停主快捷键。仍可从菜单栏打开。".into()),
             kind: SettingKind::Bool,
             default: SettingValue::Bool(true),
             apply_policy: ApplyPolicy::Immediate,

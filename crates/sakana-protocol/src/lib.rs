@@ -25,8 +25,8 @@ pub use error::ModuleError;
 pub use hotkey::{Hotkey, HotkeyParseError, Key, Modifiers};
 pub use item::{ItemId, ModuleItem};
 pub use launcher_module::{
-    ActivationFuture, LauncherDescriptor, LauncherModule, QueryContext, QueryFuture, QueryResponse,
-    QueryResult,
+    ActivationFuture, LauncherDescriptor, LauncherModule, QueryContext, QueryFilter, QueryFuture,
+    QueryResponse, QueryResult,
 };
 pub use module::{Module, ModuleDescriptor, ModuleId};
 pub use outcome::{

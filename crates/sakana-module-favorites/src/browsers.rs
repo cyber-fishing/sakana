@@ -10,7 +10,7 @@
 
 use rusqlite::OpenFlags;
 use sakana_util_common::url;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -34,6 +34,8 @@ pub enum SourceScanState {
     Empty,
     PermissionDenied,
     ParseError,
+    Missing,
+    Encrypted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +75,11 @@ const CHROMIUM_BROWSERS: &[ChromiumBrowser] = &[
         name: "Chrome Dev",
         app_name: "Google Chrome Dev",
         rel_dir: "Library/Application Support/Google/Chrome Dev",
+    },
+    ChromiumBrowser {
+        name: "Chrome for Testing",
+        app_name: "Google Chrome for Testing",
+        rel_dir: "Library/Application Support/Google/Chrome for Testing",
     },
     ChromiumBrowser {
         name: "Chromium",
@@ -154,6 +161,8 @@ enum SourceKind {
     ArcSidebarJson,
     SafariPlist,
     GeckoSqlite,
+    BookmarkHtml,
+    Unavailable(SourceScanState),
 }
 
 #[derive(Clone, Debug)]
@@ -186,42 +195,205 @@ fn read_chromium_profile_name(profile_dir: &Path) -> String {
         .unwrap_or(fallback)
 }
 
+fn denied(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+// macOS 对受限目录的 metadata 也可能直接返回 EPERM。让解析器报告拒绝读取，
+// 避免 is_file() 将它与路径不存在合并成 false。
+fn file_or_denied(path: &Path) -> bool {
+    std::fs::metadata(path).map_or_else(|e| denied(&e), |m| m.is_file())
+}
+
+fn unavailable(path: &Path, browser: &str, state: SourceScanState) -> DiscoveredSource {
+    DiscoveredSource {
+        path: path.to_owned(),
+        browser_name: browser.into(),
+        browser_app: String::new(),
+        profile: file_label(path),
+        kind: SourceKind::Unavailable(state),
+    }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn collect_chromium_profile_sources(
     profile_dir: &Path,
     browser_name: &str,
     browser_app: &str,
+    profile_name: Option<&str>,
     out: &mut Vec<DiscoveredSource>,
 ) {
-    let profile = read_chromium_profile_name(profile_dir);
+    let mut profile = profile_name.map(str::to_string);
+    let mut add = |path, suffix: &str, kind| {
+        let name = profile.get_or_insert_with(|| read_chromium_profile_name(profile_dir));
+        out.push(DiscoveredSource {
+            path,
+            browser_name: browser_name.to_owned(),
+            browser_app: browser_app.to_owned(),
+            profile: format!("{name}{suffix}"),
+            kind,
+        });
+    };
     let mut found_primary = false;
-    for fname in ["Bookmarks", "AccountBookmarks"] {
-        let candidate = profile_dir.join(fname);
-        if candidate.is_file() {
+    for (fname, label) in [("Bookmarks", ""), ("AccountBookmarks", " (账户)")] {
+        let path = profile_dir.join(fname);
+        if file_or_denied(&path) {
+            add(path, label, SourceKind::ChromiumJson);
             found_primary = true;
-            let label = if fname == "AccountBookmarks" {
-                format!("{profile} (账户)")
-            } else {
-                profile.clone()
-            };
-            out.push(DiscoveredSource {
-                path: candidate,
-                browser_name: browser_name.to_owned(),
-                browser_app: browser_app.to_owned(),
-                profile: label,
-                kind: SourceKind::ChromiumJson,
-            });
+        }
+        // 只识别加密来源，不读取内容。用户可用浏览器导出的 HTML。
+        if let Some(encrypted) = ["2", ""]
+            .into_iter()
+            .map(|version| profile_dir.join(format!("Encrypted{fname}{version}")))
+            .find(|p| p.is_file())
+        {
+            add(
+                encrypted,
+                label,
+                SourceKind::Unavailable(SourceScanState::Encrypted),
+            );
+            found_primary = true;
         }
     }
     if !found_primary {
-        let bak = profile_dir.join("Bookmarks.bak");
-        if bak.is_file() {
-            out.push(DiscoveredSource {
-                path: bak,
-                browser_name: browser_name.to_owned(),
-                browser_app: browser_app.to_owned(),
-                profile: format!("{profile} (备份)"),
-                kind: SourceKind::ChromiumJson,
-            });
+        for (filename, suffix) in [
+            ("Bookmarks.bak", " (备份)"),
+            ("AccountBookmarks.bak", " (账户备份)"),
+        ] {
+            let backup = profile_dir.join(filename);
+            if backup.is_file() {
+                add(backup, suffix, SourceKind::ChromiumJson);
+            }
+        }
+    }
+}
+
+/// Chrome 的 Local State 即使在尚无书签文件时也能列出已知配置。
+/// 只接受当前目录下单个文件夹名，不跟随配置内的绝对路径或上级路径。
+fn chrome_profiles(root: &Path) -> BTreeMap<PathBuf, Option<String>> {
+    let mut profiles = BTreeMap::new();
+    let Some(state) = std::fs::read(root.join("Local State"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return profiles;
+    };
+    if let Some(cache) = state
+        .pointer("/profile/info_cache")
+        .and_then(|v| v.as_object())
+    {
+        for (dir, info) in cache {
+            if Path::new(dir)
+                .file_name()
+                .is_none_or(|name| name != dir.as_str())
+            {
+                continue;
+            }
+            let name = info
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned);
+            profiles.insert(root.join(dir), name);
+        }
+    }
+    profiles
+}
+
+fn collect_chromium_root(root: &Path, browser: &ChromiumBrowser, out: &mut Vec<DiscoveredSource>) {
+    let entries = match std::fs::read_dir(root) {
+        Ok(dirs) => dirs,
+        Err(e) if denied(&e) => {
+            out.push(unavailable(
+                root,
+                browser.name,
+                SourceScanState::PermissionDenied,
+            ));
+            return;
+        }
+        Err(_) => return,
+    };
+    let before = out.len();
+    collect_chromium_profile_sources(root, browser.name, browser.app_name, None, out);
+    let mut profiles = chrome_profiles(root);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            profiles.entry(path).or_default();
+        }
+    }
+    for (dir, name) in profiles {
+        let start = out.len();
+        collect_chromium_profile_sources(
+            &dir,
+            browser.name,
+            browser.app_name,
+            name.as_deref(),
+            out,
+        );
+        let folder = file_label(&dir);
+        if out.len() == start
+            && (name.is_some() || folder == "Default" || folder.starts_with("Profile "))
+        {
+            let mut missing = unavailable(&dir, browser.name, SourceScanState::Missing);
+            missing.profile = name.unwrap_or_else(|| read_chromium_profile_name(&dir));
+            out.push(missing);
+        }
+    }
+    if out.len() == before
+        && browser.name.starts_with("Chrome")
+        && !root.ends_with("User Data")
+        && !root.join("User Data").is_dir()
+    {
+        out.push(unavailable(root, browser.name, SourceScanState::Missing));
+    }
+}
+
+fn collect_extra_file(path: &Path, out: &mut Vec<DiscoveredSource>) {
+    let name = file_label(path);
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let (browser_name, browser_app, kind) = match extension.as_str() {
+        "htm" | "html" => ("导出书签", "", SourceKind::BookmarkHtml),
+        "plist" => ("Safari", "Safari", SourceKind::SafariPlist),
+        "sqlite" => ("Firefox", "", SourceKind::GeckoSqlite),
+        _ if name == "StorableSidebar.json" => ("Arc", "Arc", SourceKind::ArcSidebarJson),
+        _ if name.starts_with("Encrypted") && name.contains("Bookmarks") => (
+            "Chrome",
+            "",
+            SourceKind::Unavailable(SourceScanState::Encrypted),
+        ),
+        _ => ("Chrome", "Google Chrome", SourceKind::ChromiumJson),
+    };
+    out.push(DiscoveredSource {
+        path: path.to_owned(),
+        browser_name: browser_name.into(),
+        browser_app: browser_app.into(),
+        profile: if kind == SourceKind::BookmarkHtml {
+            name
+        } else {
+            path.parent().map(file_label).unwrap_or(name)
+        },
+        kind,
+    });
+}
+
+fn collect_extra_dir(dir: &Path, out: &mut Vec<DiscoveredSource>) {
+    collect_chromium_profile_sources(dir, "Chrome", "Google Chrome", None, out);
+    for name in ["Bookmarks.plist", "places.sqlite", "StorableSidebar.json"] {
+        let path = dir.join(name);
+        if file_or_denied(&path) {
+            collect_extra_file(&path, out);
         }
     }
 }
@@ -232,27 +404,16 @@ fn discover_sources(home: &Path, extra_dirs: &[PathBuf]) -> Vec<DiscoveredSource
 
     for browser in CHROMIUM_BROWSERS {
         let user_data = home.join(browser.rel_dir);
-        if !user_data.is_dir() {
-            continue;
+        // 默认 macOS 目录直接包含各配置。也兼容迁移后还保留 User Data 的目录。
+        if browser.name.starts_with("Chrome") && user_data.join("User Data").is_dir() {
+            collect_chromium_root(&user_data.join("User Data"), browser, &mut out);
         }
-        // 支持直接在 user_data 下存在 Bookmarks 或位于各 Profile 子目录
-        collect_chromium_profile_sources(&user_data, browser.name, browser.app_name, &mut out);
-        if let Ok(entries) = std::fs::read_dir(&user_data) {
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            for p in dirs {
-                collect_chromium_profile_sources(&p, browser.name, browser.app_name, &mut out);
-            }
-        }
+        collect_chromium_root(&user_data, browser, &mut out);
     }
 
     // Arc 真实侧边栏收藏 / 固定标签（StorableSidebar.json）
     let arc_sidebar = home.join("Library/Application Support/Arc/StorableSidebar.json");
-    if arc_sidebar.is_file() {
+    if file_or_denied(&arc_sidebar) {
         out.push(DiscoveredSource {
             path: arc_sidebar,
             browser_name: "Arc".into(),
@@ -265,30 +426,35 @@ fn discover_sources(home: &Path, extra_dirs: &[PathBuf]) -> Vec<DiscoveredSource
     // Firefox / Zen（places.sqlite）
     for gecko in GECKO_BROWSERS {
         let profiles_root = home.join(gecko.rel_dir);
-        if !profiles_root.is_dir() {
-            continue;
-        }
-        if let Ok(entries) = std::fs::read_dir(&profiles_root) {
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            for p in dirs {
-                let db = p.join("places.sqlite");
-                if db.is_file() {
-                    let profile = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "default".into());
-                    out.push(DiscoveredSource {
-                        path: db,
-                        browser_name: gecko.name.to_owned(),
-                        browser_app: gecko.app_name.to_owned(),
-                        profile,
-                        kind: SourceKind::GeckoSqlite,
-                    });
+        match std::fs::read_dir(&profiles_root) {
+            Err(e) if denied(&e) => out.push(unavailable(
+                &profiles_root,
+                gecko.name,
+                SourceScanState::PermissionDenied,
+            )),
+            Err(_) => {}
+            Ok(entries) => {
+                let mut dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                for p in dirs {
+                    let db = p.join("places.sqlite");
+                    if file_or_denied(&db) {
+                        let profile = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "default".into());
+                        out.push(DiscoveredSource {
+                            path: db,
+                            browser_name: gecko.name.to_owned(),
+                            browser_app: gecko.app_name.to_owned(),
+                            profile,
+                            kind: SourceKind::GeckoSqlite,
+                        });
+                    }
                 }
             }
         }
@@ -297,7 +463,7 @@ fn discover_sources(home: &Path, extra_dirs: &[PathBuf]) -> Vec<DiscoveredSource
     // Safari Bookmarks.plist（注意未授完全磁盘访问权限时 exists()/is_file() 仍可能为 true 或 EPERM）
     let safari_dir = home.join("Library/Safari");
     let safari = safari_dir.join("Bookmarks.plist");
-    if safari.exists()
+    if file_or_denied(&safari)
         || matches!(std::fs::read_dir(&safari_dir), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
     {
         out.push(DiscoveredSource {
@@ -311,44 +477,40 @@ fn discover_sources(home: &Path, extra_dirs: &[PathBuf]) -> Vec<DiscoveredSource
 
     // 用户手动追加的额外浏览器目录或直接书签文件
     for extra in extra_dirs {
-        if extra.is_file() {
-            let is_plist = extra
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("plist"));
-            let is_sqlite = extra
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"));
-            let kind = if is_plist {
-                SourceKind::SafariPlist
-            } else if is_sqlite {
-                SourceKind::GeckoSqlite
-            } else {
-                SourceKind::ChromiumJson
-            };
-            let profile = extra
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "自定义".into());
-            out.push(DiscoveredSource {
-                path: extra.clone(),
-                browser_name: "Chrome".into(),
-                browser_app: "Google Chrome".into(),
-                profile,
-                kind,
-            });
-        } else if extra.is_dir() {
-            collect_chromium_profile_sources(extra, "Chrome", "Google Chrome", &mut out);
-            if let Ok(entries) = std::fs::read_dir(extra) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        collect_chromium_profile_sources(&p, "Chrome", "Google Chrome", &mut out);
+        match std::fs::metadata(extra) {
+            Ok(meta) if meta.is_file() => collect_extra_file(extra, &mut out),
+            Ok(meta) if meta.is_dir() => {
+                let before = out.len();
+                match std::fs::read_dir(extra) {
+                    Ok(entries) => {
+                        collect_extra_dir(extra, &mut out);
+                        let mut dirs: Vec<_> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.is_dir())
+                            .collect();
+                        dirs.sort();
+                        for dir in dirs {
+                            collect_extra_dir(&dir, &mut out);
+                        }
                     }
+                    Err(e) if denied(&e) => out.push(unavailable(
+                        extra,
+                        "自选目录",
+                        SourceScanState::PermissionDenied,
+                    )),
+                    Err(_) => {}
+                }
+                if out.len() == before {
+                    out.push(unavailable(extra, "自选目录", SourceScanState::Missing));
                 }
             }
+            Err(e) if denied(&e) => out.push(unavailable(
+                extra,
+                "自选来源",
+                SourceScanState::PermissionDenied,
+            )),
+            _ => out.push(unavailable(extra, "自选来源", SourceScanState::Missing)),
         }
     }
 
@@ -387,6 +549,8 @@ pub fn load_all_bookmarks(
     for src in sources {
         let mut local = Vec::new();
         let state = match src.kind {
+            SourceKind::Unavailable(status) => status,
+            SourceKind::BookmarkHtml => parse_html_export(&src.path, &mut local),
             SourceKind::ChromiumJson => {
                 parse_chromium_json(&src.path, &src.browser_name, &src.browser_app, &mut local)
             }
@@ -420,6 +584,88 @@ pub fn load_all_bookmarks(
         });
     }
     (bookmarks, fp, statuses)
+}
+
+/// 只接受用户指定的 Netscape 格式书签导出文件，仅读取文件夹和 HTTP(S) 链接。
+fn parse_html_export(path: &Path, out: &mut Vec<BrowserBookmark>) -> SourceScanState {
+    use quick_xml::{Reader, escape::unescape, events::Event};
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if denied(&e) => return SourceScanState::PermissionDenied,
+        Err(_) => return SourceScanState::ParseError,
+    };
+    let mut reader = Reader::from_str(&raw);
+    // HTML 导出的 DT 和 P 通常都没有结束标签。
+    reader.config_mut().check_end_names = false;
+    reader.config_mut().allow_unmatched_ends = true;
+    let mut folders = Vec::new();
+    let mut pending = None;
+    let mut saw_list = false;
+    let mut entries = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) if tag.name().0.eq_ignore_ascii_case("dl") => {
+                if folders.len() >= MAX_BOOKMARK_DEPTH {
+                    return SourceScanState::ParseError;
+                }
+                saw_list = true;
+                folders.push(pending.take().unwrap_or_default());
+            }
+            Ok(Event::End(tag)) if tag.name().0.eq_ignore_ascii_case("dl") => {
+                folders.pop();
+            }
+            Ok(Event::Start(tag))
+                if tag.name().0.eq_ignore_ascii_case("h3")
+                    || tag.name().0.eq_ignore_ascii_case("a") && !folders.is_empty() =>
+            {
+                let Ok(text) = reader.read_text(tag.name()) else {
+                    return SourceScanState::ParseError;
+                };
+                let title = unescape(text.trim())
+                    .unwrap_or_else(|_| text.trim().into())
+                    .into_owned();
+                if tag.name().0.eq_ignore_ascii_case("h3") {
+                    pending = Some(title);
+                    continue;
+                }
+                let Some(attr) = tag
+                    .html_attributes()
+                    .flatten()
+                    .find(|a| a.key.0.eq_ignore_ascii_case("href"))
+                else {
+                    continue;
+                };
+                let href = unescape(attr.value.trim()).unwrap_or_else(|_| attr.value.trim().into());
+                if !url::is_http_url(&href) {
+                    continue;
+                }
+                entries.push(BrowserBookmark {
+                    title: if title.is_empty() {
+                        href.to_string()
+                    } else {
+                        title
+                    },
+                    url: href.into_owned(),
+                    folder_path: folders
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" / "),
+                    browser_name: "导出书签".into(),
+                    browser_app: String::new(),
+                });
+                if entries.len() == MAX_BOOKMARKS_PER_SOURCE {
+                    break;
+                }
+            }
+            Ok(Event::Eof) if saw_list => break,
+            Ok(Event::Eof) | Err(_) => return SourceScanState::ParseError,
+            _ => {}
+        }
+    }
+    out.extend(entries);
+    SourceScanState::Ok
 }
 
 pub fn parse_chromium_json(
@@ -917,6 +1163,94 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chrome_local_state_reports_missing_profiles_and_nested_account_sources() {
+        let home =
+            std::env::temp_dir().join(format!("sakana-chrome-profiles-{}", std::process::id()));
+        let root = home.join("Library/Application Support/Google/Chrome");
+        std::fs::create_dir_all(root.join("Default")).unwrap();
+        std::fs::write(
+            root.join("Local State"),
+            r#"{"profile":{"info_cache":{
+            "Default":{"name":"私人"},"Profile 7":{"name":"工作"},"../outside":{"name":"忽略"}
+        }}}"#,
+        )
+        .unwrap();
+        let (_, _, statuses) = load_all_bookmarks(&home, &[]);
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].profile, "私人");
+        assert_eq!(statuses[1].profile, "工作");
+        assert!(
+            statuses
+                .iter()
+                .all(|s| s.browser_name == "Chrome" && s.state == SourceScanState::Missing)
+        );
+
+        let p = root.join("User Data/Profile 2");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(
+            p.join("AccountBookmarks"),
+            r#"{"roots":{"other":{"children":[
+            {"type":"url","name":"Docs","url":"https://docs.rs/"}
+        ]}}}"#,
+        )
+        .unwrap();
+        let (items, _, statuses) = load_all_bookmarks(&home, &[]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].browser_name, "Chrome");
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.count == 1 && s.profile.contains("Profile 2"))
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn html_exports_preserve_folder_names_and_use_only_web_links() {
+        let dir = std::env::temp_dir().join(format!("sakana-bm-html-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let html = dir.join("工作 书签.html");
+        std::fs::write(
+            &html,
+            r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+            <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+            <TITLE>Bookmarks</TITLE>
+            <H1>Bookmarks</H1>
+            <DL><p>
+                <DT><H3 ADD_DATE="100">开发 &amp; 设计</H3>
+                <DL><p>
+                    <DT><A HREF="https://example.com/?a=1&amp;b=2" ADD_DATE="101">Rust &amp; Web</A>
+                    <DT><A HREF="javascript:alert(1)">忽略</A>
+                    <DT><A HREF="file:///private/ignore">忽略</A>
+                </DL><p>
+                <dt><a href="https://docs.example.com"></a>
+            </DL><p>"#,
+        )
+        .unwrap();
+        let (items, _, reports) = load_all_bookmarks(&dir, std::slice::from_ref(&html));
+        assert_eq!(reports[0].state, SourceScanState::Ok);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].folder_path, "开发 & 设计");
+        assert_eq!(items[0].title, "Rust & Web");
+        assert_eq!(items[0].url, "https://example.com/?a=1&b=2");
+        assert_eq!(items[1].title, "https://docs.example.com");
+        assert!(items[1].folder_path.is_empty());
+        std::fs::write(&html, "<DL><DT><A HREF='https://example.com'>unfinished").unwrap();
+        let (items, _, reports) = load_all_bookmarks(&dir, std::slice::from_ref(&html));
+        assert!(items.is_empty());
+        assert_eq!(reports[0].state, SourceScanState::ParseError);
+        std::fs::remove_file(&html).unwrap();
+        let profile = dir.join("Library/Application Support/Google/Chrome/Profile 42");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("EncryptedAccountBookmarks2"), b"placeholder").unwrap();
+        let (items, _, reports) = load_all_bookmarks(&dir, &[html]);
+        assert!(items.is_empty());
+        assert_eq!(reports[0].state, SourceScanState::Encrypted);
+        assert_eq!(reports[1].state, SourceScanState::Missing);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

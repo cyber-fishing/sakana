@@ -14,10 +14,24 @@ mod ffi {
     use std::ffi::{c_char, c_int, c_void};
 
     unsafe extern "C" {
+        pub fn sakana_frontmost_is_fullscreen() -> c_int;
         pub fn sakana_frontmost_app_info() -> *mut c_char;
         pub fn sakana_running_app_bundle_ids() -> *mut c_char;
         pub fn sakana_quit_app_by_bundle_id(bundle_id: *const c_char) -> c_int;
         pub fn sakana_free_bytes(ptr: *mut c_void);
+    }
+}
+
+/// 仅在主快捷键触发时查询前台应用的全屏状态。无法判断时允许唤起。
+pub fn frontmost_is_fullscreen() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: 无参数或外部所有权，桥接层在读取 NSApp 前检查主线程。
+        unsafe { ffi::sakana_frontmost_is_fullscreen() != 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 
@@ -116,6 +130,7 @@ mod tests {
         assert!(quit_app("com.apple.Safari").is_ok());
         launch::set_dry_run_for_tests(false);
         let _ = frontmost_app();
+        let _ = frontmost_is_fullscreen();
         let _ = running_bundle_ids();
     }
 }

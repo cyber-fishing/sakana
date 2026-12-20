@@ -23,7 +23,8 @@ use sakana_module_clipboard::image_pipeline::{HELPER_FLAG, run_image_thumb_helpe
 use sakana_module_clipboard::{ClipboardHandle, ClipboardModule, KEY_CLIPBOARD_HOTKEY};
 use sakana_module_ext::{ExtHandle, ExtModule};
 use sakana_module_favorites::{
-    FavoritesHandle, FavoritesModule, KEY_FAVORITES_HOTKEY, SourceScanState,
+    BOOKMARKS, FavoritesHandle, FavoritesModule, KEY_EXTRA_DIRS, KEY_FAVORITES_HOTKEY,
+    SourceScanState,
 };
 use sakana_protocol::{Hotkey, logln};
 use sakana_ui::{
@@ -45,6 +46,8 @@ const TRAY_ID: &str = "com.cyber-fishing.sakana.tray";
 const MENU_SHOW: &str = "sakana-show";
 const MENU_CLIPBOARD: &str = "sakana-clipboard";
 const MENU_FAVORITES: &str = "sakana-favorites";
+const MENU_BOOKMARKS: &str = "sakana-bookmarks";
+const MENU_EXTENSIONS: &str = "sakana-extensions";
 const MENU_SETTINGS: &str = "sakana-settings";
 const MENU_QUIT: &str = "sakana-quit";
 const SHORTCUT_TOGGLE_ID: &str = "sakana.toggle";
@@ -59,7 +62,7 @@ const EMBEDDED_APP_ICNS: &[u8] = include_bytes!("../../../macos/AppIcon.icns");
 #[derive(Clone, Copy)]
 enum HotkeyDispatch {
     ToggleLauncher,
-    OpenPrefix(&'static str),
+    OpenModule(&'static str),
 }
 
 fn hotkey_meta(setting_key: &str) -> Option<(&'static str, &'static str, HotkeyDispatch)> {
@@ -72,12 +75,12 @@ fn hotkey_meta(setting_key: &str) -> Option<(&'static str, &'static str, HotkeyD
         KEY_CLIPBOARD_HOTKEY => Some((
             SHORTCUT_CLIPBOARD_ID,
             SHORTCUT_CLIPBOARD_DESC,
-            HotkeyDispatch::OpenPrefix("c "),
+            HotkeyDispatch::OpenModule("clipboard"),
         )),
         KEY_FAVORITES_HOTKEY => Some((
             SHORTCUT_FAVORITES_ID,
             SHORTCUT_FAVORITES_DESC,
-            HotkeyDispatch::OpenPrefix("f "),
+            HotkeyDispatch::OpenModule("favorites"),
         )),
         _ => None,
     }
@@ -107,12 +110,7 @@ impl HotkeyBackend for RuneHotkeyBackend {
                 HotkeyDispatch::ToggleLauncher => {
                     s.dispatch_core_event(CoreEvent::Host(HostEvent::HotkeyPressed), tx);
                 }
-                HotkeyDispatch::OpenPrefix(prefix) => {
-                    s.dispatch_core_event(
-                        CoreEvent::Host(HostEvent::OpenWithInput(prefix.into())),
-                        tx,
-                    );
-                }
+                HotkeyDispatch::OpenModule(id) => s.open_module(id.into(), tx),
             })
             .map_err(|err| match err {
                 ShortcutError::Conflict => HotkeyBindError::Conflict,
@@ -330,7 +328,13 @@ fn collect_diagnostics(handles: &RuntimeHandles, force_fav_rescan: bool) -> Sett
         .into_iter()
         .map(|src| BrowserSourceInfo {
             browser_name: src.browser_name,
-            profile: src.profile,
+            profile: match src.state {
+                SourceScanState::Missing => format!("{} · 未找到书签文件", src.profile),
+                SourceScanState::Encrypted => {
+                    format!("{} · 已加密，请添加导出的 HTML", src.profile)
+                }
+                _ => src.profile,
+            },
             count: src.count,
             permission_denied: src.state == SourceScanState::PermissionDenied,
             parse_error: src.state == SourceScanState::ParseError,
@@ -364,8 +368,10 @@ fn install_tray(
     let menu = vec![
         TrayItem::action(MENU_SHOW, "打开 sakana"),
         TrayItem::Separator,
-        TrayItem::action(MENU_CLIPBOARD, "剪贴板历史 (c)"),
-        TrayItem::action(MENU_FAVORITES, "统一收藏夹 (f)"),
+        TrayItem::action(MENU_CLIPBOARD, "剪贴板历史"),
+        TrayItem::action(MENU_FAVORITES, "收藏夹"),
+        TrayItem::action(MENU_BOOKMARKS, "浏览器书签"),
+        TrayItem::action(MENU_EXTENSIONS, "扩展命令"),
         TrayItem::Separator,
         TrayItem::action(MENU_SETTINGS, "设置…"),
         TrayItem::action(MENU_QUIT, "退出 sakana"),
@@ -382,18 +388,12 @@ fn install_tray(
                 MENU_SHOW => h.update(|s, tx| {
                     s.dispatch_core_event(CoreEvent::Host(HostEvent::ShowRequested), tx);
                 }),
-                MENU_CLIPBOARD => h.update(|s, tx| {
-                    s.dispatch_core_event(
-                        CoreEvent::Host(HostEvent::OpenWithInput("c ".into())),
-                        tx,
-                    );
+                MENU_CLIPBOARD => h.update(|s, tx| s.open_module("clipboard".into(), tx)),
+                MENU_FAVORITES => h.update(|s, tx| s.open_module("favorites".into(), tx)),
+                MENU_BOOKMARKS => h.update(|s, tx| {
+                    s.open_module_with_query("favorites".into(), format!("{BOOKMARKS} "), tx)
                 }),
-                MENU_FAVORITES => h.update(|s, tx| {
-                    s.dispatch_core_event(
-                        CoreEvent::Host(HostEvent::OpenWithInput("f ".into())),
-                        tx,
-                    );
-                }),
+                MENU_EXTENSIONS => h.update(|s, tx| s.open_module("ext".into(), tx)),
                 MENU_SETTINGS => {
                     open_settings(SettingsWindowMode::Settings);
                 }
@@ -514,7 +514,16 @@ fn try_handle_cli_args(args: &[String]) -> Option<ExitCode> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         malloc::ensure_malloc_large_cache_disabled(true);
         println!(
-            "sakana {} — macOS 轻量 Rune 启动器（应用 / 剪贴板 / 统一收藏夹）",
+            concat!(
+                "sakana {} — macOS 启动器\n\n",
+                "使用 sakana [选项]\n",
+                "  -h, --help              显示帮助\n",
+                "  -V, --version           显示版本\n",
+                "  --verify-state-graph    检查状态图\n",
+                "  --verify-macos-bridge   检查原生桥接\n\n",
+                "默认按 ⌥ Space 唤起，输入应用名、拼音、网址或算式。\n",
+                "输入 c、f 或 x 再按空格进入剪贴板、收藏夹或扩展。按 Tab 查看动作。"
+            ),
             env!("CARGO_PKG_VERSION")
         );
         return Some(ExitCode::SUCCESS);
@@ -584,6 +593,7 @@ fn build_runtime_core<B: HotkeyBackend + Send + Sync + 'static>(
             apply_module_hotkey: Some(Box::new(apply_module_hotkey)),
             apply_start_on_boot: Some(Box::new(apply_start_on_boot)),
             open_path: Some(Box::new(open_path)),
+            fullscreen_probe: Some(Box::new(sakana_macos::process::frontmost_is_fullscreen)),
             ..CoreConfig::default()
         },
         registry,
@@ -607,7 +617,9 @@ fn execute_settings_action(
 ) -> Result<(SettingsRefreshPayload, bool), String> {
     let mut force_fav = false;
     let mut should_open_launcher = false;
-    let notice = match action {
+    let report_bookmarks = matches!(&action, SettingsAction::RescanFavorites)
+        || matches!(&action, SettingsAction::ApplySettingText {key, ..} if key == KEY_EXTRA_DIRS);
+    let mut notice = match action {
         SettingsAction::ApplySetting { key, value } => {
             core.apply_setting(&key, value)?;
             if key == KEY_AUTO_UPDATE_CHECK {
@@ -620,7 +632,7 @@ fn execute_settings_action(
             if key == KEY_AUTO_UPDATE_CHECK {
                 updater::configure(core.auto_update_check());
             }
-            if key == "module.favorites.extra_dirs" {
+            if key == KEY_EXTRA_DIRS {
                 force_fav = true;
             }
             Some("设置已保存并生效".to_string())
@@ -651,7 +663,7 @@ fn execute_settings_action(
         }
         SettingsAction::RescanFavorites => {
             force_fav = true;
-            Some("浏览器书签与收藏夹已重新扫描".to_string())
+            None
         }
         SettingsAction::ClearClipboardNonFavorites => {
             let removed = handles.clipboard.clear_non_favorites()?;
@@ -729,6 +741,17 @@ fn execute_settings_action(
     };
     let model = core.settings_snapshot();
     let diagnostics = collect_diagnostics(handles, force_fav);
+    if force_fav {
+        core.refresh_module_results(&"favorites".into());
+    }
+    if report_bookmarks {
+        let n = diagnostics.browser_bookmark_count;
+        notice = Some(if n == 0 {
+            "没有读到可用的网页书签。请检查下方来源，或添加浏览器导出的 HTML。".into()
+        } else {
+            format!("已读取 {n} 条书签。可从菜单栏打开「浏览器书签」。")
+        });
+    }
     Ok((
         SettingsRefreshPayload {
             model,
@@ -1137,11 +1160,11 @@ mod tests {
 
         let (cid, _, cdisp) = hotkey_meta(KEY_CLIPBOARD_HOTKEY).expect("clip hotkey");
         assert_eq!(cid, SHORTCUT_CLIPBOARD_ID);
-        assert!(matches!(cdisp, HotkeyDispatch::OpenPrefix("c ")));
+        assert!(matches!(cdisp, HotkeyDispatch::OpenModule("clipboard")));
 
         let (fid, _, fdisp) = hotkey_meta(KEY_FAVORITES_HOTKEY).expect("fav hotkey");
         assert_eq!(fid, SHORTCUT_FAVORITES_ID);
-        assert!(matches!(fdisp, HotkeyDispatch::OpenPrefix("f ")));
+        assert!(matches!(fdisp, HotkeyDispatch::OpenModule("favorites")));
 
         assert!(hotkey_meta("module.unknown.hotkey").is_none());
 
@@ -1302,11 +1325,132 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_filter_reaches_macos_account_bookmarks_beyond_the_result_limit() {
+        struct Inline;
+        impl TaskSpawner for Inline {
+            fn spawn(&self, task: BoxFuture<'static, ()>) {
+                futures::executor::block_on(task);
+            }
+        }
+        let dir = unique_temp_dir("bookmark-filter");
+        let home = dir.join("home");
+        let profile = home.join("Library/Application Support/Google/Chrome/Profile 3");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("AccountBookmarks"),
+            r#"{"roots":{"bookmark_bar":{
+            "type":"folder","children":[{"type":"folder","name":"技术文档","children":[
+            {"type":"url","name":"Rust 指南","url":"https://doc.rust-lang.org/book/"}
+        ]}]}}}"#,
+        )
+        .unwrap();
+        let mut registry = ModuleRegistry::new();
+        registry
+            .register(Box::new(AppModule::with_roots(vec![dir.join("Apps")])))
+            .unwrap();
+        let favorites = FavoritesModule::with_home(home);
+        let handle = favorites.handle();
+        registry.register(Box::new(favorites)).unwrap();
+        let mut core = Core::new(
+            CoreConfig {
+                storage_root: dir.clone(),
+                result_limit: 5,
+                ..CoreConfig::default()
+            },
+            registry,
+            Arc::new(Inline),
+        )
+        .unwrap();
+        let mut rx = core.take_event_receiver();
+        for i in 0..6 {
+            favorites_store::upsert_custom(
+                &handle.fav_dir(),
+                CustomFavorite {
+                    title: format!("自定义 {i}"),
+                    kind: FavoriteKind::Url,
+                    target: format!("https://test.example/{i}"),
+                    alias: None,
+                    browser: None,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(handle.scan_report().browser_bookmark_count, 1);
+        core.open_module("favorites".into());
+        while let Ok(event) = rx.try_recv() {
+            core.handle_event(event);
+        }
+        let mut state = LauncherState::new(core);
+        state.refresh_snapshot();
+        assert_eq!(state.rows.len(), 5);
+        assert!(state.rows.iter().all(|r| r.title.starts_with("自定义")));
+        let mut rt = rune::Runtime::new(
+            state,
+            launcher_view,
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            rune::Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.click("filter-@bm");
+        rt.update(|s, tx| {
+            while let Ok(event) = rx.try_recv() {
+                s.dispatch_core_event(event, tx);
+            }
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.rows.len(), 1);
+        let row = &rt.state.rows[0];
+        assert_eq!(row.title.as_ref(), "Rust 指南");
+        assert!(row.subtitle.as_deref().unwrap().contains("技术文档"));
+        assert_eq!(row.badges[0].text.as_ref(), "Chrome");
+        assert!(rt.find("result-row-0").is_some());
+        // 设置中重扫时，旧查询的回执不能把已经移除的书签带回来。
+        rt.update(|s, tx| {
+            s.core.refresh_module_results(&"favorites".into());
+            std::fs::remove_file(profile.join("AccountBookmarks")).unwrap();
+            assert_eq!(handle.force_rescan().browser_bookmark_count, 0);
+            s.core.refresh_module_results(&"favorites".into());
+            assert!(!s.core.handle_event(rx.try_recv().unwrap()));
+            s.dispatch_core_event(rx.try_recv().unwrap(), tx);
+        });
+        rt.frame(0.1);
+        assert!(rt.state.rows.is_empty());
+        assert!(rt.find("results-empty").is_some());
+        let issues = sakana_ui::layout_audit::layout_violations(
+            &rt.elements(),
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn runtime_core_and_settings_actions_execute_end_to_end() {
         let dir = unique_temp_dir("settings");
         let hotkey_ctrl = Arc::new(HotkeyController::<StubHotkeyBackend>::new());
         hotkey_ctrl.attach_backend(StubHotkeyBackend::new());
         let (mut core, handles) = build_runtime_core(dir.clone(), Arc::clone(&hotkey_ctrl));
+
+        let model = core.settings_snapshot();
+        for (key, path) in [
+            ("module.ext.dir", dir.join("extensions")),
+            (
+                "module.favorites.custom_file",
+                handles.favorites.custom_file_path(),
+            ),
+        ] {
+            assert!(path.exists());
+            assert_eq!(
+                model
+                    .rows
+                    .iter()
+                    .find(|row| row.key.as_ref() == key)
+                    .unwrap()
+                    .value,
+                SettingValue::Path(path)
+            );
+        }
 
         let initial_hk = core.hotkey();
         let slots = initial_hotkey_slots(

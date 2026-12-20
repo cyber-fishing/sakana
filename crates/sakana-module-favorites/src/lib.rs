@@ -23,6 +23,27 @@ use std::time::{Duration, Instant, SystemTime};
 pub const KEY_FAVORITES_HOTKEY: &str = "module.favorites.hotkey";
 pub const KEY_EXTRA_DIRS: &str = "module.favorites.extra_dirs";
 
+pub const BOOKMARKS: &str = "@bm";
+const PINNED: &str = "@pinned";
+const CUSTOM: &str = "@custom";
+const FILTERS: &[QueryFilter] = &[
+    QueryFilter {
+        label: "浏览器书签",
+        token: BOOKMARKS,
+        aliases: &["@bookmarks", "@书签"],
+    },
+    QueryFilter {
+        label: "置顶",
+        token: PINNED,
+        aliases: &["@pin"],
+    },
+    QueryFilter {
+        label: "自定义",
+        token: CUSTOM,
+        aliases: &[],
+    },
+];
+
 const ACTION_SECONDARY: ActionId = ActionId(1);
 const ACTION_UNPIN: ActionId = ActionId(2);
 const ACTION_EDIT_ALIAS: ActionId = ActionId(3);
@@ -95,7 +116,6 @@ impl FavoritesHandle {
 
 #[derive(Clone, Debug)]
 struct FavoriteEntry {
-    id: u64,
     item_key: String,
     pinned_id: Option<String>,
     source: FavSource,
@@ -114,6 +134,16 @@ struct FavoriteEntry {
     folder_py_init: String,
     pinyin_full: String,
     pinyin_initials: String,
+}
+
+impl FavoriteEntry {
+    // 排序、筛选或重扫都会改变下标。使用同一个持久化键识别原条目。
+    fn item(self: &Arc<Self>, score: i32) -> ModuleItem {
+        let id = self.item_key.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+        ModuleItem::new(ItemId(id), Arc::clone(self)).with_score(score)
+    }
 }
 
 #[derive(Default)]
@@ -171,14 +201,12 @@ impl CacheSnapshot {
         }
 
         let mut list: Vec<Arc<FavoriteEntry>> = Vec::new();
-        let mut next_id = 1u64;
 
         // 1. 剪贴板置顶收藏项
         let pinned_items = favorites_store::load_pinned(&self.fav_dir);
         self.pinned_count = pinned_items.len();
         for pin in pinned_items {
-            list.push(Arc::new(entry_from_pinned(next_id, pin)));
-            next_id += 1;
+            list.push(Arc::new(entry_from_pinned(pin)));
         }
 
         // 2. 用户自定义快捷收藏（favorites/custom.toml）
@@ -194,7 +222,6 @@ impl CacheSnapshot {
             let (py_full, py_init) = pinyin_index::keys(&custom.title);
             let item_key = format!("custom:{}:{expanded}", custom.title);
             list.push(Arc::new(FavoriteEntry {
-                id: next_id,
                 item_key,
                 pinned_id: None,
                 source: FavSource::Custom,
@@ -218,7 +245,6 @@ impl CacheSnapshot {
                 pinyin_full: py_full,
                 pinyin_initials: py_init,
             }));
-            next_id += 1;
         }
 
         // 3. 浏览器书签（Chrome 全渠道与多 Profile + 其余主流浏览器 + 额外目录）
@@ -245,7 +271,6 @@ impl CacheSnapshot {
                 let item_key = format!("bm:{}:{}", bm.browser_name, bm.url);
                 let browser_label: Arc<str> = Arc::from(bm.browser_name.as_str());
                 list.push(Arc::new(FavoriteEntry {
-                    id: next_id,
                     item_key,
                     pinned_id: None,
                     source: FavSource::Browser(browser_label),
@@ -256,7 +281,7 @@ impl CacheSnapshot {
                     file_paths: Vec::new(),
                     image_path: None,
                     image_dims: None,
-                    browser_app: Some(bm.browser_app),
+                    browser_app: (!bm.browser_app.is_empty()).then_some(bm.browser_app),
                     alias: None,
                     domain,
                     folder_path: bm.folder_path,
@@ -265,7 +290,6 @@ impl CacheSnapshot {
                     pinyin_full: py_full,
                     pinyin_initials: py_init,
                 }));
-                next_id += 1;
             }
         } else {
             self.browser_fp.clear();
@@ -292,7 +316,7 @@ fn parse_extra_dirs(raw: &str, home: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
-fn entry_from_pinned(id: u64, pin: PinnedFavorite) -> FavoriteEntry {
+fn entry_from_pinned(pin: PinnedFavorite) -> FavoriteEntry {
     let (py_full, py_init) = pinyin_index::keys(&pin.title);
     let domain = if pin.kind == FavoriteKind::Url {
         url::extract_domain(&pin.content)
@@ -316,7 +340,6 @@ fn entry_from_pinned(id: u64, pin: PinnedFavorite) -> FavoriteEntry {
         }
     };
     FavoriteEntry {
-        id,
         item_key: format!("pin:{}", pin.id),
         pinned_id: Some(pin.id),
         source: FavSource::Pinned,
@@ -400,11 +423,17 @@ fn search_favorites(
     query: &str,
     limit: usize,
 ) -> Vec<ModuleItem> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    // 先按来源筛选，再计算分数和结果上限。即使置顶项占满整页也能看到书签。
+    let (source, terms) = QueryFilter::split(FILTERS, query);
+    let entries = entries.iter().filter(|e| match source {
+        Some(BOOKMARKS) => matches!(e.source, FavSource::Browser(_)),
+        Some(PINNED) => e.source == FavSource::Pinned,
+        Some(CUSTOM) => e.source == FavSource::Custom,
+        _ => true,
+    });
+    if terms.is_empty() {
         // 空输入优先展示：置顶收藏 & 自定义收藏 > 高频使用书签
         let mut ranked: Vec<(i32, &Arc<FavoriteEntry>)> = entries
-            .iter()
             .map(|e| {
                 let tier = match e.source {
                     FavSource::Pinned => 200,
@@ -414,19 +443,18 @@ fn search_favorites(
                 (tier + usage_bonus(usage, &e.item_key), e)
             })
             .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        ranked.sort_by_key(|item| std::cmp::Reverse(item.0));
         ranked.truncate(limit);
-        return ranked
-            .into_iter()
-            .map(|(score, e)| ModuleItem::new(ItemId(e.id), Arc::clone(e)).with_score(score))
-            .collect();
+        return ranked.into_iter().map(|(score, e)| e.item(score)).collect();
     }
 
-    let q_lower = trimmed.to_lowercase();
+    let q_lower = terms.to_lowercase();
     let mut scored: Vec<(i32, &Arc<FavoriteEntry>)> = entries
-        .iter()
         .filter_map(|e| {
             let mut keys: Vec<&str> = vec![&e.title];
+            if let FavSource::Browser(name) = &e.source {
+                keys.push(name);
+            }
             if !e.pinyin_full.is_empty() {
                 keys.push(&e.pinyin_full);
             }
@@ -463,12 +491,9 @@ fn search_favorites(
             Some((base + pin_boost + usage_bonus(usage, &e.item_key), e))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored.sort_by_key(|item| std::cmp::Reverse(item.0));
     scored.truncate(limit);
-    scored
-        .into_iter()
-        .map(|(score, e)| ModuleItem::new(ItemId(e.id), Arc::clone(e)).with_score(score))
-        .collect()
+    scored.into_iter().map(|(score, e)| e.item(score)).collect()
 }
 
 impl Module for FavoritesModule {
@@ -515,7 +540,7 @@ impl Module for FavoritesModule {
             SettingSpec {
                 key: SettingKey(Arc::from(KEY_FAVORITES_HOTKEY)),
                 label: "收藏夹 · 全局直达热键".into(),
-                description: Some("一键直接打开统一收藏夹与 Chrome 书签".into()),
+                description: Some("从任意应用直接搜索收藏和浏览器书签。".into()),
                 kind: SettingKind::Hotkey,
                 default: SettingValue::Hotkey(
                     "alt+shift+f"
@@ -528,7 +553,7 @@ impl Module for FavoritesModule {
                 key: SettingKey(Arc::from("module.favorites.custom_file")),
                 label: "收藏夹 · 自定义收藏文件".into(),
                 description: Some(
-                    "回车在默认编辑器中打开 `favorites/custom.toml`，保存即生效".into(),
+                    "在默认编辑器中修改 custom.toml，保存后生效。".into(),
                 ),
                 kind: SettingKind::Path,
                 default: SettingValue::Path(custom_file),
@@ -536,9 +561,9 @@ impl Module for FavoritesModule {
             },
             SettingSpec {
                 key: SettingKey(Arc::from(KEY_EXTRA_DIRS)),
-                label: "收藏夹 · 额外浏览器书签目录".into(),
+                label: "额外书签来源".into(),
                 description: Some(
-                    "冒号分隔的额外目录或 Bookmarks 文件路径（如自定义 Chrome Profile 位置），留空自动扫描常见浏览器"
+                    "可添加配置目录、书签文件或导出的 HTML。多个路径用冒号分隔。移除路径可停止读取。"
                         .into(),
                 ),
                 kind: SettingKind::String,
@@ -567,6 +592,10 @@ impl Module for FavoritesModule {
 impl LauncherModule for FavoritesModule {
     fn launcher_descriptor(&self) -> LauncherDescriptor {
         LauncherDescriptor::triggered("f", &["b"]).with_global_search()
+    }
+
+    fn query_filters(&self) -> &'static [QueryFilter] {
+        FILTERS
     }
 
     fn query(&mut self, ctx: QueryContext) -> QueryFuture {
@@ -698,7 +727,7 @@ impl LauncherModule for FavoritesModule {
                 },
             ],
             FavoriteKind::Snippet | FavoriteKind::Image | FavoriteKind::Files => vec![
-                ActionDescriptor::primary("粘贴到当前应用"),
+                ActionDescriptor::primary("粘贴到上个应用"),
                 ActionDescriptor {
                     id: ACTION_SECONDARY,
                     label: "仅复制到剪贴板".into(),
@@ -939,6 +968,22 @@ alias = "doc"
         }))
         .unwrap();
         assert_eq!(all.items.len(), 3);
+        // 混排只显示一个置顶项时，仍能直接找到浏览器书签。切换来源不改变条目 ID。
+        for (query, index) in [
+            ("", 0),
+            ("@pinned", 0),
+            ("@custom", 1),
+            ("@bm", 2),
+            ("@书签 Chrome cyber", 2),
+        ] {
+            let result = futures::executor::block_on(module.query(QueryContext {
+                query: query.into(),
+                result_limit: 1,
+            }))
+            .unwrap();
+            assert_eq!(result.items.len(), 1);
+            assert_eq!(result.items[0].id(), all.items[index].id(), "{query}");
+        }
 
         // 按别名搜索置顶片段并支持行内修改别名
         let mail = futures::executor::block_on(module.query(QueryContext {

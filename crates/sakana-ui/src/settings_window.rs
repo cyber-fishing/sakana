@@ -6,12 +6,13 @@
 //!   （`SettingsActionHandler`）与宿主通信；
 //! - 全界面 100% 支持鼠标点击与键盘操作，并可完全在 Rune 无头 `Runtime` 中进行几何与交互审计。
 
+use crate::icons;
 use crate::state::{is_modifier_physical_key, key_event_to_hotkey, physical_key_to_hotkey};
 use crate::theme::{Palette, format_hotkey_display};
 use rune::tok::TextStyle;
 use rune::{
     Color, Cx, El, Key, KeyEvent, PhysicalInput, PhysicalKeyCode, ScrollSpec, TextEdit, Tx, col,
-    el, row, spacer, text, text_input,
+    el, icon, row, spacer, text, text_input,
 };
 use sakana_core::{
     KEY_AUTO_UPDATE_CHECK, KEY_DND_MODE, KEY_FORCE_ENGLISH, KEY_HIDE_ON_FOCUS_LOSS, KEY_HOTKEY,
@@ -24,6 +25,8 @@ use std::rc::Rc;
 pub const SETTINGS_WINDOW_WIDTH: f32 = 860.0;
 pub const SETTINGS_WINDOW_HEIGHT: f32 = 600.0;
 pub const SETTINGS_TITLEBAR_HEIGHT: f32 = 48.0;
+
+const BOOKMARK_PATHS_KEY: &str = "module.favorites.extra_dirs";
 
 const FONT_HERO: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
 const FONT_HEADER_TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
@@ -72,6 +75,7 @@ impl SettingsTab {
         }
     }
 
+    /// 纯文本环境下的简写图标。
     pub fn glyph(self) -> &'static str {
         match self {
             Self::General => "⚙",
@@ -82,13 +86,23 @@ impl SettingsTab {
         }
     }
 
+    fn icon(self) -> &'static rune::Icon {
+        match self {
+            Self::General => &icons::SLIDERS,
+            Self::Apps => &icons::APPS,
+            Self::Clipboard => &icons::CLIP,
+            Self::Favorites => &icons::STAR,
+            Self::Extensions => &icons::COMMAND,
+        }
+    }
+
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "全局热键、搜索响应、输入法行为与 macOS 隐私授权",
-            Self::Apps => "应用扫描目录、拼音检索与索引刷新",
-            Self::Clipboard => "长时间多模态历史存储与自动粘贴策略",
-            Self::Favorites => "Chrome 与主流浏览器书签、自定义快捷项及置顶片段",
-            Self::Extensions => "克制的零常驻 TOML 声明式扩展",
+            Self::General => "快捷键、输入法、权限与更新",
+            Self::Apps => "应用目录与搜索索引",
+            Self::Clipboard => "粘贴方式、隐私与保留时间",
+            Self::Favorites => "常用链接、路径、片段与浏览器书签",
+            Self::Extensions => "链接模板、文本片段与脚本",
         }
     }
 }
@@ -291,7 +305,13 @@ enum FavInputField {
     Alias,
 }
 
+enum PendingDelete {
+    History,
+    Favorite { title: String, target: String },
+}
+
 pub struct SettingsWindowState {
+    pending_delete: Option<PendingDelete>,
     pub mode: SettingsWindowMode,
     pub active_tab: SettingsTab,
     pub model: SettingsModel,
@@ -322,6 +342,7 @@ impl SettingsWindowState {
         Self {
             mode,
             active_tab: SettingsTab::General,
+            pending_delete: None,
             model,
             diagnostics,
             capturing_hotkey_key: None,
@@ -439,7 +460,8 @@ impl SettingsWindowState {
         mode: Option<SettingsWindowMode>,
     ) {
         self.action_seq = self.action_seq.saturating_add(1);
-        self.exit_hotkey_capture(false);
+        self.pending_delete = None;
+        self.exit_hotkey_capture(true);
         self.clear_fav_input_focus();
         self.pending_submission = None;
         self.model = model;
@@ -473,7 +495,8 @@ impl SettingsWindowState {
 
     pub fn select_tab(&mut self, tab: SettingsTab) {
         self.active_tab = tab;
-        self.exit_hotkey_capture(false);
+        self.pending_delete = None;
+        self.exit_hotkey_capture(true);
         self.clear_fav_input_focus();
         self.editing_setting = None;
         self.pending_submission = None;
@@ -482,7 +505,8 @@ impl SettingsWindowState {
 
     pub fn set_step(&mut self, step: OnboardingStep) {
         self.mode = SettingsWindowMode::Onboarding(step);
-        self.exit_hotkey_capture(false);
+        self.pending_delete = None;
+        self.exit_hotkey_capture(true);
         self.clear_fav_input_focus();
         self.editing_setting = None;
         self.pending_submission = None;
@@ -499,6 +523,7 @@ impl SettingsWindowState {
     }
 
     pub fn on_window_closed(&mut self, tx: &mut Tx) {
+        self.pending_delete = None;
         self.exit_hotkey_capture(true);
         self.clear_fav_input_focus();
         self.hotkey_swallow_key = None;
@@ -508,6 +533,7 @@ impl SettingsWindowState {
     }
 
     pub fn on_window_focus_lost(&mut self, tx: &mut Tx) {
+        self.pending_delete = None;
         if self.capturing_hotkey_key.is_some() {
             self.exit_hotkey_capture(true);
             self.hotkey_swallow_key = None;
@@ -547,6 +573,59 @@ impl SettingsWindowState {
         self.editing_setting = None;
         self.pending_submission = None;
         tx.blur();
+    }
+
+    fn choose_bookmark_source(&mut self, tx: &mut Tx) {
+        if self.editing_setting.is_some() || self.pending_submission.is_some() {
+            self.error = Some("请先完成正在编辑的设置".into());
+            return;
+        }
+        self.exit_hotkey_capture(true);
+        let ticket = self.action_seq;
+        let options = rune::FileDialogOptions {
+            title: "添加浏览器书签来源".into(),
+            ..Default::default()
+        }
+        .allow_directories(true)
+        .add_to_recent(false)
+        .message("选择浏览器的用户配置目录、书签文件或导出的书签 HTML。")
+        .confirm_label("添加来源");
+        tx.open_file(options, move |s: &mut Self, result, _| {
+            if s.action_seq != ticket {
+                return;
+            }
+            let path = match result {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(_) => {
+                    s.error =
+                        Some("无法打开文件选择器，请在下方的「额外书签来源」中填写路径".into());
+                    return;
+                }
+            };
+            let Some(path) = path.to_str().filter(|p| !p.contains(':') && p.trim() == *p) else {
+                s.error = Some("请选择不含冒号或首尾空格的路径".into());
+                return;
+            };
+            let Some(SettingValue::String(current)) =
+                s.find_row(BOOKMARK_PATHS_KEY).map(|r| &r.value)
+            else {
+                return;
+            };
+            if current.split(':').any(|p| p.trim() == path) {
+                let _ = s.dispatch(SettingsAction::RescanFavorites);
+                return;
+            }
+            let text = if current.trim().is_empty() {
+                path.to_owned()
+            } else {
+                format!("{current}:{path}")
+            };
+            let _ = s.dispatch(SettingsAction::ApplySettingText {
+                key: BOOKMARK_PATHS_KEY.into(),
+                text,
+            });
+        });
     }
 
     pub fn commit_inline_edit(&mut self, tx: &mut Tx) {
@@ -598,6 +677,7 @@ impl SettingsWindowState {
         self.fav_title.focused = true;
         self.fav_target = TextEdit::new(&item.target);
         self.fav_alias = TextEdit::new(item.alias.as_deref().unwrap_or(""));
+        tx.scroll_into_view("sw-fav-form");
         tx.focus_when_shown("sw-fav-title", false);
     }
 
@@ -616,7 +696,7 @@ impl SettingsWindowState {
         let target = self.fav_target.text.trim().to_string();
         let alias = self.fav_alias.text.trim().to_string();
         if title.is_empty() || target.is_empty() {
-            self.error = Some("请填写收藏标题与目标内容".into());
+            self.error = Some("请填写标题和收藏内容".into());
             return;
         }
         let draft = CustomFavoriteDraft {
@@ -788,6 +868,24 @@ impl SettingsWindowState {
         }
     }
 
+    fn request_delete(&mut self, target: PendingDelete, tx: &mut Tx) {
+        self.exit_hotkey_capture(true);
+        self.clear_fav_input_focus();
+        self.pending_delete = Some(target);
+        tx.blur();
+    }
+
+    fn confirm_delete(&mut self) {
+        let action = match self.pending_delete.take() {
+            Some(PendingDelete::History) => SettingsAction::ClearClipboardNonFavorites,
+            Some(PendingDelete::Favorite { title, target }) => {
+                SettingsAction::RemoveCustomFavorite { title, target }
+            }
+            None => return,
+        };
+        let _ = self.dispatch(action);
+    }
+
     fn submit_fav_from_input(&mut self, tx: &mut Tx) {
         self.submit_custom_favorite();
         if self.error.is_none() && self.pending_submission.is_none() {
@@ -797,6 +895,19 @@ impl SettingsWindowState {
 
     fn handle_fav_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         match ev.key {
+            Key::Tab => {
+                let next = match (
+                    self.fav_title.focused,
+                    self.fav_alias.focused,
+                    ev.mods.shift,
+                ) {
+                    (true, _, false) | (false, false, true) => FavInputField::Alias,
+                    (true, _, true) | (_, true, false) => FavInputField::Target,
+                    _ => FavInputField::Title,
+                };
+                self.focus_fav_field(next, tx);
+                true
+            }
             Key::Escape => {
                 if self.editing_custom_favorite.is_some() {
                     self.cancel_edit_custom_favorite();
@@ -815,6 +926,17 @@ impl SettingsWindowState {
     }
 
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.pending_delete.is_some() {
+            if ev.key == Key::Escape {
+                self.pending_delete = None;
+                return true;
+            }
+            // 回车不能误确认不可撤销的删除，保留标准按钮的 Tab / 空格操作。
+            return ev.key == Key::Enter;
+        }
+        if self.has_fav_input_focus() && ev.key == Key::Tab {
+            return self.handle_fav_input_key(ev, tx);
+        }
         if let Some(target_key) = self.capturing_hotkey_key.clone() {
             if ev.key == Key::Escape {
                 self.exit_hotkey_capture(true);
@@ -860,6 +982,25 @@ impl SettingsWindowState {
                 return true;
             }
             return false;
+        }
+
+        if matches!(self.mode, SettingsWindowMode::Settings)
+            && !self.has_fav_input_focus()
+            && (ev.mods.cmd || ev.mods.logo)
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && !ev.mods.ctrl
+        {
+            let digit = match &ev.key {
+                Key::Command(ch) => Some(*ch),
+                Key::Text(t) if t.len() == 1 => t.chars().next(),
+                _ => None,
+            };
+            if let Some(ch @ '1'..='5') = digit {
+                self.select_tab(SettingsTab::ALL[ch as usize - '1' as usize]);
+                tx.blur();
+                return true;
+            }
         }
 
         // Cmd+W 关闭设置窗口（不退出后台驻留的 sakana）
@@ -916,13 +1057,15 @@ fn chrome_metrics(s: &SettingsWindowState, cx: &Cx<SettingsWindowState>) -> Wind
 }
 
 pub fn settings_window_view(s: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
+    cx.press_cursor(rune::Cursor::Pointer);
     let p = Palette::for_mode(cx.system_dark());
     let chrome = chrome_metrics(s, cx);
     let body = match s.mode {
         SettingsWindowMode::Settings => dual_pane_settings_view(s, &p, &chrome),
         SettingsWindowMode::Onboarding(step) => onboarding_wizard_view(s, step, &p, &chrome),
     };
-    el().key("sw-root")
+    let mut root = el()
+        .key("sw-root")
         .w_full()
         .h_full()
         .fill(p.window_bg)
@@ -932,7 +1075,88 @@ pub fn settings_window_view(s: &SettingsWindowState, cx: &mut Cx<SettingsWindowS
                 st.handle_physical_input(ev, tx)
             },
         )
-        .child(body)
+        .child(if s.pending_delete.is_some() {
+            body.inert()
+        } else {
+            body
+        });
+    if let Some(target) = &s.pending_delete {
+        root = root.child(delete_confirmation(s, target, &p));
+    }
+    root
+}
+
+fn delete_confirmation(s: &SettingsWindowState, target: &PendingDelete, p: &Palette) -> El {
+    let (title, detail, verb) = match target {
+        PendingDelete::History => (
+            "清空未收藏的剪贴板记录？",
+            format!(
+                "当前有 {} 条未收藏记录。清空后无法恢复，已收藏的记录会保留。",
+                s.diagnostics
+                    .clipboard_total
+                    .saturating_sub(s.diagnostics.clipboard_favorites)
+            ),
+            "确认清空",
+        ),
+        PendingDelete::Favorite { title, .. } => (
+            "删除这条收藏？",
+            format!("「{title}」将从自定义收藏中移除。此操作无法撤销。"),
+            "确认删除",
+        ),
+    };
+    let card = col()
+        .key("sw-confirm-dialog")
+        .a11y_modal()
+        .role("dialog")
+        .label(title)
+        .w(360.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(14.0)
+        .fill(p.card_bg)
+        .border(1.0, p.border_strong)
+        .shadow(10.0, 30.0, Color::BLACK.alpha(0.20))
+        .on_press(|_: &mut SettingsWindowState| {})
+        .child(text(title).font(FONT_HEADER_TITLE).color(p.text))
+        .child(
+            text(detail)
+                .font(FONT_BODY)
+                .color(p.text_secondary)
+                .wrap()
+                .max_lines(4),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(spacer())
+                .child(subtle_button(
+                    "sw-confirm-cancel",
+                    "取消  Esc",
+                    p,
+                    |st, _| st.pending_delete = None,
+                ))
+                .child(
+                    row()
+                        .key("sw-confirm-delete")
+                        .role("button")
+                        .label(verb)
+                        .h(30.0)
+                        .px(13.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(p.error_bg)
+                        .border(1.0, p.error_bg)
+                        .hover_border(p.error_text)
+                        .child(text(verb).font(FONT_LABEL).color(p.error_text))
+                        .on_press(|st: &mut SettingsWindowState| st.confirm_delete()),
+                ),
+        );
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color::BLACK.alpha(if p.dark { 0.46 } else { 0.20 }))
+        .on_press(|st: &mut SettingsWindowState| st.pending_delete = None)
+        .child(card)
 }
 
 // =========================================================================
@@ -949,7 +1173,7 @@ fn dual_pane_settings_view(
         + s.diagnostics.pinned_count;
 
     let mut nav = col().key("sw-sidebar-nav").gap(3.0);
-    for tab in SettingsTab::ALL {
+    for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
         let active = s.active_tab == tab;
         let badge = match tab {
             SettingsTab::Apps => Some(s.diagnostics.app_count.to_string()),
@@ -959,6 +1183,9 @@ fn dual_pane_settings_view(
         };
         let mut item = row()
             .key(format!("sw-tab-{}", tab.id()))
+            .a11y_selected(active)
+            .role("button")
+            .label(format!("{} ⌘{}", tab.label(), idx + 1))
             .h(34.0)
             .px(10.0)
             .gap(8.0)
@@ -977,14 +1204,11 @@ fn dual_pane_settings_view(
             .on_press(move |st: &mut SettingsWindowState, _tx: &mut Tx| {
                 st.select_tab(tab);
             })
-            .child(
-                el().w(18.0).center().shrink_by(0.0).child(
-                    text(tab.glyph())
-                        .font(FONT_LABEL)
-                        .color(if active { p.accent } else { p.text_secondary })
-                        .single_line(),
-                ),
-            )
+            .child(icon(tab.icon(), 17.0).shrink_by(0.0).color(if active {
+                p.accent_ink
+            } else {
+                p.text_secondary
+            }))
             .child(
                 text(tab.label())
                     .font(FONT_LABEL)
@@ -996,12 +1220,32 @@ fn dual_pane_settings_view(
             item = item.child(badge_pill(
                 &count,
                 if active { p.accent_soft } else { p.badge_bg },
-                if active { p.accent } else { p.text_secondary },
+                if active {
+                    p.accent_ink
+                } else {
+                    p.text_secondary
+                },
             ));
         }
         nav = nav.child(item);
     }
 
+    let footer = col()
+        .gap(10.0)
+        .child(
+            row()
+                .center()
+                .child(text("⌘1 – ⌘5 切换页面").font(FONT_META).color(p.text_muted)),
+        )
+        .child(
+            subtle_button(
+                "sw-reopen-onboarding",
+                "查看使用引导",
+                p,
+                |st, _tx| st.start_onboarding(),
+            )
+            .w_full(),
+        );
     let brand = row()
         .key("sw-sidebar-brand")
         .gap(8.0)
@@ -1035,15 +1279,7 @@ fn dual_pane_settings_view(
                     .child(brand.px(6.0))
                     .child(nav)
                     .child(spacer())
-                    .child(
-                        subtle_button(
-                            "sw-reopen-onboarding",
-                            "重新运行引导向导",
-                            p,
-                            |st, _tx| st.start_onboarding(),
-                        )
-                        .w_full(),
-                    ),
+                    .child(footer),
             );
     } else {
         // 全屏或无左侧交通灯平台：品牌与右侧标题栏同高对齐
@@ -1069,15 +1305,7 @@ fn dual_pane_settings_view(
                     .gap(12.0)
                     .child(nav)
                     .child(spacer())
-                    .child(
-                        subtle_button(
-                            "sw-reopen-onboarding",
-                            "重新运行引导向导",
-                            p,
-                            |st, _tx| st.start_onboarding(),
-                        )
-                        .w_full(),
-                    ),
+                    .child(footer),
             );
     }
 
@@ -1138,7 +1366,7 @@ fn dual_pane_settings_view(
     }
     right = right.child(
         col()
-            .key("sw-scroll-body")
+            .key(format!("sw-scroll-{}", s.active_tab.id()))
             .grow(1.0)
             .min_h(0.0)
             .px(24.0)
@@ -1193,8 +1421,8 @@ fn tab_general_view(s: &SettingsWindowState, p: &Palette) -> El {
     col()
         .key("sw-pane-general")
         .gap(12.0)
+        .child(grouped_section_card("启动与快捷键", core_rows, p))
         .child(permissions_card(s, p))
-        .child(grouped_section_card("快捷键与启动器行为", core_rows, p))
         .child(grouped_section_card("搜索与结果", search_rows, p))
         .child(grouped_section_card("软件更新", update_rows, p))
         .child(grouped_section_card("诊断与日志", diag_rows, p))
@@ -1220,7 +1448,7 @@ fn update_action_row(p: &Palette) -> El {
                         .truncate_middle(),
                 )
                 .child(
-                    text("检查更新、下载校验与安装重启均由 Sparkle 原生界面完成")
+                    text("安装更新前会先征求你的确认。")
                         .font(FONT_SUB)
                         .color(p.text_secondary)
                         .wrap(),
@@ -1247,12 +1475,12 @@ fn tab_apps_view(s: &SettingsWindowState, p: &Palette) -> El {
                 .min_w(0.0)
                 .gap(4.0)
                 .child(
-                    text(format!("已索引 {} 个应用", s.diagnostics.app_count))
+                    text(format!("可搜索 {} 个应用", s.diagnostics.app_count))
                         .font(FONT_SECTION)
                         .color(p.text),
                 )
                 .child(
-                    text("自动扫描 /Applications、/System/Applications 与 ~/Applications，支持拼音与首字母检索")
+                    text("默认扫描系统和个人的「应用程序」目录。试试输入 bwl 查找备忘录。")
                         .font(FONT_SUB)
                         .color(p.text_secondary)
                         .wrap(),
@@ -1260,7 +1488,7 @@ fn tab_apps_view(s: &SettingsWindowState, p: &Palette) -> El {
         )
         .child(accent_button(
             "sw-rescan-apps",
-            "立即重扫",
+            "重新扫描",
             p,
             |st, _tx| {
                 let _ = st.dispatch(SettingsAction::RescanApps);
@@ -1277,7 +1505,7 @@ fn tab_apps_view(s: &SettingsWindowState, p: &Palette) -> El {
         .key("sw-pane-apps")
         .gap(16.0)
         .child(card_shell(summary, p))
-        .child(grouped_section_card("应用模块设置", rows, p))
+        .child(grouped_section_card("扫描范围", rows, p))
 }
 
 fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
@@ -1293,29 +1521,25 @@ fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
                 .gap(4.0)
                 .child(
                     text(format!(
-                        "当前共存储 {} 条历史（含 {} 条永久收藏）",
+                        "{} 条历史记录 · 已收藏 {} 条",
                         s.diagnostics.clipboard_total, s.diagnostics.clipboard_favorites
                     ))
                     .font(FONT_SECTION)
                     .color(p.text),
                 )
                 .child(
-                    text(format!(
-                        "数据库与图片缩略图共占用 {storage_label} · 清理操作绝不删除已收藏条目"
-                    ))
-                    .font(FONT_SUB)
-                    .color(p.text_secondary)
-                    .wrap(),
+                    text(format!("占用 {storage_label}，清理时会保留收藏。"))
+                        .font(FONT_SUB)
+                        .color(p.text_secondary)
+                        .wrap(),
                 ),
         )
-        .child(subtle_button(
-            "sw-clip-clear",
-            "清空非收藏历史",
-            p,
-            |st, _tx| {
-                let _ = st.dispatch(SettingsAction::ClearClipboardNonFavorites);
-            },
-        ));
+        .child(
+            subtle_button("sw-clip-clear", "清空未收藏记录…", p, |st, tx| {
+                st.request_delete(PendingDelete::History, tx);
+            })
+            .disabled(s.diagnostics.clipboard_total <= s.diagnostics.clipboard_favorites),
+        );
 
     let rows: Vec<El> = s
         .rows_for_prefix("module.clipboard.")
@@ -1327,7 +1551,7 @@ fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
         .key("sw-pane-clipboard")
         .gap(16.0)
         .child(card_shell(summary, p))
-        .child(grouped_section_card("剪贴板设置", rows, p))
+        .child(grouped_section_card("快捷键与历史记录", rows, p))
 }
 
 fn format_storage_bytes(bytes: u64) -> String {
@@ -1352,34 +1576,17 @@ fn tab_favorites_view(s: &SettingsWindowState, p: &Palette) -> El {
         .gap(16.0)
         .child(browser_scan_card(s, p))
         .child(custom_favorites_card(s, p))
-        .child(grouped_section_card("高级配置与触发词", adv_rows, p))
+        .child(grouped_section_card("快捷键与文件位置", adv_rows, p))
 }
 
 fn tab_extensions_view(s: &SettingsWindowState, p: &Palette) -> El {
-    let summary = col()
-        .gap(6.0)
-        .child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(format!("已加载 {} 条 L0 扩展命令", s.diagnostics.ext_count))
-                        .font(FONT_SECTION)
-                        .color(p.text),
-                )
-                .child(badge_pill("休眠期 0 线程", p.ok_bg, p.ok_text)),
-        )
-        .child(
-            text(if s.diagnostics.ext_dir.is_empty() {
-                "将声明式 *.toml 放入 extensions 目录即可按需加载（支持 URL 模板、片段、短命脚本）"
-                    .to_string()
-            } else {
-                format!("扩展目录：{}", s.diagnostics.ext_dir)
-            })
-            .font(FONT_SUB)
-            .color(p.text_secondary)
-            .wrap(),
-        );
+    let summary = col().gap(7.0)
+        .child(text(format!("已加载 {} 条命令", s.diagnostics.ext_count))
+            .font(FONT_SECTION).color(p.text))
+        .child(text(format!("在启动器输入 {}，选择命令。需要参数时，在命令名后按空格继续输入。", trigger_hint(s, "ext", "x")))
+            .font(FONT_SUB).color(p.text_secondary).wrap())
+        .child(text("打开下方扩展目录，复制 example.toml.disabled 并改为 .toml 后缀。取消需要的命令段落前的 #，保存后重新搜索。")
+            .font(FONT_SUB).color(p.text_secondary).wrap());
 
     let rows: Vec<El> = s
         .rows_for_prefix("module.ext.")
@@ -1391,7 +1598,7 @@ fn tab_extensions_view(s: &SettingsWindowState, p: &Palette) -> El {
         .key("sw-pane-extensions")
         .gap(16.0)
         .child(card_shell(summary, p))
-        .child(grouped_section_card("扩展设置", rows, p))
+        .child(grouped_section_card("触发词与文件位置", rows, p))
 }
 
 // =========================================================================
@@ -1423,12 +1630,15 @@ fn onboarding_wizard_view(
         let fg = if active {
             Color::WHITE
         } else if passed {
-            p.accent
+            p.accent_ink
         } else {
             p.text_secondary
         };
         let mut pill = row()
             .key(format!("sw-step-{}", st.index()))
+            .a11y_selected(active)
+            .role("button")
+            .label(st.label())
             .h(26.0)
             .px(11.0)
             .radius(13.0)
@@ -1465,7 +1675,7 @@ fn onboarding_wizard_view(
         .window_drag()
         .fill(p.sidebar_bg)
         .child(
-            text("sakana 引导向导")
+            text("设置 sakana")
                 .key("sw-ob-title")
                 .font(FONT_LABEL)
                 .color(p.text_secondary)
@@ -1533,7 +1743,7 @@ fn onboarding_wizard_view(
     }
     root.child(
         col()
-            .key("sw-ob-scroll")
+            .key(format!("sw-ob-scroll-{}", step.index()))
             .grow(1.0)
             .min_h(0.0)
             .px(28.0)
@@ -1546,7 +1756,7 @@ fn onboarding_wizard_view(
     .child(footer)
 }
 
-fn capability_pillar(glyph: &str, title: &str, desc: &str, p: &Palette) -> El {
+fn capability_pillar(glyph: &'static rune::Icon, title: &str, desc: &str, p: &Palette) -> El {
     col()
         .grow(1.0)
         .min_w(0.0)
@@ -1566,7 +1776,7 @@ fn capability_pillar(glyph: &str, title: &str, desc: &str, p: &Palette) -> El {
                         .center()
                         .shrink_by(0.0)
                         .fill(p.accent_soft)
-                        .child(text(glyph).font(FONT_META).color(p.accent).single_line()),
+                        .child(icon(glyph, 15.0).color(p.accent_ink)),
                 )
                 .child(text(title).font(FONT_LABEL).color(p.text).single_line()),
         )
@@ -1578,21 +1788,21 @@ fn onboarding_step_permissions(s: &SettingsWindowState, p: &Palette) -> El {
         .w_full()
         .gap(10.0)
         .child(capability_pillar(
-            "⌘",
+            &icons::APPS,
             "应用启动",
-            "拼音与首字母秒搜本地应用，支持运行态与快速切换",
+            "输入应用名、拼音或首字母，按回车打开。",
             p,
         ))
         .child(capability_pillar(
-            "≡",
-            "长时间剪贴板",
-            "文本、链接、图片与文件持久历史，支持来源追踪与收藏",
+            &icons::CLIP,
+            "剪贴板历史",
+            "在本机保存复制记录。可在设置中排除敏感应用。",
             p,
         ))
         .child(capability_pillar(
-            "★",
+            &icons::STAR,
             "统一收藏夹",
-            "自动聚合 Chrome 全渠道书签、自定义快捷项与置顶片段",
+            "搜索浏览器书签，也能保存常用链接和文字片段。",
             p,
         ));
 
@@ -1601,7 +1811,7 @@ fn onboarding_step_permissions(s: &SettingsWindowState, p: &Palette) -> El {
         .gap(16.0)
         .child(section_title(
             "欢迎使用 sakana",
-            "三项核心能力，保持极简与低内存。下方两项 macOS 权限均为可选，授予后体验最完整。",
+            "这两项权限都可以跳过。需要自动粘贴或 Safari 书签时，再到设置里开启。",
             p,
         ))
         .child(pillars)
@@ -1612,6 +1822,7 @@ fn onboarding_step_hotkey(s: &SettingsWindowState, p: &Palette) -> El {
     let controls: Vec<El> = [
         KEY_HOTKEY,
         "module.clipboard.hotkey",
+        "module.favorites.hotkey",
         KEY_FORCE_ENGLISH,
         KEY_HIDE_ON_FOCUS_LOSS,
         KEY_START_ON_BOOT,
@@ -1626,11 +1837,11 @@ fn onboarding_step_hotkey(s: &SettingsWindowState, p: &Palette) -> El {
         .key("sw-ob-step-1")
         .gap(16.0)
         .child(section_title(
-            "配置全局热键与输入习惯",
-            "点击右侧热键按钮即可即时录制新组合键；默认唤起自动切英文，隐藏后恢复原输入法",
+            "选择唤起方式",
+            "点快捷键开始录制，按 Esc 取消。也可以直接使用默认组合。",
             p,
         ))
-        .child(grouped_section_card("快捷唤醒与行为", controls, p))
+        .child(grouped_section_card("快捷键与启动方式", controls, p))
 }
 
 fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
@@ -1645,15 +1856,12 @@ fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
                     .min_w(0.0)
                     .gap(3.0)
                     .child(
-                        text(format!(
-                            "应用扫描：已发现 {} 个应用",
-                            s.diagnostics.app_count
-                        ))
-                        .font(FONT_SECTION)
-                        .color(p.text),
+                        text(format!("找到 {} 个应用", s.diagnostics.app_count))
+                            .font(FONT_SECTION)
+                            .color(p.text),
                     )
                     .child(
-                        text("支持中英文名称、拼音全拼/首字母快速模糊检索")
+                        text("刚安装的应用还没出现时，可以重新扫描。")
                             .font(FONT_SUB)
                             .color(p.text_secondary)
                             .wrap(),
@@ -1661,7 +1869,7 @@ fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
             )
             .child(subtle_button(
                 "sw-rescan-apps",
-                "立即重扫",
+                "重新扫描",
                 p,
                 |st, _tx| {
                     let _ = st.dispatch(SettingsAction::RescanApps);
@@ -1680,13 +1888,28 @@ fn onboarding_step_sources(s: &SettingsWindowState, p: &Palette) -> El {
         .key("sw-ob-step-2")
         .gap(12.0)
         .child(section_title(
-            "验证数据源扫描结果",
-            "确认本地应用与 Chrome / 主流浏览器书签已就绪，并选择剪贴板回车默认动作",
+            "检查应用和书签",
+            "检查要搜索的内容，再选择从剪贴板按回车时执行的动作。",
             p,
         ))
         .child(app_bar)
         .child(browser_scan_card(s, p))
         .child(grouped_section_card("剪贴板默认行为", clip_rows, p))
+}
+
+fn trigger_hint(s: &SettingsWindowState, module: &str, fallback: &str) -> String {
+    let trigger = s
+        .find_row(&format!("module.{module}.trigger"))
+        .and_then(|r| match &r.value {
+            SettingValue::String(value) if !value.is_empty() => Some(value.as_str()),
+            _ => None,
+        })
+        .unwrap_or(fallback);
+    if trigger.chars().last().is_some_and(char::is_alphanumeric) {
+        format!("{trigger} + 空格")
+    } else {
+        trigger.to_owned()
+    }
 }
 
 fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
@@ -1704,13 +1927,13 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
         .child(shortcut_tile(
             &hk_label,
             "唤起 / 隐藏 sakana",
-            "随时随地呼出搜索框，直接键入应用名或拼音",
+            "试试输入 bwl 搜索备忘录，或输入 18*6 计算结果。",
             p,
         ))
         .child(shortcut_tile(
-            "c 关键词",
-            "长时间剪贴板",
-            "检索文本 / 链接 / 图片 / 文件，Tab 置顶到收藏",
+            &trigger_hint(s, "clipboard", "c"),
+            "剪贴板历史",
+            "按类型筛选记录，按 ⌘P 收藏常用内容。",
             p,
         ));
 
@@ -1718,15 +1941,15 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
         .w_full()
         .gap(12.0)
         .child(shortcut_tile(
-            "f 关键词",
+            &trigger_hint(s, "favorites", "f"),
             "统一收藏夹",
-            "检索 Chrome 书签、自定义快捷项与置顶片段",
+            "点「浏览器书签」，按标题、域名或文件夹查找。",
             p,
         ))
         .child(shortcut_tile(
-            "⌘, / 菜单栏",
-            "随时打开设置中心",
-            "独立窗口管理权限、书签目录、自定义收藏与扩展",
+            &trigger_hint(s, "ext", "x"),
+            "运行扩展命令",
+            "输入命令名，再按空格输入参数。",
             p,
         ));
 
@@ -1737,7 +1960,7 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
             .gap(10.0)
             .child(badge_pill("提示", p.ok_bg, p.ok_text))
             .child(
-                text("在任意结果上按 Tab 打开动作菜单（置顶收藏、别名编辑、在访达显示），按 ⌘1–⌘9 极速直达前 9 项。")
+                text("按 ↑ ↓ 选择，回车执行。按 Tab 或 ⌘K 查看更多动作，⌘1 至 ⌘6 直接执行当前可见行。")
                     .font(FONT_SUB)
                     .color(p.text_secondary)
                     .wrap()
@@ -1751,8 +1974,8 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
         .key("sw-ob-step-3")
         .gap(14.0)
         .child(section_title(
-            "一切就绪",
-            "随时可从启动器按 ⌘, 或点击顶部菜单栏鱼形图标重新打开设置中心",
+            "从搜索框开始",
+            "在启动器中按 ⌘, 打开设置。按 Esc 退出当前搜索范围，再按一次关闭窗口。",
             p,
         ))
         .child(cheat_row_1)
@@ -1780,7 +2003,12 @@ fn shortcut_tile(keycap: &str, title: &str, desc: &str, p: &Palette) -> El {
                     .shrink_by(0.0)
                     .fill(p.accent_soft)
                     .border(1.0, p.accent.alpha(0.28))
-                    .child(text(keycap).font(FONT_META).color(p.accent).single_line()),
+                    .child(
+                        text(keycap)
+                            .font(FONT_META)
+                            .color(p.accent_ink)
+                            .single_line(),
+                    ),
             ),
         )
         .child(text(title).font(FONT_SECTION).color(p.text))
@@ -1797,7 +2025,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
     } else if s.diagnostics.ax_trusted {
         badge_pill("已授权", p.ok_bg, p.ok_text)
     } else {
-        badge_pill("待授权", p.warn_bg, p.warn_text)
+        badge_pill("未授权", p.warn_bg, p.warn_text)
     };
 
     let fda_badge = if !s.diagnostics.is_macos {
@@ -1823,7 +2051,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text("辅助功能（Accessibility）")
+                            text("辅助功能")
                                 .font(FONT_LABEL)
                                 .color(p.text)
                                 .single_line(),
@@ -1831,12 +2059,10 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .child(ax_badge),
                 )
                 .child(
-                    text(
-                        "剪贴板与常用片段回车后自动 Cmd+V 粘贴到当前应用；未授权时自动退化为仅复制",
-                    )
-                    .font(FONT_SUB)
-                    .color(p.text_secondary)
-                    .wrap(),
+                    text("允许自动粘贴到上一个应用。未授权时只复制，请按 ⌘V 粘贴。")
+                        .font(FONT_SUB)
+                        .color(p.text_secondary)
+                        .wrap(),
                 ),
         )
         .child(subtle_button(
@@ -1863,7 +2089,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text("完全磁盘访问（Full Disk Access）")
+                            text("完全磁盘访问")
                                 .font(FONT_LABEL)
                                 .color(p.text)
                                 .single_line(),
@@ -1871,21 +2097,26 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .child(fda_badge),
                 )
                 .child(
-                    text("仅读取 Safari 书签时需要；Chrome / Arc / Edge / Brave / Firefox 无需此权限")
+                    text("用于读取受保护的 Safari 书签。也可以只添加浏览器导出的书签文件。")
                         .font(FONT_SUB)
                         .color(p.text_secondary)
                         .wrap(),
                 ),
         )
-        .child(subtle_button("sw-fda-open", "前往系统设置", p, |st, _tx| {
-            let _ = st.dispatch(SettingsAction::OpenFullDiskAccessSettings);
-        }));
+        .child(subtle_button(
+            "sw-fda-open",
+            "前往系统设置",
+            p,
+            |st, _tx| {
+                let _ = st.dispatch(SettingsAction::OpenFullDiskAccessSettings);
+            },
+        ));
 
     let header = row()
         .w_full()
         .pb(8.0)
         .center_y()
-        .child(text("macOS 权限健康检查").font(FONT_SECTION).color(p.text))
+        .child(text("可选权限").font(FONT_SECTION).color(p.text))
         .child(spacer())
         .child(subtle_button(
             "sw-perm-refresh",
@@ -1920,7 +2151,7 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
                 .gap(2.0)
                 .child(
                     text(format!(
-                        "浏览器书签扫描：共 {} 条（来源 {} 个）",
+                        "浏览器书签 · {} 条，来自 {} 个来源",
                         s.diagnostics.browser_bookmark_count,
                         s.diagnostics.browser_sources.len()
                     ))
@@ -1928,20 +2159,31 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
                     .color(p.text),
                 )
                 .child(
-                    text("主攻 Chrome 全渠道与多 Profile，同时兼容 Arc / Edge / Brave / Firefox / Zen / Safari")
+                    text("从菜单栏打开「浏览器书签」，可以按文件夹名搜索。")
                         .font(FONT_SUB)
                         .color(p.text_secondary)
                         .wrap(),
                 ),
         )
-        .child(accent_button("sw-rescan-favs", "立即重扫", p, |st, _tx| {
-            let _ = st.dispatch(SettingsAction::RescanFavorites);
-        }));
+        .child(subtle_button(
+            "sw-add-bm-source",
+            "添加来源…",
+            p,
+            |st, tx| st.choose_bookmark_source(tx),
+        ))
+        .child(accent_button(
+            "sw-rescan-favs",
+            "重新扫描",
+            p,
+            |st, _tx| {
+                let _ = st.dispatch(SettingsAction::RescanFavorites);
+            },
+        ));
 
     let mut list = col().w_full();
     if s.diagnostics.browser_sources.is_empty() {
         list = list.child(
-            text("暂未探测到默认路径下的浏览器书签文件。若 Chrome 数据目录被自定义，可在下方「额外浏览器书签目录」填入路径。")
+            text("没有找到书签文件。点「添加来源」选择浏览器配置目录或导出的书签 HTML。")
                 .font(FONT_SUB)
                 .color(p.text_secondary)
                 .wrap()
@@ -1953,7 +2195,7 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
                 list = list.child(el().h(1.0).w_full().fill(p.divider));
             }
             let status_badge = if src.permission_denied {
-                badge_pill("缺少完全磁盘访问权限", p.warn_bg, p.warn_text)
+                badge_pill("没有读取权限", p.warn_bg, p.warn_text)
             } else if src.parse_error {
                 badge_pill("解析失败", p.error_bg, p.error_text)
             } else if src.count == 0 {
@@ -1993,6 +2235,23 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
         }
     }
 
+    if s.diagnostics.is_macos
+        && !s
+            .diagnostics
+            .browser_sources
+            .iter()
+            .any(|src| src.browser_name.starts_with("Chrome") && src.count > 0)
+    {
+        list = list.child(
+            col().key("sw-chrome-help").w_full().mt(8.0).padding(10.0).gap(4.0).radius(7.0).fill(p.accent_soft)
+            .child(text("没有看到 Chrome 书签？").font(FONT_LABEL).color(p.text))
+            .child(text("在 Chrome 地址栏打开 chrome://version，复制「个人资料路径」。点「添加来源」，按 ⇧⌘G 粘贴路径，选择该文件夹。")
+                .font(FONT_SUB).color(p.text_secondary).wrap())
+            .child(text("如果书签已加密，在 chrome://bookmarks 右上角菜单中导出书签，再添加导出的 HTML 文件。")
+                .font(FONT_SUB).color(p.text_secondary).wrap()),
+        );
+    }
+
     card_shell(
         col()
             .child(header)
@@ -2006,7 +2265,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
     let mut items_col = col().w_full();
     if s.diagnostics.custom_favorites.is_empty() {
         items_col = items_col.child(
-            text("还没有自定义快捷收藏，可在下方直接添加常用网址、本地目录或文本片段。")
+            text("还没有自定义收藏。在上方添加常用网址、路径或文字片段。")
                 .font(FONT_SUB)
                 .color(p.text_muted)
                 .wrap()
@@ -2027,12 +2286,15 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                     text(item.title.as_str())
                         .font(FONT_LABEL)
                         .color(p.text)
-                        .single_line(),
+                        .min_w(0.0)
+                        .single_line()
+                        .truncate(),
                 )
                 .child(badge_pill(item.kind.label(), p.badge_bg, p.text_secondary));
             if let Some(alias) = item.alias.as_deref().filter(|a| !a.is_empty()) {
-                meta_row =
-                    meta_row.child(badge_pill(&format!("#{alias}"), p.accent_soft, p.accent));
+                meta_row = meta_row.child(
+                    badge_pill(&format!("#{alias}"), p.accent_soft, p.accent_ink).max_w(94.0),
+                );
             }
             items_col = items_col.child(
                 row()
@@ -2062,11 +2324,14 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                         format!("sw-fav-del-{idx}"),
                         "删除",
                         p,
-                        move |st, _tx| {
-                            let _ = st.dispatch(SettingsAction::RemoveCustomFavorite {
-                                title: title_del.clone(),
-                                target: target_del.clone(),
-                            });
+                        move |st, tx| {
+                            st.request_delete(
+                                PendingDelete::Favorite {
+                                    title: title_del.clone(),
+                                    target: target_del.clone(),
+                                },
+                                tx,
+                            );
                         },
                     )),
             );
@@ -2153,8 +2418,9 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
     ));
 
     let add_form = col()
+        .key("sw-fav-form")
         .gap(8.0)
-        .pt(10.0)
+        .pb(12.0)
         .child(
             row()
                 .w_full()
@@ -2200,7 +2466,7 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
             .child(
                 row().w_full().pb(10.0).center_y().child(
                     text(format!(
-                        "自定义快捷收藏（{} 项 · 置顶剪贴板 {} 项）",
+                        "自定义收藏 · {} 项    剪贴板收藏 · {} 项",
                         s.diagnostics.custom_favorites.len(),
                         s.diagnostics.pinned_count
                     ))
@@ -2209,9 +2475,9 @@ fn custom_favorites_card(s: &SettingsWindowState, p: &Palette) -> El {
                 ),
             )
             .child(el().h(1.0).w_full().fill(p.divider))
-            .child(items_col)
+            .child(add_form.pt(10.0))
             .child(el().h(1.0).w_full().fill(p.divider))
-            .child(add_form),
+            .child(items_col),
         p,
     )
 }
@@ -2319,6 +2585,7 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                 let k = key_str.clone();
                 clickable_switch(
                     format!("sw-setting-{key_str}"),
+                    &r.label,
                     on_val,
                     p,
                     move |st, _tx| {
@@ -2481,7 +2748,7 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
                         .child(
                             text(v.as_str())
                                 .font(FONT_META)
-                                .color(p.accent)
+                                .color(p.accent_ink)
                                 .single_line()
                                 .truncate_middle(),
                         )
@@ -2506,7 +2773,7 @@ fn setting_control_row(s: &SettingsWindowState, r: &SettingsRow, p: &Palette) ->
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(text(r.label.as_ref()).font(FONT_LABEL).color(p.text));
+        .child(text(r.label.as_ref()).font(FONT_LABEL).color(p.text).wrap());
     if let Some(desc) = r.description.as_deref() {
         label_col = label_col.child(text(desc).font(FONT_SUB).color(p.text_secondary).wrap());
     }
@@ -2561,7 +2828,7 @@ fn status_banner(s: &SettingsWindowState, p: &Palette) -> Option<El> {
                 .px(20.0)
                 .py(8.0)
                 .fill(p.accent_soft)
-                .child(text(notice).font(FONT_SUB).color(p.accent).wrap()),
+                .child(text(notice).font(FONT_SUB).color(p.accent_ink).wrap()),
         );
     }
     if s.model.restart_required {
@@ -2639,7 +2906,13 @@ fn badge_pill(label: &str, bg: Color, fg: Color) -> El {
         .center()
         .shrink_by(0.0)
         .fill(bg)
-        .child(text(label).font(FONT_META).color(fg).single_line())
+        .child(
+            text(label)
+                .font(FONT_META)
+                .color(fg)
+                .single_line()
+                .truncate(),
+        )
 }
 
 fn hotkey_button(
@@ -2651,6 +2924,8 @@ fn hotkey_button(
     let cb = Rc::new(on_press);
     row()
         .key(key.into())
+        .role("button")
+        .label(format!("录制快捷键 {keycap_label}"))
         .h(28.0)
         .px(11.0)
         .gap(6.0)
@@ -2685,6 +2960,8 @@ fn accent_button(
     let cb = Rc::new(on_press);
     row()
         .key(key.into())
+        .role("button")
+        .label(label)
         .h(30.0)
         .px(13.0)
         .radius(7.0)
@@ -2711,6 +2988,8 @@ fn subtle_button(
     let cb = Rc::new(on_press);
     row()
         .key(key.into())
+        .role("button")
+        .label(label)
         .h(28.0)
         .px(11.0)
         .radius(6.0)
@@ -2721,11 +3000,12 @@ fn subtle_button(
         .border(1.0, p.border)
         .hover_fill(p.hover_bg)
         .on_press(move |st: &mut SettingsWindowState, tx: &mut Tx| cb(st, tx))
-        .child(text(label).font(FONT_META).color(p.text).single_line())
+        .child(text(label).font(FONT_LABEL).color(p.text).single_line())
 }
 
 fn clickable_switch(
     key: String,
+    label: &str,
     on: bool,
     p: &Palette,
     on_press: impl Fn(&mut SettingsWindowState, &mut Tx) + 'static,
@@ -2738,6 +3018,8 @@ fn clickable_switch(
         None,
     );
     el().key(key)
+        .role("switch")
+        .label(format!("{label}，{}", if on { "已开启" } else { "已关闭" }))
         .size(34.0, 18.0)
         .radius(9.0)
         .shrink_by(0.0)

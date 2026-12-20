@@ -538,19 +538,39 @@ enum TypeFilter {
     File,
 }
 
+const FILTERS: &[QueryFilter] = &[
+    QueryFilter {
+        label: "文本",
+        token: "@text",
+        aliases: &["@t"],
+    },
+    QueryFilter {
+        label: "链接",
+        token: "@link",
+        aliases: &["@url", "@l"],
+    },
+    QueryFilter {
+        label: "图片",
+        token: "@img",
+        aliases: &["@image", "@i"],
+    },
+    QueryFilter {
+        label: "文件",
+        token: "@file",
+        aliases: &["@f"],
+    },
+];
+
 fn parse_query_filter(raw: &str) -> (TypeFilter, String) {
-    let mut filter = TypeFilter::All;
-    let mut terms = Vec::new();
-    for tok in raw.split_whitespace() {
-        match tok.to_ascii_lowercase().as_str() {
-            "@text" | "@t" => filter = TypeFilter::Text,
-            "@link" | "@url" | "@l" => filter = TypeFilter::Link,
-            "@img" | "@image" | "@i" => filter = TypeFilter::Image,
-            "@file" | "@f" => filter = TypeFilter::File,
-            _ => terms.push(tok),
-        }
-    }
-    (filter, terms.join(" "))
+    let (token, terms) = QueryFilter::split(FILTERS, raw);
+    let filter = match token {
+        Some("@text") => TypeFilter::Text,
+        Some("@link") => TypeFilter::Link,
+        Some("@img") => TypeFilter::Image,
+        Some("@file") => TypeFilter::File,
+        _ => TypeFilter::All,
+    };
+    (filter, terms)
 }
 
 fn record_matches_filter(rec: &ClipRecord, filter: TypeFilter) -> bool {
@@ -720,7 +740,7 @@ impl Module for ClipboardModule {
         const PRIMARY_OPTIONS: &[SettingOption] = &[
             SettingOption {
                 value: "paste",
-                label: "直接粘贴到当前应用",
+                label: "粘贴到上个应用",
             },
             SettingOption {
                 value: "copy",
@@ -731,7 +751,7 @@ impl Module for ClipboardModule {
             SettingSpec {
                 key: SettingKey(Arc::from(KEY_CLIPBOARD_HOTKEY)),
                 label: "剪贴板 · 全局直达热键".into(),
-                description: Some("一键直接打开剪贴板历史，无需先唤起主搜索框再输入 c".into()),
+                description: Some("从任意应用直接打开剪贴板历史。".into()),
                 kind: SettingKind::Hotkey,
                 default: SettingValue::Hotkey(
                     "alt+shift+v".parse().unwrap_or_else(|_| Hotkey::default()),
@@ -741,7 +761,7 @@ impl Module for ClipboardModule {
             SettingSpec {
                 key: SettingKey(Arc::from("module.clipboard.primary_action")),
                 label: "剪贴板 · 回车默认动作".into(),
-                description: Some("选择回车时是直接粘贴到原应用，还是仅写回剪贴板".into()),
+                description: Some("按 ⇧⌘↵ 可临时使用另一个动作。".into()),
                 kind: SettingKind::Enum(PRIMARY_OPTIONS),
                 default: SettingValue::Enum("paste".into()),
                 apply_policy: ApplyPolicy::Immediate,
@@ -831,6 +851,10 @@ impl Module for ClipboardModule {
 }
 
 impl LauncherModule for ClipboardModule {
+    fn query_filters(&self) -> &'static [QueryFilter] {
+        FILTERS
+    }
+
     fn launcher_descriptor(&self) -> LauncherDescriptor {
         LauncherDescriptor::triggered("c", &["cb"])
     }
@@ -1079,7 +1103,7 @@ impl LauncherModule for ClipboardModule {
 
         let mut list = vec![
             ActionDescriptor::primary(if primary_paste {
-                "粘贴到当前应用"
+                "粘贴到上个应用"
             } else {
                 "复制到剪贴板"
             }),
@@ -1088,7 +1112,7 @@ impl LauncherModule for ClipboardModule {
                 label: if primary_paste {
                     "仅复制到剪贴板".into()
                 } else {
-                    "粘贴到当前应用".into()
+                    "粘贴到上个应用".into()
                 },
                 shortcut: Some(Shortcut::cmd_shift(Key::Enter)),
             },
@@ -1097,7 +1121,7 @@ impl LauncherModule for ClipboardModule {
                 label: if rec.is_favorite {
                     "取消收藏".into()
                 } else {
-                    "收藏到统一收藏夹".into()
+                    "加入收藏夹".into()
                 },
                 shortcut: Some(Shortcut::cmd(Key::Char('p'))),
             },
@@ -1341,6 +1365,10 @@ mod tests {
         );
         assert_eq!(parse_query_filter("@img"), (TypeFilter::Image, "".into()));
         assert_eq!(
+            parse_query_filter("文档 @i @URL  @work"),
+            (TypeFilter::Link, "文档 @work".into())
+        );
+        assert_eq!(
             parse_query_filter("hello @file doc"),
             (TypeFilter::File, "hello doc".into())
         );
@@ -1413,7 +1441,7 @@ mod tests {
         .unwrap();
         assert_eq!(link_resp.items.len(), 1);
 
-        // 收藏到统一收藏夹
+        // 加入收藏夹
         let outcome =
             futures::executor::block_on(module.activate(&resp.items[0], ACTION_TOGGLE_FAVORITE));
         assert!(outcome.refresh_query);

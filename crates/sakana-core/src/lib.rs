@@ -213,6 +213,22 @@ impl Core {
                 .module_mut(&id)
                 .ok_or_else(|| ModuleError::InvalidState(format!("module {id} vanished")))?;
             module.load(ctx)?;
+            // 文件位置由模块拿到存储根后确定。只回填本模块声明的只读路径，
+            // 兼容旧版在首次 load 前保存的空值，不能覆盖用户可编辑的设置。
+            let prefix = format!("module.{id}.");
+            for spec in module.settings_schema() {
+                let key = spec.key.0.as_ref();
+                if key.starts_with(&prefix)
+                    && spec.kind == SettingKind::Path
+                    && matches!(spec.default, SettingValue::Path(ref path) if !path.as_os_str().is_empty())
+                    && self
+                        .settings
+                        .spec(key)
+                        .is_some_and(|r| r.kind == SettingKind::Path)
+                {
+                    self.settings.set_value_no_persist(key, spec.default);
+                }
+            }
         }
         Ok(())
     }
@@ -385,35 +401,62 @@ impl Core {
             .map(|m| Arc::from(m.descriptor().name))
     }
 
-    /// 打开并预填指定前缀（如托盘直达剪贴板 `"c "` 或收藏夹 `"f "`）。
-    /// 非默认模态只把查询留在输入框；触发前缀不属于用户查询。
+    /// 入口提示和手动输入使用同一份已生效的触发词。
+    pub fn launcher_shortcuts(&self) -> impl Iterator<Item = (&ModuleId, &'static str, String)> {
+        self.registry
+            .launcher_descriptors()
+            .filter_map(|(id, desc)| {
+                let trigger = self.effective_trigger_of(id, desc.trigger.as_deref())?;
+                Some((id, self.registry.module(id)?.descriptor().name, trigger))
+            })
+    }
+
+    pub fn query_filters(&self) -> &'static [QueryFilter] {
+        self.session
+            .as_ref()
+            .and_then(|s| self.registry.module(&s.active_module))
+            .map_or(&[], |m| m.query_filters())
+    }
+
+    /// 菜单栏和全局快捷键按模块 ID 直达，独立于可配置的触发词。
+    pub fn open_module(&mut self, id: ModuleId) {
+        self.open_module_with_query(id, String::new());
+    }
+
+    pub fn open_module_with_query(&mut self, id: ModuleId, query: String) {
+        if self.registry.module(&id).is_some() {
+            self.open_search(id, query);
+        }
+    }
+
+    /// 非默认模态只把查询留在输入框，触发前缀不属于用户查询。
     pub fn open_with_input(&mut self, prefix: String) {
+        if prefix.is_empty() {
+            if let Some(id) = self.registry.default_module().cloned() {
+                self.open_module(id);
+            }
+        } else {
+            let (target, query) = self.route(&prefix);
+            self.open_search(target, query);
+        }
+    }
+
+    fn open_search(&mut self, target_module: ModuleId, query: String) {
         let from = self.g1_node();
         let from_g2 = self.g2_core_node();
         let was_visible = self.visible;
-        let (target_module, query) = if prefix.is_empty() {
-            let Some(default_module) = self.registry.default_module().cloned() else {
-                return;
-            };
-            (default_module, String::new())
-        } else {
-            self.route(&prefix)
-        };
-        let input = if self.registry.default_module() == Some(&target_module) {
-            prefix
-        } else {
-            query.clone()
-        };
-
+        let input = query.clone();
         self.settings_view = None;
         if let Some(s) = self.session.as_mut() {
             self.visible = true;
             self.focused = true;
             self.effects.push(CoreEffect::FocusInput);
+            // 同一快捷键再次唤起也发起新查询，之前的回执不可跨次生效。
+            s.generation += 1;
             if s.raw_input != input || s.active_module != target_module {
                 s.raw_input = input;
                 s.active_module = target_module.clone();
-                s.generation += 1;
+                s.selection_explicit = false;
                 s.results.clear();
                 s.selected = None;
                 s.error = None;
@@ -922,6 +965,7 @@ impl Core {
             let s = self.session.as_mut().expect("session checked above");
             s.raw_input = input;
             s.active_module = module_id.clone();
+            s.selection_explicit = false;
             // 输入变化立即清空——stale 结果永不可激活;
             // 动作菜单与行内输入浮层引用旧选中项的快照,一并关闭。
             s.generation += 1;
@@ -1011,6 +1055,7 @@ impl Core {
             s.selected = None;
             return;
         }
+        s.selection_explicit = true;
         s.selected = Some(match s.selected {
             Some(i) => (i + 1).min(s.results.len() - 1),
             None => 0,
@@ -1043,6 +1088,7 @@ impl Core {
             s.selected = None;
             return;
         }
+        s.selection_explicit = true;
         s.selected = Some(match s.selected {
             Some(i) => i.saturating_sub(1),
             None => 0,
@@ -1076,6 +1122,7 @@ impl Core {
             s.selected = None;
             return;
         }
+        s.selection_explicit = true;
         s.selected = Some(index.min(s.results.len() - 1));
         self.record_g2(
             "user",
@@ -1160,6 +1207,7 @@ impl Core {
         }
         let item_title = module.present(&item).title;
         if let Some(s) = self.session.as_mut() {
+            s.selection_explicit = true;
             s.action_menu = Some(ActionMenuState {
                 actions,
                 selected: 0,
@@ -1410,6 +1458,28 @@ impl Core {
         Ok(())
     }
 
+    /// 外部数据源重扫完成后刷新当前查询。不能抢焦点、关闭浮层或让旧查询覆盖新数据。
+    pub fn refresh_module_results(&mut self, module: &ModuleId) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if !self.visible
+            || self.settings_view.is_some()
+            || s.query_deferred
+            || s.activation_in_flight
+            || s.action_menu.is_some()
+            || s.inline_prompt.is_some()
+            || !s.query_participants.contains(module)
+        {
+            return;
+        }
+        s.generation += 1;
+        s.results.clear();
+        s.selected = None;
+        s.selection_explicit = false;
+        self.run_query();
+    }
+
     fn run_query(&mut self) {
         let Some((module_id, query)) = self
             .session
@@ -1625,6 +1695,18 @@ impl Core {
         }
         s.pending_query_modules.remove(&ticket.module_id);
         let multi = s.query_participants.len() > 1;
+        // 同一轮混搜里另一模块的增量回执不会替换菜单所属的条目快照。
+        let menu_item_unchanged = s.action_menu.is_some()
+            && s.selected_item()
+                .and_then(ModuleItem::owner)
+                .is_some_and(|id| id != &ticket.module_id && s.merged_batches.contains_key(id));
+        // 附加源不可用时也要完成汇总。否则先到的默认模块兜底项会一直被隐藏。
+        let result = match result {
+            Err(_) if multi && ticket.module_id != s.active_module => {
+                Ok(QueryResponse { items: Vec::new() })
+            }
+            other => other,
+        };
         match result {
             Ok(resp) => {
                 let owned: Vec<ModuleItem> = resp
@@ -1655,7 +1737,8 @@ impl Core {
                     }
                     // 仅当全部混搜模块都没有正向命中时才保留负分兜底项（如默认浏览器搜索）
                     let has_real_match = tagged.iter().any(|(score, _, _, _)| *score >= 0);
-                    if has_real_match {
+                    // 书签还未返回时不能先显示并允许回车激活网络搜索兜底。
+                    if has_real_match || !s.pending_query_modules.is_empty() {
                         tagged.retain(|(score, _, _, _)| *score >= 0);
                     }
                     tagged.sort_by(|a, b| {
@@ -1665,26 +1748,44 @@ impl Core {
                     });
                     tagged.into_iter().map(|(_, _, _, it)| it).collect()
                 };
+                // 混搜的第二批结果可能插到首位。用户主动选择后，跟随同一模块的
+                // 同一条目，未操作时则仍让最高分结果排在光标下。
+                let retained = s
+                    .selected_item()
+                    .filter(|_| s.selection_explicit)
+                    .and_then(|old| {
+                        combined
+                            .iter()
+                            .position(|item| item.owner() == old.owner() && item.id() == old.id())
+                    })
+                    .and_then(|pos| {
+                        // 新的高分条目占满上限时，保留已选条目在最后一个位置。
+                        let last = self.config.result_limit.checked_sub(1)?;
+                        let slot = pos.min(last);
+                        combined.swap(slot, pos);
+                        Some(slot)
+                    });
                 combined.truncate(self.config.result_limit);
-                s.selected = if combined.is_empty() { None } else { Some(0) };
+                s.selection_explicit = retained.is_some();
+                s.selected = retained.or_else(|| (!combined.is_empty()).then_some(0));
                 s.results = combined;
             }
             Err(e) => {
-                if !multi || ticket.module_id == s.active_module {
-                    s.merged_batches.remove(&ticket.module_id);
-                    if !multi {
-                        s.results.clear();
-                        s.selected = None;
-                    }
-                    s.error = Some(e);
+                s.merged_batches.remove(&ticket.module_id);
+                if !multi {
+                    s.results.clear();
+                    s.selected = None;
+                    s.selection_explicit = false;
                 }
+                s.error = Some(e);
             }
         }
         // 所有参与模块都返回后彻底清除 pending 态。
         s.results_pending = !s.pending_query_modules.is_empty();
-        // 结果集在动作菜单打开期间被替换时旧菜单快照作废——关掉；
-        // 但 `inline_prompt` 自身已持有 `item: ModuleItem` 不可变快照，后台刷新回执绝不得强杀用户正在输入的行内弹窗。
-        s.action_menu = None;
+        // 菜单对应条目被替换时关闭旧菜单。行内输入持有独立快照，不受后台刷新影响。
+        if !menu_item_unchanged || !s.selection_explicit {
+            s.action_menu = None;
+        }
         if !s.results_pending {
             self.record_g5(
                 &actor,
@@ -1900,6 +2001,9 @@ impl Core {
                         ActivationOrigin::SearchInput => {}
                     }
                     if outcome.refresh_query {
+                        if let Some(s) = self.session.as_mut() {
+                            s.generation += 1;
+                        }
                         self.run_query();
                     }
                 }
