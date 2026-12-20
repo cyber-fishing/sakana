@@ -7,6 +7,7 @@
 //!   窗口休眠自动回收缓存）。
 
 mod icon_cache;
+mod icons;
 #[doc(hidden)]
 pub mod layout_audit;
 mod settings_window;

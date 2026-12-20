@@ -54,6 +54,33 @@ impl LauncherModule for MockModule {
     fn launcher_descriptor(&self) -> LauncherDescriptor {
         self.launcher.clone()
     }
+    fn query_filters(&self) -> &'static [QueryFilter] {
+        if !self.with_preview {
+            return &[];
+        }
+        &[
+            QueryFilter {
+                label: "文本",
+                token: "@text",
+                aliases: &["@t"],
+            },
+            QueryFilter {
+                label: "链接",
+                token: "@link",
+                aliases: &["@l"],
+            },
+            QueryFilter {
+                label: "图片",
+                token: "@img",
+                aliases: &["@i"],
+            },
+            QueryFilter {
+                label: "文件",
+                token: "@file",
+                aliases: &["@f"],
+            },
+        ]
+    }
     fn query(&mut self, ctx: QueryContext) -> QueryFuture {
         let name = self.desc.name;
         let q = ctx.query;
@@ -67,6 +94,9 @@ impl LauncherModule for MockModule {
         })
     }
     fn present(&self, item: &ModuleItem) -> ResultPresentation {
+        if let Some(sample) = item.downcast_ref::<ResultPresentation>() {
+            return sample.clone();
+        }
         let title = item.downcast_ref::<String>().cloned().unwrap_or_default();
         let mut pres = ResultPresentation::new(title.clone());
         pres.subtitle = Some(Arc::from("子标题描述"));
@@ -84,11 +114,15 @@ impl LauncherModule for MockModule {
     }
     fn actions(&self, _: &ModuleItem) -> Vec<ActionDescriptor> {
         vec![
-            ActionDescriptor::primary("主动作"),
+            ActionDescriptor::primary(if self.with_preview {
+                "粘贴到上个应用"
+            } else {
+                "打开"
+            }),
             ActionDescriptor {
                 id: ActionId(1),
-                label: "次级动作".into(),
-                shortcut: None,
+                label: "设置别名".into(),
+                shortcut: Some(Shortcut::cmd(sakana_protocol::Key::Char('e'))),
             },
         ]
     }
@@ -151,6 +185,18 @@ fn build_state(with_wake: bool) -> (LauncherState, Arc<ManualSpawner>) {
         with_preview: true,
     }))
     .unwrap();
+    for (id, name, trigger) in [("favorites", "收藏夹", "f"), ("ext", "扩展", "x")] {
+        reg.register(Box::new(MockModule {
+            desc: ModuleDescriptor {
+                id: ModuleId::from_static(id),
+                name,
+                version: "0.8.0",
+            },
+            launcher: LauncherDescriptor::triggered(trigger, &[]),
+            with_preview: false,
+        }))
+        .unwrap();
+    }
     let mut core = Core::new(CoreConfig::default(), reg, spawner.clone()).unwrap();
     if with_wake {
         core.register_wake_widget(Box::new(MockWakeProvider));
@@ -163,8 +209,6 @@ fn build_state(with_wake: bool) -> (LauncherState, Arc<ManualSpawner>) {
         state.core.handle_event(ev);
     }
     state.refresh_snapshot();
-    // 保留一个轻量演示测试用 rx 不被丢弃即可
-    let _ = rx;
     (state, spawner)
 }
 
@@ -190,6 +234,50 @@ fn headless_renders_dark_and_light_modes_with_wake_widget() {
         // 默认无预览单列布局
         assert!(rt.find("preview-pane").is_none());
     }
+}
+
+#[test]
+fn header_buttons_keep_search_context_and_ime_commit_replaces_selection() {
+    let (state, _) = build_state(false);
+    let mut rt = Runtime::new(
+        state,
+        launcher_view,
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env {
+            system_dark: false,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("scope-favorites").is_some());
+    assert!(rt.find("scope-ext").is_some());
+    rt.click("scope-clipboard");
+    rt.frame(0.01);
+    assert!(rt.find("filter-all").is_some());
+    rt.update(|s, tx| s.replace_query("项目 @i 草稿".into(), tx));
+    rt.frame(0.02);
+    rt.click("filter-@link");
+    rt.frame(0.03);
+    assert_eq!(rt.state.query.text, "@link 项目 草稿");
+    rt.click("filter-all");
+    rt.frame(0.04);
+    assert_eq!(rt.state.query.text, "项目 草稿");
+    rt.click("clear-query");
+    rt.frame(0.05);
+    assert_eq!(rt.state.query.text, "");
+    assert!(rt.find("modal-badge").is_some());
+    rt.click("modal-badge");
+    rt.frame(0.06);
+    assert!(rt.find("scope-clipboard").is_some());
+    rt.update(|s, tx| {
+        s.query = rune::TextEdit::new("ab拼cd");
+        s.query.set_selection(2, 5);
+        assert!(s.handle_ime(&rune::Ime::Commit("中".into()), tx));
+        assert_eq!(s.query.text, "ab中cd");
+        s.query.focused = false;
+        assert!(s.handle_input_key(&KeyEvent::from(Key::Backspace), tx));
+        assert_eq!(s.query.text, "abcd");
+    });
 }
 
 #[test]
@@ -239,6 +327,42 @@ fn headless_clipboard_modal_shows_badge_split_preview_and_action_menu() {
     assert!(rt.find("modal-badge").is_some());
     assert!(rt.find("preview-pane").is_some());
     assert!(rt.find("action-menu").is_none());
+
+    // 多行文本和长路径只在右侧预览中滚动，不能挤走底栏。
+    for preview in [
+        ResultPreview::Text {
+            content: "长文本与 Unicode 🙂\n".repeat(300).into(),
+            metadata: vec![("来源应用".into(), "示例应用".repeat(20).into())],
+        },
+        ResultPreview::FileList {
+            paths: (0..75)
+                .map(|idx| format!("/workspace/{}/{idx}.txt", "长目录".repeat(30)).into())
+                .collect(),
+            metadata: vec![("数量".into(), "75 项".into())],
+        },
+    ] {
+        rt.update(|s, _| {
+            s.rows[0].preview = Some(preview);
+            s.rows[0].title = "长标题".repeat(100).into();
+        });
+        rt.frame(0.5);
+        assert!(rt.find("preview-scroll").is_some());
+        assert!(rt.find("footer-primary").unwrap().1 < WINDOW_HEIGHT);
+        let issues =
+            crate::layout_audit::layout_violations(&rt.elements(), (WINDOW_WIDTH, WINDOW_HEIGHT));
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    // 点击背景只关闭菜单，不触发下层的粘贴动作。
+    rt.click("footer-actions");
+    rt.frame(0.01);
+    assert!(rt.find("action-menu").is_some());
+    rt.pointer_down(20.0, 90.0);
+    rt.pointer_up(20.0, 90.0);
+    rt.frame(0.02);
+    assert!(rt.find("action-menu").is_none());
+    assert!(rt.state.query.focused);
+    assert!(!rt.state.core.session().unwrap().activation_in_flight);
 
     // Tab 打开动作菜单并暴露无障碍 Dialog 角色
     rt.update(|s, tx| {
@@ -537,7 +661,7 @@ fn headless_typing_debounces_query_dispatch_without_flickering_rows() {
 const CLIP_PRIMARY_OPTS: &[SettingOption] = &[
     SettingOption {
         value: "paste",
-        label: "粘贴到当前应用",
+        label: "粘贴到上个应用",
     },
     SettingOption {
         value: "copy",
@@ -565,7 +689,7 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
             sakana_core::SettingsRow {
                 key: Arc::from(sakana_core::KEY_QUERY_DEBOUNCE_MS),
                 label: Arc::from("查询响应延迟"),
-                description: Some(Arc::from("停止输入后更新结果；0 表示立即")),
+                description: Some(Arc::from("停止输入多久后开始搜索。设为 0 可以立即搜索。")),
                 kind: SettingKind::Integer {
                     min: 0,
                     max: 500,
@@ -588,15 +712,15 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
             },
             sakana_core::SettingsRow {
                 key: Arc::from(sakana_core::KEY_FORCE_ENGLISH),
-                label: Arc::from("强制切英文"),
-                description: Some(Arc::from("唤起自动切英文")),
+                label: Arc::from("唤起时切换到英文输入法"),
+                description: Some(Arc::from("隐藏窗口后恢复原输入法。搜索时仍可手动切换。")),
                 kind: SettingKind::Bool,
                 value: SettingValue::Bool(true),
             },
             sakana_core::SettingsRow {
                 key: Arc::from(sakana_core::KEY_HIDE_ON_FOCUS_LOSS),
-                label: Arc::from("失焦隐藏"),
-                description: None,
+                label: Arc::from("切换应用时隐藏"),
+                description: Some("关闭后，点击其他窗口时保留搜索框。".into()),
                 kind: SettingKind::Bool,
                 value: SettingValue::Bool(true),
             },
@@ -616,8 +740,8 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
             },
             sakana_core::SettingsRow {
                 key: Arc::from(sakana_core::KEY_DND_MODE),
-                label: Arc::from("免打扰模式"),
-                description: None,
+                label: Arc::from("全屏时免打扰"),
+                description: Some("全屏时暂停主快捷键。仍可从菜单栏打开。".into()),
                 kind: SettingKind::Bool,
                 value: SettingValue::Bool(true),
             },
@@ -629,6 +753,13 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
                 value: SettingValue::String(String::new()),
             },
             sakana_core::SettingsRow {
+                key: Arc::from("module.clipboard.trigger"),
+                label: Arc::from("剪贴板 · 触发词"),
+                description: Some("在主搜索框输入触发词进入。".into()),
+                kind: SettingKind::String,
+                value: SettingValue::String("c".into()),
+            },
+            sakana_core::SettingsRow {
                 key: Arc::from("module.clipboard.hotkey"),
                 label: Arc::from("剪贴板 · 全局直达热键"),
                 description: Some(Arc::from("一键直达剪贴板历史")),
@@ -637,8 +768,8 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
             },
             sakana_core::SettingsRow {
                 key: Arc::from("module.clipboard.primary_action"),
-                label: Arc::from("剪贴板默认回车动作"),
-                description: Some(Arc::from("选择粘贴或仅复制")),
+                label: Arc::from("剪贴板 · 回车默认动作"),
+                description: Some(Arc::from("按 ⇧⌘↵ 可临时使用另一个动作。")),
                 kind: SettingKind::Enum(CLIP_PRIMARY_OPTS),
                 value: SettingValue::Enum("paste".into()),
             },
@@ -655,11 +786,25 @@ fn sample_settings_model() -> sakana_core::SettingsModel {
                 value: SettingValue::Integer(30),
             },
             sakana_core::SettingsRow {
+                key: Arc::from("module.favorites.hotkey"),
+                label: Arc::from("收藏夹 · 全局直达热键"),
+                description: Some("从任意应用直接搜索收藏和浏览器书签。".into()),
+                kind: SettingKind::Hotkey,
+                value: SettingValue::Hotkey("alt+shift+f".parse().unwrap()),
+            },
+            sakana_core::SettingsRow {
                 key: Arc::from("module.favorites.extra_dirs"),
-                label: Arc::from("额外浏览器书签目录"),
+                label: Arc::from("额外书签来源"),
                 description: None,
                 kind: SettingKind::String,
                 value: SettingValue::String("~/chrome-extra".into()),
+            },
+            sakana_core::SettingsRow {
+                key: Arc::from("module.ext.dir"),
+                label: Arc::from("扩展目录"),
+                description: None,
+                kind: SettingKind::Path,
+                value: SettingValue::Path("~/Library/Application Support/sakana/extensions".into()),
             },
             sakana_core::SettingsRow {
                 key: Arc::from("module.ext.trigger"),
@@ -1091,6 +1236,13 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
         .is_empty()
     );
 
+    rt.update(|s, tx| {
+        let mut cmd5 = KeyEvent::from(Key::Text("5".into()));
+        cmd5.mods.cmd = true;
+        assert!(s.handle_key(&cmd5, tx));
+        assert_eq!(s.active_tab, crate::SettingsTab::Extensions);
+    });
+    rt.frame(0.04);
     // Apps tab + inline String edit (cancel + save)
     click_key_sw(&mut rt, "sw-tab-apps");
     rt.frame(0.05);
@@ -1113,7 +1265,18 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
     // Clipboard tab + 清空非收藏历史 + Integer validation error + Enter commit
     click_key_sw(&mut rt, "sw-tab-clipboard");
     rt.frame(0.16);
+    let history_before = rt.state.diagnostics.clipboard_total;
     click_key_sw(&mut rt, "sw-clip-clear");
+    rt.frame(0.16);
+    assert!(rt.find("sw-confirm-dialog").is_some());
+    assert_eq!(rt.state.diagnostics.clipboard_total, history_before);
+    rt.update(|s, tx| {
+        assert!(s.handle_key(&KeyEvent::from(Key::Enter), tx));
+        assert!(s.handle_key(&KeyEvent::from(Key::Escape), tx));
+    });
+    assert_eq!(rt.state.diagnostics.clipboard_total, history_before);
+    click_key_sw(&mut rt, "sw-clip-clear");
+    click_key_sw(&mut rt, "sw-confirm-delete");
     rt.frame(0.17);
     assert_eq!(
         rt.state.diagnostics.clipboard_total,
@@ -1139,6 +1302,37 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
     // Favorites tab: Safari 权限引导 + 自定义收藏增删 + 空表校验
     click_key_sw(&mut rt, "sw-tab-favorites");
     rt.frame(0.24);
+    click_key_sw(&mut rt, "sw-add-bm-source");
+    rt.frame(0.01);
+    let (_, opts) = rt.file_dialog().expect("应打开系统来源选择器");
+    assert!(opts.allow_directories && !opts.add_to_recent);
+    rt.resolve_file_dialog(None).unwrap();
+    rt.frame(0.01);
+    let paths = |state: &crate::SettingsWindowState| {
+        state
+            .model
+            .rows
+            .iter()
+            .find(|r| r.key.as_ref() == "module.favorites.extra_dirs")
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(
+        paths(&rt.state),
+        SettingValue::String("~/chrome-extra".into())
+    );
+    for _ in 0..2 {
+        click_key_sw(&mut rt, "sw-add-bm-source");
+        rt.frame(0.01);
+        rt.resolve_file_dialog(Some("/Users/example/Documents/我的书签.html".into()))
+            .unwrap();
+        rt.frame(0.01);
+        assert_eq!(
+            paths(&rt.state),
+            SettingValue::String("~/chrome-extra:/Users/example/Documents/我的书签.html".into())
+        );
+    }
     click_key_sw(&mut rt, "sw-bsrc-perm-1");
     click_key_sw(&mut rt, "sw-fav-add"); // 空输入报错
     rt.frame(0.26);
@@ -1158,6 +1352,15 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
     click_key_sw(&mut rt, "sw-fav-edit-0");
     rt.frame(0.285);
     assert!(rt.state.editing_custom_favorite.is_some());
+    rt.update(|s, tx| {
+        assert!(s.fav_title.focused);
+        let mut tab = KeyEvent::from(Key::Tab);
+        assert!(s.handle_key(&tab, tx));
+        assert!(s.fav_alias.focused);
+        tab.mods.shift = true;
+        assert!(s.handle_key(&tab, tx));
+        assert!(s.fav_title.focused);
+    });
     click_key_sw(&mut rt, "sw-fav-cancel-edit");
     rt.frame(0.288);
     assert!(rt.state.editing_custom_favorite.is_none());
@@ -1174,9 +1377,15 @@ fn headless_settings_window_covers_all_tabs_inline_edits_and_custom_favorites() 
     );
 
     click_key_sw(&mut rt, "sw-fav-del-0");
+    click_key_sw(&mut rt, "sw-confirm-cancel");
+    assert_eq!(rt.state.diagnostics.custom_favorites.len(), 2);
+    click_key_sw(&mut rt, "sw-fav-del-0");
+    click_key_sw(&mut rt, "sw-confirm-delete");
     rt.frame(0.3);
     assert_eq!(rt.state.diagnostics.custom_favorites.len(), 1);
     click_key_sw(&mut rt, "sw-fav-del-0");
+    assert_eq!(rt.state.diagnostics.custom_favorites.len(), 1);
+    click_key_sw(&mut rt, "sw-confirm-delete");
     rt.frame(0.32);
     assert!(rt.state.diagnostics.custom_favorites.is_empty());
 
@@ -1573,8 +1782,13 @@ fn headless_launcher_wox_ergonomics_scroll_wrap_digits_highlights_and_shortcuts(
 
     // 3. 鼠标滚轮平滑翻页超出 VISIBLE_ROWS（6 行）
     rt.update(|s, tx| {
+        assert!(s.handle_input_key(&KeyEvent::from(Key::PageDown), tx));
+        assert_eq!(s.selected, Some(6));
+        assert!(s.handle_input_key(&KeyEvent::from(Key::PageUp), tx));
+        assert_eq!(s.selected, Some(0));
         assert!(s.handle_list_wheel(-50.0, tx));
         assert!(s.scroll_offset >= 1);
+        assert_eq!(s.selected, Some(s.scroll_offset));
         assert!(s.handle_list_wheel(50.0, tx));
         assert_eq!(s.scroll_offset, 0);
     });
@@ -1612,7 +1826,17 @@ fn headless_launcher_wox_ergonomics_scroll_wrap_digits_highlights_and_shortcuts(
         Some(&(ItemId(2), ActionId::PRIMARY))
     );
 
-    // 6. ⌘C 直接动作快捷键（搜索框无文本选区时触发次级动作 ActionId(2)）
+    // 6. ⌘K 与 Tab 共用动作菜单，菜单内仍支持 ⌘C。
+    rt.update(|s, tx| {
+        let mut cmd_k = KeyEvent::from(Key::Text("k".into()));
+        cmd_k.mods.cmd = true;
+        assert!(s.handle_input_key(&cmd_k, tx));
+        assert!(s.core.in_action_menu());
+        assert!(s.handle_input_key(&cmd_k, tx));
+        assert!(!s.core.in_action_menu());
+    });
+
+    // 7. ⌘C 直接动作快捷键（搜索框无文本选区时触发次级动作 ActionId(2)）
     rt.update(|s, tx| {
         let mut cmd_c = KeyEvent::from(Key::Text("c".into()));
         cmd_c.mods.cmd = true;
@@ -1625,6 +1849,15 @@ fn headless_launcher_wox_ergonomics_scroll_wrap_digits_highlights_and_shortcuts(
         }
     });
     assert_eq!(acts.lock().unwrap().last(), Some(&(ItemId(2), ActionId(2))));
+    rt.update(|s, tx| {
+        assert!(s.handle_input_key(&KeyEvent::from(Key::Tab), tx));
+        assert!(s.core.in_action_menu());
+        let mut cmd_c = KeyEvent::from(Key::Text("c".into()));
+        cmd_c.mods.cmd = true;
+        assert!(s.handle_input_key(&cmd_c, tx));
+    });
+    spawner.pump();
+    assert_eq!(acts.lock().unwrap()[3], (ItemId(2), ActionId(2)));
 }
 
 #[test]
@@ -1734,6 +1967,8 @@ fn render_rt_to_png<S: 'static>(
     rt.frame(0.5);
     rt.frame(0.5);
 
+    let issues = crate::layout_audit::layout_violations(&rt.elements(), size);
+    assert!(issues.is_empty(), "{}: {issues:?}", out_path.display());
     let core = rt.core_mut();
     let (lw, lh) = size;
     let pw = (lw * scale).round().max(1.0) as u32;
@@ -1992,7 +2227,7 @@ fn visual_audit_render_all_pages() {
         crate::SETTINGS_TITLEBAR_HEIGHT,
     );
 
-    // 1. 引导向导 4 步（深色 + 步骤1浅色）
+    // 1. 引导向导 4 步（深色 + 浅色）
     let ob_steps = [
         (
             crate::OnboardingStep::WelcomePermissions,
@@ -2010,9 +2245,6 @@ fn visual_audit_render_all_pages() {
     ];
     for (step, name) in ob_steps {
         for dark in [true, false] {
-            if !dark && step != crate::OnboardingStep::WelcomePermissions {
-                continue;
-            }
             let state = crate::SettingsWindowState::new(
                 crate::SettingsWindowMode::Onboarding(step),
                 sample_settings_model(),
@@ -2039,7 +2271,7 @@ fn visual_audit_render_all_pages() {
         }
     }
 
-    // 2. 设置中心 5 个 Tab（深色全量 + 常规浅色）
+    // 2. 设置中心 5 个 Tab（深色 + 浅色）
     let tabs = [
         (crate::SettingsTab::General, "05_settings_general"),
         (crate::SettingsTab::Apps, "06_settings_apps"),
@@ -2049,9 +2281,6 @@ fn visual_audit_render_all_pages() {
     ];
     for (tab, name) in tabs {
         for dark in [true, false] {
-            if !dark && tab != crate::SettingsTab::General {
-                continue;
-            }
             let mut state = crate::SettingsWindowState::new(
                 crate::SettingsWindowMode::Settings,
                 sample_settings_model(),
@@ -2076,29 +2305,64 @@ fn visual_audit_render_all_pages() {
                 scale,
                 Some(chrome),
             );
+            if tab == crate::SettingsTab::Favorites {
+                rt.update(|s, _| {
+                    s.diagnostics
+                        .browser_sources
+                        .retain(|src| src.browser_name == "Safari");
+                    s.diagnostics.browser_bookmark_count = 0;
+                });
+                render_rt_to_png(
+                    &mut rt,
+                    &dir.join(format!("08_settings_missing_chrome_{suffix}.png")),
+                    (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+                    scale,
+                    Some(chrome),
+                );
+                assert!(rt.find("sw-chrome-help").is_some());
+            }
+            if tab == crate::SettingsTab::Clipboard {
+                click_key_sw(&mut rt, "sw-clip-clear");
+                render_rt_to_png(
+                    &mut rt,
+                    &dir.join(format!("07_settings_confirm_clear_{suffix}.png")),
+                    (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+                    scale,
+                    Some(chrome),
+                );
+            }
         }
     }
 
     // 3. 启动器：空态 + Wake 卡片（深/浅）
     for dark in [true, false] {
-        let (state, _) = build_state(true);
-        let mut rt = Runtime::new(
-            state,
-            launcher_view,
-            (WINDOW_WIDTH, WINDOW_HEIGHT),
-            Env {
-                system_dark: dark,
+        for with_wake in [false, true] {
+            let (mut state, _) = build_state(with_wake);
+            for (row, name) in state.rows.iter_mut().zip(["日历", "备忘录"]) {
+                row.title = name.into();
+                row.subtitle = None;
+                row.accessory = Some(ResultAccessory::Text("应用".into()));
+            }
+            let size = (WINDOW_WIDTH, state.desired_window_height());
+            let mut rt = Runtime::new(
+                state,
+                launcher_view,
+                size,
+                Env {
+                    system_dark: dark,
+                    scale,
+                },
+            );
+            let suffix = if dark { "dark" } else { "light" };
+            let mode = if with_wake { "wake" } else { "home" };
+            render_rt_to_png(
+                &mut rt,
+                &dir.join(format!("10_launcher_{mode}_{suffix}.png")),
+                size,
                 scale,
-            },
-        );
-        let suffix = if dark { "dark" } else { "light" };
-        render_rt_to_png(
-            &mut rt,
-            &dir.join(format!("10_launcher_wake_{suffix}.png")),
-            (WINDOW_WIDTH, WINDOW_HEIGHT),
-            scale,
-            None,
-        );
+                None,
+            );
+        }
     }
 
     // 4. 启动器：剪贴板分栏预览 + 动作菜单 + 行内别名输入 + 搜索高亮
@@ -2130,7 +2394,35 @@ fn visual_audit_render_all_pages() {
         core.open_session();
         core.input_changed("c ".into());
         spawner.pump();
-        while let Ok(ev) = rx.try_recv() {
+        // 从查询回执注入示例，动作菜单和别名编辑也显示相同记录。
+        let mut note = ResultPresentation::new("下周计划");
+        note.glyph = Some("⎘".into());
+        note.subtitle = Some("备忘录".into());
+        note.accessory = Some(ResultAccessory::Text("刚刚".into()));
+        note.preview = Some(ResultPreview::Text {
+            content:
+                "下周计划\n\n周一  10:00  产品例会\n周三  14:00  设计评审\n周五  16:30  版本回顾"
+                    .into(),
+            metadata: vec![
+                ("类型".into(), "文本".into()),
+                ("来源应用".into(), "备忘录".into()),
+                ("时间".into(), "刚刚".into()),
+            ],
+        });
+        let mut link = ResultPresentation::new("https://docs.rs/");
+        link.glyph = Some("↗".into());
+        link.subtitle = Some("Safari".into());
+        link.accessory = Some(ResultAccessory::Text("4 分钟前".into()));
+        while let Ok(mut ev) = rx.try_recv() {
+            if let sakana_core::CoreEvent::QueryCompleted {
+                result: Ok(resp), ..
+            } = &mut ev
+            {
+                resp.items = vec![
+                    ModuleItem::new(ItemId(1), note.clone()),
+                    ModuleItem::new(ItemId(2), link.clone()),
+                ];
+            }
             core.handle_event(ev);
         }
         let mut state = LauncherState::new(core);

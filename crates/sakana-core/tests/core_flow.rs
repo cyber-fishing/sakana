@@ -1961,6 +1961,9 @@ fn global_mixed_search_merges_scores_suppresses_fallback_and_routes_shortcuts_an
 
     core.input_changed("rust".into());
     spawner.poll_all();
+    assert!(core.handle_event(rx.try_recv().unwrap()));
+    assert!(core.session().unwrap().results_pending);
+    assert_eq!(results(&core), 0, "书签查询结束前不能激活网页搜索");
     drain(&mut core, &mut rx);
     let results = &core.session().unwrap().results;
     assert_eq!(results.len(), 1);
@@ -1978,4 +1981,95 @@ fn global_mixed_search_merges_scores_suppresses_fallback_and_routes_shortcuts_an
         &[("favorites:rust".to_string(), ActionId(7))]
     );
     assert!(app_acts.lock().unwrap().is_empty());
+
+    // 附加源失败时不丢失已返回的默认模块结果。
+    core.open_with_input("missing".into());
+    spawner.poll_all();
+    assert!(core.handle_event(rx.try_recv().unwrap()));
+    assert_eq!(core.session().unwrap().results.len(), 0);
+    let mut secondary = rx.try_recv().unwrap();
+    if let CoreEvent::QueryCompleted { result, .. } = &mut secondary {
+        *result = Err(ModuleError::Unavailable("offline".into()));
+    }
+    assert!(core.handle_event(secondary));
+    let session = core.session().unwrap();
+    assert!(!session.results_pending);
+    assert_eq!(session.selected_item().unwrap().id(), ItemId(99));
+}
+
+#[test]
+fn explicit_selection_follows_owner_and_id_across_partial_results_and_repeated_shortcuts() {
+    let spawner = ManualSpawner::new();
+    let mut reg = ModuleRegistry::new();
+    let activations = Arc::new(Mutex::new(Vec::new()));
+    // 两个模块返回相同 ItemId，第二批命中的分数更高。
+    for (id, trigger, score) in [("app", None, 50), ("favorites", Some("f"), 100)] {
+        reg.register(Box::new(GlobalParticipantModule {
+            id,
+            trigger,
+            global: true,
+            score,
+            activations: Arc::clone(&activations),
+        }))
+        .unwrap();
+    }
+    let mut core = Core::new(test_config(), reg, spawner.clone()).unwrap();
+    let mut rx = core.take_event_receiver();
+    core.open_with_input("rust".into());
+    spawner.poll_all();
+    assert!(core.handle_event(rx.try_recv().unwrap()));
+    core.select_index(0);
+    drain(&mut core, &mut rx);
+    assert_eq!(selected(&core), Some(1));
+    let item = core.session().unwrap().selected_item().unwrap();
+    assert_eq!(core.present(item).unwrap().title.as_ref(), "app:rust");
+
+    // 菜单打开后，另一批结果占满预算时仍应操作原来选中的应用。
+    core.apply_setting(KEY_RESULT_LIMIT, SettingValue::Integer(5))
+        .unwrap();
+    core.input_changed("docs".into());
+    spawner.poll_all();
+    assert!(core.handle_event(rx.try_recv().unwrap()));
+    core.open_action_menu();
+    core.action_menu_select_next();
+    let mut secondary = rx.try_recv().unwrap();
+    if let CoreEvent::QueryCompleted {
+        result: Ok(resp), ..
+    } = &mut secondary
+    {
+        resp.items.extend(
+            (2..=5).map(|id| ModuleItem::new(ItemId(id), format!("bookmark{id}")).with_score(100)),
+        );
+    }
+    assert!(core.handle_event(secondary));
+    let menu = core.action_menu_model().unwrap();
+    assert_eq!(menu.item_title.as_ref(), "app:docs");
+    assert_eq!(menu.selected, 1);
+    assert_eq!(results(&core), 5);
+    assert_eq!(selected(&core), Some(4));
+    core.activate_action_menu_selection();
+    spawner.poll_all();
+    drain(&mut core, &mut rx);
+    assert_eq!(
+        activations.lock().unwrap().as_slice(),
+        &[("app:docs".to_owned(), ActionId(7))]
+    );
+
+    core.apply_setting("module.favorites.trigger", SettingValue::String("/".into()))
+        .unwrap();
+    let (module, _, trigger) = core.launcher_shortcuts().next().unwrap();
+    assert_eq!(trigger, "/");
+    let module = module.clone();
+    core.open_module(module.clone());
+    core.open_module(module.clone());
+    spawner.poll_all();
+    assert!(
+        !core.handle_event(rx.try_recv().unwrap()),
+        "前一次唤起的回执必须作废"
+    );
+    assert!(core.handle_event(rx.try_recv().unwrap()));
+    let session = core.session().unwrap();
+    assert_eq!(session.active_module, module);
+    assert!(session.raw_input.is_empty());
+    assert_eq!(session.selected, Some(0));
 }

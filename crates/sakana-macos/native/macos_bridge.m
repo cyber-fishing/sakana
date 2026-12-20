@@ -601,6 +601,14 @@ int sakana_workspace_icon_png(
 // 5. 前台应用与运行中应用查询 / 优雅退出（NSWorkspace / NSRunningApplication）
 // ---------------------------------------------------------------------------
 
+// 主快捷键唤起时读取当前应用声明的系统显示模式，不扫描窗口或请求额外权限。
+int sakana_frontmost_is_fullscreen(void) {
+    if (![NSThread isMainThread] || NSApp == nil) {
+        return 0;
+    }
+    return (NSApp.currentSystemPresentationOptions & NSApplicationPresentationFullScreen) != 0;
+}
+
 char *sakana_frontmost_app_info(void) {
     @autoreleasepool {
         @try {

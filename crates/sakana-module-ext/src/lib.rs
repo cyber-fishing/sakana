@@ -338,8 +338,8 @@ impl Module for ExtModule {
             .clone();
         vec![SettingSpec {
             key: SettingKey(Arc::from("module.ext.dir")),
-            label: "扩展 · 扩展目录（TOML 命令包）".into(),
-            description: Some("放入 `*.toml` 即可按需加载，休眠期 0 内存占用".into()),
+            label: "扩展目录".into(),
+            description: Some("只添加来源可信的命令文件。脚本会在本机运行。".into()),
             kind: SettingKind::Path,
             default: SettingValue::Path(dir),
             apply_policy: ApplyPolicy::Immediate,

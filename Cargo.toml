@@ -15,7 +15,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.9.0"
+version = "0.10.0"
 
 [workspace.dependencies]
 sakana-protocol = { path = "crates/sakana-protocol" }
@@ -39,6 +39,8 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "959f2f0f07448ce17909e
     "full-runtime",
     "gif",
     "headless",
+    "icons",
+    "native-file-dialog",
     "jpeg",
     "layer-effects",
     "metal-backend",
@@ -61,6 +63,7 @@ futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 pinyin = "0.10"
 plist = "1"
+quick-xml = "0.42"
 rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

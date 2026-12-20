@@ -22,6 +22,12 @@ use std::time::Duration;
 pub const VISIBLE_ROWS: usize = 6;
 pub const WINDOW_WIDTH: f32 = 680.0;
 pub const WINDOW_HEIGHT: f32 = 440.0;
+pub(crate) const HEADER_H: f32 = 56.0;
+pub(crate) const FOOTER_H: f32 = 39.0;
+pub(crate) const ROW_H: f32 = 52.0;
+pub(crate) const ROW_GAP: f32 = 3.0;
+pub(crate) const LIST_PAD: f32 = 8.0;
+const WIDGET_H: f32 = 76.0;
 /// 默认查询防抖；实际窗口由 `core.query_debounce_ms` 设置决定。
 pub const QUERY_DEBOUNCE: Duration = Duration::from_millis(sakana_core::DEFAULT_QUERY_DEBOUNCE_MS);
 const QUERY_WAKE_KEY: WakeKey = WakeKey::new(0x5341_4b41_4e41_5155);
@@ -114,9 +120,30 @@ impl LauncherState {
         }
     }
 
-    /// 桌面宿主启用：按结果条数与预览形态动态伸缩启动器窗口高度（152–440pt）。
+    /// 桌面宿主启用：按结果条数与预览形态动态伸缩启动器窗口高度。
     pub fn set_dynamic_resize(&mut self, enabled: bool) {
         self.dynamic_resize = enabled;
+    }
+
+    pub(crate) fn show_widgets(&self) -> bool {
+        self.modal_badge.is_none() && self.query.text.is_empty() && !self.wake_widgets.is_empty()
+    }
+
+    pub(crate) fn visible_rows(&self) -> usize {
+        if self.show_widgets() {
+            VISIBLE_ROWS - 2
+        } else {
+            VISIBLE_ROWS
+        }
+    }
+
+    pub(crate) fn list_height(&self) -> f32 {
+        let n = self.rows.len().min(self.visible_rows()) as f32;
+        if n == 0.0 {
+            94.0
+        } else {
+            n * (ROW_H + ROW_GAP) - ROW_GAP + LIST_PAD * 2.0
+        }
     }
 
     pub fn desired_window_height(&self) -> f32 {
@@ -126,22 +153,42 @@ impl LauncherState {
             || self
                 .selected
                 .and_then(|i| self.rows.get(i))
-                .and_then(|r| r.preview.as_ref())
-                .is_some()
+                .is_some_and(|r| r.preview.is_some())
         {
             return WINDOW_HEIGHT;
         }
-        let wake_h = if self.query.text.is_empty() && !self.wake_widgets.is_empty() {
-            76.0
-        } else {
-            0.0
-        };
-        let list_h = if self.rows.is_empty() {
-            66.0
-        } else {
-            (self.rows.len().min(VISIBLE_ROWS) as f32) * 55.0 + 16.0
-        };
-        (86.0 + wake_h + list_h).clamp(152.0, WINDOW_HEIGHT)
+        let wake_h = if self.show_widgets() { WIDGET_H } else { 0.0 };
+        (HEADER_H + FOOTER_H + 2.0 + wake_h + self.list_height()).min(WINDOW_HEIGHT)
+    }
+
+    pub fn open_module(&mut self, id: ModuleId, tx: &mut Tx) {
+        self.open_module_with_query(id, String::new(), tx);
+    }
+
+    pub fn open_module_with_query(&mut self, id: ModuleId, query: String, tx: &mut Tx) {
+        self.cancel_ime_for_transition();
+        self.core.open_module_with_query(id, query);
+        self.after_core_change(true, tx);
+    }
+
+    pub(crate) fn replace_query(&mut self, input: String, tx: &mut Tx) {
+        if self.g2_node() == G2Node::SearchInput {
+            self.cancel_ime_for_transition();
+            self.core.input_changed(input);
+            self.after_core_change(true, tx);
+        }
+    }
+
+    pub(crate) fn toggle_actions(&mut self, tx: &mut Tx) {
+        match self.g2_node() {
+            G2Node::ActionMenuOverlay => self.core.close_action_menu(),
+            G2Node::SearchInput => {
+                self.flush_query_now(tx);
+                self.core.open_action_menu();
+            }
+            _ => return,
+        }
+        self.after_core_change(true, tx);
     }
 
     pub fn set_effect_handler(&mut self, handler: EffectHandler) {
@@ -429,7 +476,8 @@ impl LauncherState {
                 false
             }
             Ime::Disabled => {
-                if self.g3_ime == G3Node::ImeComposing {
+                if self.g3_node() == G3Node::ImeComposing {
+                    self.query.cancel_composition();
                     self.preedit.clear();
                     self.set_g3_ime("ime_cancel_or_blur", G3Node::ImeCancelledDrain, Vec::new());
                     if !self.core.is_visible() {
@@ -518,8 +566,9 @@ impl LauncherState {
                     }
                     _ => {}
                 }
+                // 自定义输入回调也要按插入点和选区提交，避免把中文一律追加到末尾。
                 if !text.is_empty() {
-                    self.query.text.push_str(text);
+                    self.query.insert(text);
                     self.on_query_text_changed(tx);
                 }
                 true
@@ -617,8 +666,12 @@ impl LauncherState {
             tx.cancel_wake(QUERY_WAKE_KEY);
         }
         let prev_scroll = self.scroll_offset;
+        let prev_selection = self.selected;
         if changed {
             self.refresh_snapshot();
+        }
+        if self.selected != prev_selection {
+            tx.scroll_to("preview-scroll", 0.0, 0.0);
         }
         if self.scroll_offset != prev_scroll {
             tx.settle();
@@ -720,6 +773,7 @@ impl LauncherState {
             self.rows_module = None;
             self.selected = None;
             self.scroll_offset = 0;
+            self.wheel_accum = 0.0;
             self.modal_badge = None;
             self.wake_widgets.clear();
             self.error = None;
@@ -746,7 +800,11 @@ impl LauncherState {
             self.prompt_edit.focused = false;
             self.prompt_signature = None;
         }
-        self.modal_badge = self.core.active_modal_badge();
+        let badge = self.core.active_modal_badge();
+        if self.modal_badge != badge || self.core.has_deferred_query() {
+            self.wheel_accum = 0.0;
+        }
+        self.modal_badge = badge;
         self.wake_widgets = self.core.wake_widgets();
         self.error = session.error.as_ref().map(ToString::to_string);
 
@@ -768,36 +826,37 @@ impl LauncherState {
 
         let selected = session.selected;
         let active_module = session.active_module.clone();
-        let items = session.results.clone();
-        self.rows = items
+        self.rows = session
+            .results
             .iter()
             .filter_map(|item| self.core.present(item))
             .collect();
         self.rows_module = Some(active_module);
         self.selected = selected.filter(|&i| i < self.rows.len());
 
-        // 预上传可见行图标和选中项预览缩略图，避免 view() 需要可变借用。
+        self.sync_viewport();
+    }
+
+    fn sync_viewport(&mut self) {
+        let visible = self.visible_rows();
+        self.scroll_offset = self
+            .scroll_offset
+            .min(self.rows.len().saturating_sub(visible));
         match self.selected {
             None => self.scroll_offset = 0,
             Some(sel) => {
                 if sel < self.scroll_offset {
                     self.scroll_offset = sel;
-                } else if sel >= self.scroll_offset + VISIBLE_ROWS {
-                    self.scroll_offset = sel + 1 - VISIBLE_ROWS;
+                } else if sel >= self.scroll_offset + visible {
+                    self.scroll_offset = sel + 1 - visible;
                 }
             }
         }
-        let end = (self.scroll_offset + VISIBLE_ROWS).min(self.rows.len());
-        let icons_to_upload: Vec<IconImage> = self.rows[self.scroll_offset..end]
-            .iter()
-            .filter_map(|r| {
-                r.icon
-                    .as_ref()
-                    .map(|sakana_protocol::ResultIcon::Raster(img)| img.clone())
-            })
-            .collect();
-        for img in &icons_to_upload {
-            let _ = self.icon_cache.get_or_upload(img);
+        let end = (self.scroll_offset + visible).min(self.rows.len());
+        for row in &self.rows[self.scroll_offset..end] {
+            if let Some(sakana_protocol::ResultIcon::Raster(icon)) = &row.icon {
+                let _ = self.icon_cache.get_or_upload(icon);
+            }
         }
         if let Some(sel) = self.selected
             && let Some(sakana_protocol::ResultPreview::Image {
@@ -805,8 +864,7 @@ impl LauncherState {
                 ..
             }) = self.rows.get(sel).and_then(|r| r.preview.as_ref())
         {
-            let thumb_clone = thumb.clone();
-            let _ = self.icon_cache.get_or_upload(&thumb_clone);
+            let _ = self.icon_cache.get_or_upload(thumb);
         }
     }
 
@@ -894,7 +952,7 @@ impl LauncherState {
                         && !ev.mods.alt =>
                 {
                     self.prompt_edit.focused = true;
-                    self.prompt_edit.text.push_str(t);
+                    self.prompt_edit.insert(t);
                     self.record_ui_g2(
                         G2Node::InlinePromptOverlay,
                         "prompt_edit",
@@ -905,7 +963,7 @@ impl LauncherState {
                 }
                 Key::Backspace if !self.prompt_edit.focused => {
                     self.prompt_edit.focused = true;
-                    self.prompt_edit.text.pop();
+                    let _ = self.prompt_edit.key(ev, None);
                     self.record_ui_g2(
                         G2Node::InlinePromptOverlay,
                         "prompt_edit",
@@ -918,7 +976,23 @@ impl LauncherState {
             };
         }
 
+        let shortcut = key_event_to_action_shortcut(ev);
+        let action_key = shortcut == Some(ProtoShortcut::cmd(ProtoKey::Char('k')));
         if self.core.in_action_menu() {
+            if let Some(sc) = shortcut
+                && let Some(index) = self
+                    .core
+                    .session()
+                    .and_then(|s| s.action_menu.as_ref())
+                    .and_then(|menu| menu.actions.iter().position(|a| a.shortcut == Some(sc)))
+            {
+                self.select_and_activate_action_menu(index, tx);
+                return true;
+            }
+            if action_key || matches!(ev.key, Key::Escape | Key::Tab) {
+                self.toggle_actions(tx);
+                return true;
+            }
             let ctrl_next = ev.mods.ctrl
                 && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("n") || t.eq_ignore_ascii_case("j"));
             let ctrl_prev = ev.mods.ctrl
@@ -938,12 +1012,6 @@ impl LauncherState {
             return match ev.key {
                 Key::Enter => {
                     self.core.activate_action_menu_selection();
-                    self.after_core_change(true, tx);
-                    true
-                }
-                Key::Escape | Key::Tab => {
-                    tx.motion(rune::tok::motion::SNAPPY);
-                    self.core.close_action_menu();
                     self.after_core_change(true, tx);
                     true
                 }
@@ -968,11 +1036,15 @@ impl LauncherState {
             self.set_g3_ime("next_clean_input", G3Node::UserSwitchedIme, Vec::new());
         }
 
-        // ⌘1–⌘9 / ⌥1–⌥9 一键直达当前可视列表对应行
+        if action_key {
+            self.toggle_actions(tx);
+            return true;
+        }
+        // 数字键仅作用于能看见的结果，不能激活屏外项目。
         if let Some(slot) = quick_digit_slot(ev) {
             self.flush_query_now(tx);
             let target = self.scroll_offset + slot;
-            if target < self.rows.len() {
+            if slot < self.visible_rows() && target < self.rows.len() {
                 self.core.select_index(target);
                 self.core.activate_selected();
                 self.after_core_change(true, tx);
@@ -997,7 +1069,7 @@ impl LauncherState {
         }
 
         // 模块直接动作快捷键（⌘P 置顶 / ⌘⌫ 删除 / ⌘R 显示 / ⌘C 复制 / ⌘E 改别名 / ⌘⇧↵ 次级粘贴）
-        if let Some(sc) = key_event_to_action_shortcut(ev) {
+        if let Some(sc) = shortcut {
             let is_copy_with_text_sel = sc == ProtoShortcut::cmd(ProtoKey::Char('c'))
                 && self.query.anchor != self.query.focus;
             if !is_copy_with_text_sel {
@@ -1018,11 +1090,21 @@ impl LauncherState {
                 self.step_selection_wrap(false, tx);
                 true
             }
+            Key::PageUp | Key::PageDown => {
+                if let Some(sel) = self.selected {
+                    let page = self.visible_rows();
+                    let index = if ev.key == Key::PageUp {
+                        sel.saturating_sub(page)
+                    } else {
+                        sel + page
+                    };
+                    self.core.select_index(index);
+                    self.after_selection_change(tx);
+                }
+                true
+            }
             Key::Tab => {
-                tx.motion(rune::tok::motion::SNAPPY);
-                self.flush_query_now(tx);
-                self.core.open_action_menu();
-                self.after_core_change(true, tx);
+                self.toggle_actions(tx);
                 true
             }
             Key::Escape => {
@@ -1045,13 +1127,13 @@ impl LauncherState {
                 if !self.query.focused && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt =>
             {
                 self.query.focused = true;
-                self.query.text.push_str(t);
+                self.query.insert(t);
                 self.on_query_text_changed(tx);
                 true
             }
             Key::Backspace if !self.query.focused => {
                 self.query.focused = true;
-                self.query.text.pop();
+                let _ = self.query.key(ev, None);
                 self.on_query_text_changed(tx);
                 true
             }
@@ -1059,61 +1141,62 @@ impl LauncherState {
         }
     }
 
+    // 选中行变化时复用展示快照。尤其避免每次方向键都重新读取并解码收藏图片。
+    fn after_selection_change(&mut self, tx: &mut Tx) {
+        let Some(index) = self.core.session().and_then(|s| s.selected) else {
+            return;
+        };
+        if self.selected != Some(index) {
+            tx.scroll_to("preview-scroll", 0.0, 0.0);
+        }
+        self.selected = Some(index);
+        self.sync_viewport();
+        self.after_core_change(false, tx);
+        tx.settle();
+    }
+
     fn step_selection_wrap(&mut self, forward: bool, tx: &mut Tx) {
         let len = self.rows.len();
         if len == 0 {
             return;
         }
-        let prev_offset = self.scroll_offset;
         match (forward, self.selected) {
             (true, Some(cur)) if cur + 1 >= len => self.core.select_index(0),
             (true, _) => self.core.select_next(),
             (false, Some(0)) => self.core.select_index(len - 1),
             (false, _) => self.core.select_prev(),
         }
-        self.after_core_change(true, tx);
-        if self.scroll_offset == prev_offset {
-            tx.motion(rune::tok::motion::SNAPPY);
-        } else {
-            tx.settle();
-        }
+        self.after_selection_change(tx);
     }
 
-    /// 鼠标滚轮 / 触控板在结果列表上平滑滚动视窗（超出 `VISIBLE_ROWS` 时生效）。
+    /// 触控板滚动保持选中行在窗口内的相对位置，保证回车、预览与快捷键一致。
     pub fn handle_list_wheel(&mut self, dy: f32, tx: &mut Tx) -> bool {
-        if self.rows.len() <= VISIBLE_ROWS || !dy.is_finite() || dy == 0.0 {
+        let visible = self.visible_rows();
+        if self.g2_node() != G2Node::SearchInput
+            || self.rows.len() <= visible
+            || !dy.is_finite()
+            || dy == 0.0
+        {
             return false;
         }
+        let Some(sel) = self.core.session().and_then(|s| s.selected) else {
+            return false;
+        };
         self.wheel_accum += dy;
-        let threshold = 24.0;
-        let max_offset = self.rows.len().saturating_sub(VISIBLE_ROWS);
-        let prev = self.scroll_offset;
-        if self.wheel_accum <= -threshold {
-            let steps = ((-self.wheel_accum) / threshold) as usize;
-            self.wheel_accum += (steps as f32) * threshold;
-            self.scroll_offset = (self.scroll_offset + steps).min(max_offset);
-        } else if self.wheel_accum >= threshold {
-            let steps = (self.wheel_accum / threshold) as usize;
-            self.wheel_accum -= (steps as f32) * threshold;
-            self.scroll_offset = self.scroll_offset.saturating_sub(steps);
+        let steps = (self.wheel_accum / 24.0).trunc() as isize;
+        self.wheel_accum %= 24.0;
+        let offset = self
+            .scroll_offset
+            .saturating_add_signed(steps.saturating_neg())
+            .min(self.rows.len() - visible);
+        if offset == self.scroll_offset {
+            return false;
         }
-        if self.scroll_offset != prev {
-            tx.settle();
-            let end = (self.scroll_offset + VISIBLE_ROWS).min(self.rows.len());
-            let icons: Vec<IconImage> = self.rows[self.scroll_offset..end]
-                .iter()
-                .filter_map(|r| {
-                    r.icon
-                        .as_ref()
-                        .map(|sakana_protocol::ResultIcon::Raster(img)| img.clone())
-                })
-                .collect();
-            for img in icons {
-                let _ = self.icon_cache.get_or_upload(&img);
-            }
-            return true;
-        }
-        false
+        self.core
+            .select_index(offset + sel.saturating_sub(self.scroll_offset));
+        self.scroll_offset = offset;
+        self.after_selection_change(tx);
+        true
     }
 
     /// 单击结果行：未选中行先切换选中以便预览（避免误关窗粘贴）；再次点击已选中行立即执行。
@@ -1129,12 +1212,8 @@ impl LauncherState {
             self.core.activate_selected();
             self.after_core_change(true, tx);
         } else {
-            let prev_offset = self.scroll_offset;
             self.core.select_index(index);
-            self.after_core_change(true, tx);
-            if self.scroll_offset == prev_offset {
-                tx.motion(rune::tok::motion::SNAPPY);
-            }
+            self.after_selection_change(tx);
         }
     }
 
@@ -1266,11 +1345,17 @@ impl LauncherState {
             Key::Down => {
                 self.core.settings_select_next();
                 self.after_core_change(true, tx);
+                if let Some(m) = self.settings_model() {
+                    tx.scroll_into_view(format!("setting-row-{}", m.selected));
+                }
                 true
             }
             Key::Up => {
                 self.core.settings_select_prev();
                 self.after_core_change(true, tx);
+                if let Some(m) = self.settings_model() {
+                    tx.scroll_into_view(format!("setting-row-{}", m.selected));
+                }
                 true
             }
             Key::Enter => {
@@ -1573,7 +1658,7 @@ pub(crate) fn key_event_to_hotkey(ev: &KeyEvent) -> Option<Hotkey> {
 }
 
 fn quick_digit_slot(ev: &KeyEvent) -> Option<usize> {
-    if !(ev.mods.cmd || ev.mods.alt) || ev.mods.ctrl || ev.mods.shift {
+    if !(ev.mods.cmd || ev.mods.logo || ev.mods.alt) || ev.mods.ctrl || ev.mods.shift {
         return None;
     }
     let ch = match &ev.key {

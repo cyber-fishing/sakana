@@ -11,6 +11,11 @@ use std::pin::Pin;
 pub trait LauncherModule: Module {
     fn launcher_descriptor(&self) -> LauncherDescriptor;
 
+    /// 与搜索框共享该模块的类型过滤词，避免鼠标和键盘使用两套语法。
+    fn query_filters(&self) -> &'static [QueryFilter] {
+        &[]
+    }
+
     fn query(&mut self, ctx: QueryContext) -> QueryFuture;
 
     fn present(&self, item: &ModuleItem) -> ResultPresentation;
@@ -31,6 +36,32 @@ pub trait LauncherModule: Module {
                 "当前模块不支持行内输入提交".into(),
             ))
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct QueryFilter {
+    pub label: &'static str,
+    pub token: &'static str,
+    pub aliases: &'static [&'static str],
+}
+
+impl QueryFilter {
+    /// 最后一个类型词生效。未知词保留为搜索内容。
+    pub fn split(filters: &[Self], input: &str) -> (Option<&'static str>, String) {
+        let mut active = None;
+        let mut terms = Vec::new();
+        for word in input.split_whitespace() {
+            if let Some(filter) = filters.iter().find(|f| {
+                f.token.eq_ignore_ascii_case(word)
+                    || f.aliases.iter().any(|a| a.eq_ignore_ascii_case(word))
+            }) {
+                active = Some(filter.token);
+            } else {
+                terms.push(word);
+            }
+        }
+        (active, terms.join(" "))
     }
 }
 

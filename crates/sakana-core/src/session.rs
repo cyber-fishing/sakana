@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub struct SessionId(pub u64);
 
 /// 次级动作菜单(Tab 打开):打开时对选中项快照
-/// `Module::actions`(同步、廉价);输入变化或新结果提交即关。
+/// `Module::actions`(同步、廉价)，输入变化或所属条目被替换时关闭。
 pub struct ActionMenuState {
     pub actions: Vec<ActionDescriptor>,
     pub selected: usize,
@@ -53,6 +53,8 @@ pub struct SessionState {
     pub merged_batches: HashMap<ModuleId, Vec<ModuleItem>>,
     pub results: Vec<ModuleItem>,
     pub selected: Option<usize>,
+    /// 用户主动移动过选择或打开了动作菜单，后续结果合并需跟随该条目。
+    pub(crate) selection_explicit: bool,
     pub error: Option<ModuleError>,
     /// 当前 generation 有 query 在途、结果尚未提交。§102 要求输入
     /// 变化立即清空 results(激活安全),但视图层若把"已清空"立刻
@@ -85,6 +87,7 @@ impl SessionState {
             merged_batches: HashMap::new(),
             results: Vec::new(),
             selected: None,
+            selection_explicit: false,
             error: None,
             results_pending: false,
             activation_in_flight: false,
