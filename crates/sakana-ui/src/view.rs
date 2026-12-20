@@ -66,6 +66,31 @@ fn scope_shortcuts(s: &LauncherState, p: &Palette) -> El {
     let mut bar = row().gap(4.0).center_y().no_window_drag().shrink_by(0.0);
     for (id, name, trigger) in s.core.launcher_shortcuts().take(3) {
         let id = id.clone();
+        if let Some(filter) = s.core.home_filter(&id) {
+            let target = id.clone();
+            bar = bar.child(
+                row()
+                    .key(format!("scope-filter-{}", filter.token))
+                    .role("button")
+                    .label(format!("打开{}", filter.label))
+                    .h(30.0)
+                    .px(7.0)
+                    .gap(4.0)
+                    .radius(7.0)
+                    .center_y()
+                    .hover_fill(p.hover_bg)
+                    .child(icon(&icons::STAR, 14.0).color(p.accent))
+                    .child(
+                        text(filter.label)
+                            .font(FONT_LABEL)
+                            .color(p.text)
+                            .single_line(),
+                    )
+                    .on_press(move |st: &mut LauncherState, tx: &mut Tx| {
+                        st.open_module_with_query(target.clone(), format!("{} ", filter.token), tx);
+                    }),
+            );
+        }
         let word = trigger.chars().last().is_some_and(char::is_alphanumeric);
         let hint = if word {
             format!("{trigger} 空格")
@@ -155,7 +180,7 @@ fn search_view(s: &LauncherState, p: &Palette) -> El {
         G1Node::SearchClipboard => "搜索剪贴板历史",
         G1Node::SearchFavorites => "搜索收藏、别名或浏览器书签",
         G1Node::SearchExt => "搜索扩展命令，空格后输入参数",
-        _ => "搜索应用、书签，或输入算式",
+        _ => "搜索应用、书签或算式",
     };
     let search_input = text_input(&s.query, FONT_INPUT)
         .key("search-input")
@@ -320,6 +345,7 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
             .core
             .session()
             .is_some_and(|session| session.results_pending);
+        let mut offer_bookmark_settings = false;
         let (title, detail) = if pending {
             ("正在搜索…", "")
         } else if s.error.is_some() {
@@ -329,10 +355,10 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
             && words.is_empty()
         {
             match source {
-                "@bm" => (
-                    "没有读到浏览器书签",
-                    "打开设置 → 收藏夹，检查书签来源并重新扫描",
-                ),
+                "@bm" => {
+                    offer_bookmark_settings = true;
+                    ("没有读到浏览器书签", "")
+                }
                 "@pinned" => ("没有置顶记录", "在剪贴板中按 ⌘P 收藏常用内容"),
                 _ => ("没有自定义收藏", "打开设置 → 收藏夹，添加链接、路径或片段"),
             }
@@ -360,6 +386,25 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
             .center()
             .gap(6.0)
             .child(text(title).font(FONT_ROW_TITLE).color(p.text_secondary));
+        if offer_bookmark_settings {
+            empty = empty.child(
+                row()
+                    .key("open-bookmark-sources")
+                    .role("button")
+                    .label("查看书签来源")
+                    .h(28.0)
+                    .px(12.0)
+                    .radius(7.0)
+                    .center()
+                    .fill(p.accent_soft)
+                    .hover_fill(p.hover_bg)
+                    .no_window_drag()
+                    .child(text("查看书签来源").font(FONT_LABEL).color(p.accent_ink))
+                    .on_press(|st: &mut LauncherState, tx: &mut Tx| {
+                        st.request_settings_tab(Some(crate::SettingsTab::Favorites), tx);
+                    }),
+            );
+        }
         if !detail.is_empty() {
             empty = empty.child(text(detail).font(FONT_SUB).color(p.text_muted));
         }

@@ -54,6 +54,14 @@ impl LauncherModule for MockModule {
     fn launcher_descriptor(&self) -> LauncherDescriptor {
         self.launcher.clone()
     }
+    fn home_filter(&self) -> Option<QueryFilter> {
+        (self.desc.id.as_str() == "favorites").then_some(QueryFilter {
+            label: "浏览器书签",
+            token: "@bm",
+            aliases: &[],
+        })
+    }
+
     fn query_filters(&self) -> &'static [QueryFilter] {
         if !self.with_preview {
             return &[];
@@ -1047,6 +1055,54 @@ fn headless_onboarding_wizard_walks_all_four_steps_and_completes() {
             open_launcher: false
         }
     )));
+}
+
+#[test]
+fn privacy_buttons_route_by_feature_and_refresh_only_on_return_from_settings() {
+    let mut diag = sample_diagnostics(true);
+    diag.browser_sources[0].permission_denied = true;
+    diag.browser_sources[0].count = 0;
+    diag.browser_bookmark_count = 0;
+    let mut state = crate::SettingsWindowState::new(
+        crate::SettingsWindowMode::Settings,
+        sample_settings_model(),
+        diag,
+    );
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let actions = log.clone();
+    state.set_action_handler(Box::new(move |action| {
+        actions.lock().unwrap().push(action);
+        Ok(crate::SettingsActionOutcome::Pending)
+    }));
+    state.select_tab(crate::SettingsTab::Clipboard);
+    let mut rt = Runtime::new(
+        state,
+        crate::settings_window_view,
+        (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+        Env::new(false, 2.0),
+    );
+    rt.frame(0.0);
+    click_key_sw(&mut rt, "sw-ax-open");
+    rt.update(|state, _| {
+        state.on_window_focus_gained();
+        state.on_window_focus_gained();
+    });
+    click_key_sw(&mut rt, "sw-tab-favorites");
+    rt.frame(0.1);
+    assert!(rt.find("sw-bsrc-perm-0").is_none());
+    assert!(rt.find("sw-bsrc-select-0").is_some());
+    assert!(rt.find("sw-chrome-help").is_some());
+    click_key_sw(&mut rt, "sw-bsrc-perm-1");
+    rt.state.on_window_focus_gained();
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            crate::SettingsAction::OpenAccessibilitySettings,
+            crate::SettingsAction::RefreshDiagnostics,
+            crate::SettingsAction::OpenFullDiskAccessSettings,
+            crate::SettingsAction::RefreshDiagnostics,
+        ]
+    );
 }
 
 #[test]

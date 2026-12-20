@@ -1103,7 +1103,7 @@ impl LauncherModule for ClipboardModule {
 
         let mut list = vec![
             ActionDescriptor::primary(if primary_paste {
-                "粘贴到上个应用"
+                sakana_macos::paste::paste_action_label()
             } else {
                 "复制到剪贴板"
             }),
@@ -1112,7 +1112,7 @@ impl LauncherModule for ClipboardModule {
                 label: if primary_paste {
                     "仅复制到剪贴板".into()
                 } else {
-                    "粘贴到上个应用".into()
+                    sakana_macos::paste::paste_action_label().into()
                 },
                 shortcut: Some(Shortcut::cmd_shift(Key::Enter)),
             },

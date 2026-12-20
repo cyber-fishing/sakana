@@ -16,6 +16,11 @@ pub trait LauncherModule: Module {
         &[]
     }
 
+    /// 模块可将一个常用筛选直接放在启动器首页。
+    fn home_filter(&self) -> Option<QueryFilter> {
+        None
+    }
+
     fn query(&mut self, ctx: QueryContext) -> QueryFuture;
 
     fn present(&self, item: &ModuleItem) -> ResultPresentation;

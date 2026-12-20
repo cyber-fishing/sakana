@@ -411,6 +411,10 @@ impl Core {
             })
     }
 
+    pub fn home_filter(&self, module: &ModuleId) -> Option<QueryFilter> {
+        self.registry.module(module)?.home_filter()
+    }
+
     pub fn query_filters(&self) -> &'static [QueryFilter] {
         self.session
             .as_ref()

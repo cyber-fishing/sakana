@@ -154,40 +154,70 @@ pub fn open_url(url: &str, browser_app: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// 跳转到 macOS「系统设置 → 隐私与安全性 → 辅助功能」面板。
+/// 只接受应用内定义的隐私面板，不能从用户输入拼接系统 URL。
+#[derive(Clone, Copy)]
+enum PrivacyPane {
+    Accessibility,
+    FullDiskAccess,
+}
+
+impl PrivacyPane {
+    fn anchor(self) -> &'static str {
+        match self {
+            Self::Accessibility => "Privacy_Accessibility",
+            Self::FullDiskAccess => "Privacy_AllFiles",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Accessibility => "辅助功能",
+            Self::FullDiskAccess => "完全磁盘访问权限",
+        }
+    }
+
+    fn open_with(self, mut open: impl FnMut(&str) -> bool) -> Result<(), String> {
+        for pane in [
+            "com.apple.settings.PrivacySecurity.extension",
+            "com.apple.preference.security",
+        ] {
+            let uri = format!("x-apple.systempreferences:{pane}?{}", self.anchor());
+            if open(&uri) {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "无法跳转。请打开「系统设置 → 隐私与安全性 → {}」，为 sakana 打开开关。",
+            self.name()
+        ))
+    }
+
+    fn open(self) -> Result<(), String> {
+        if DRY_RUN_FOR_TESTS.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !cfg!(target_os = "macos") {
+            return Err("此权限仅适用于 macOS".into());
+        }
+        self.open_with(|uri| {
+            // open 返回的是系统接受链接的结果，不能据此推断权限已开启。
+            Command::new("/usr/bin/open")
+                .arg(uri)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+}
+
 pub fn open_accessibility_settings() -> Result<(), String> {
-    open_macos_privacy_pane(
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-    )
+    PrivacyPane::Accessibility.open()
 }
 
-/// 跳转到 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」面板。
 pub fn open_full_disk_access_settings() -> Result<(), String> {
-    open_macos_privacy_pane(
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-    )
-}
-
-fn open_macos_privacy_pane(uri: &str) -> Result<(), String> {
-    if DRY_RUN_FOR_TESTS.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("/usr/bin/open")
-            .arg(uri)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("打开系统设置失败: {e}"))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = uri;
-        Err("当前非 macOS 平台，无需授予 macOS 隐私权限".into())
-    }
+    PrivacyPane::FullDiskAccess.open()
 }
 
 #[cfg(test)]
@@ -205,6 +235,50 @@ mod tests {
             PathBuf::from("./-rf")
         );
         assert!(sanitize_path_arg(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn each_privacy_link_opens_the_requested_pane_and_preserves_its_anchor_on_fallback() {
+        for (pane, anchor, name) in [
+            (
+                PrivacyPane::Accessibility,
+                "Privacy_Accessibility",
+                "辅助功能",
+            ),
+            (
+                PrivacyPane::FullDiskAccess,
+                "Privacy_AllFiles",
+                "完全磁盘访问权限",
+            ),
+        ] {
+            for success_at in [1, 2, 3] {
+                let mut attempts = Vec::new();
+                let result = pane.open_with(|url| {
+                    attempts.push(url.to_owned());
+                    attempts.len() == success_at
+                });
+                assert_eq!(attempts.len(), success_at.min(2));
+                assert_eq!(
+                    attempts[0],
+                    format!(
+                        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?{anchor}"
+                    )
+                );
+                if success_at > 1 {
+                    assert_eq!(
+                        attempts[1],
+                        format!("x-apple.systempreferences:com.apple.preference.security?{anchor}")
+                    );
+                }
+                if success_at == 3 {
+                    let error = result.unwrap_err();
+                    assert!(error.contains(&format!("系统设置 → 隐私与安全性 → {name}")));
+                    assert!(error.contains("sakana"));
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
     }
 
     #[test]
