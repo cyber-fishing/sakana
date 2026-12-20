@@ -15,9 +15,10 @@ if [[ ! -f "${DEST}/${ARCHIVE}" ]]; then
   mv "${DEST}/${ARCHIVE}.download" "${DEST}/${ARCHIVE}"
 fi
 printf '%s  %s\n' "$SHA256" "${DEST}/${ARCHIVE}" | shasum -a 256 -c -
-if [[ ! -d "${DEST}/Sparkle.framework" ]]; then
-  tar -xJf "${DEST}/${ARCHIVE}" -C "$DEST"
-fi
-test -d "${DEST}/Sparkle.framework/Headers"
+# CI 缓存可能只保留了 framework 目录或部分符号链接。始终从已校验的归档恢复 SDK 和工具。
+tar -xJf "${DEST}/${ARCHIVE}" -C "$DEST" ./Sparkle.framework ./bin
+test -f "${DEST}/Sparkle.framework/Headers/Sparkle.h"
+test -f "${DEST}/Sparkle.framework/Sparkle"
 test -x "${DEST}/bin/sign_update"
+test -x "${DEST}/bin/generate_appcast"
 printf '%s\n' "$DEST"
