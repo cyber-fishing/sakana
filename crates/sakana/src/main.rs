@@ -23,8 +23,8 @@ use sakana_module_clipboard::image_pipeline::{HELPER_FLAG, run_image_thumb_helpe
 use sakana_module_clipboard::{ClipboardHandle, ClipboardModule, KEY_CLIPBOARD_HOTKEY};
 use sakana_module_ext::{ExtHandle, ExtModule};
 use sakana_module_favorites::{
-    BOOKMARKS, FavoritesHandle, FavoritesModule, KEY_EXTRA_DIRS, KEY_FAVORITES_HOTKEY,
-    SourceScanState,
+    BOOKMARKS, BrowserSourceStatus, FavoritesHandle, FavoritesModule, KEY_EXTRA_DIRS,
+    KEY_FAVORITES_HOTKEY, SourceScanState, installed_without_sources,
 };
 use sakana_protocol::{Hotkey, logln};
 use sakana_ui::{
@@ -303,6 +303,39 @@ fn build_tray_icon() -> TrayIcon {
         .template(true)
 }
 
+fn browser_source_views(
+    sources: Vec<BrowserSourceStatus>,
+    app_roots: &[PathBuf],
+) -> Vec<BrowserSourceInfo> {
+    let installed = installed_without_sources(app_roots, &sources);
+    let mut rows: Vec<_> = sources
+        .into_iter()
+        .map(|src| BrowserSourceInfo {
+            browser_name: src.browser_name,
+            profile: match src.state {
+                SourceScanState::Missing => format!("{} · 未找到书签文件", src.profile),
+                SourceScanState::Encrypted => {
+                    format!("{} · 已加密，可添加导出的 HTML", src.profile)
+                }
+                _ => src.profile,
+            },
+            count: src.count,
+            permission_denied: src.state == SourceScanState::PermissionDenied,
+            parse_error: src.state == SourceScanState::ParseError,
+        })
+        .collect();
+    rows.extend(installed.into_iter().map(|name| BrowserSourceInfo {
+        browser_name: name.into(),
+        profile: "已安装，未找到书签文件".into(),
+        count: 0,
+        permission_denied: false,
+        parse_error: false,
+    }));
+    // Chrome 即使还没有可读取的书签，也能在列表顶部找到。
+    rows.sort_by_key(|row| (row.browser_name != "Chrome", row.count == 0));
+    rows
+}
+
 fn collect_diagnostics(handles: &RuntimeHandles, force_fav_rescan: bool) -> SettingsDiagnostics {
     let clip_stats = handles.clipboard.stats();
     let fav_snap = if force_fav_rescan {
@@ -323,23 +356,12 @@ fn collect_diagnostics(handles: &RuntimeHandles, force_fav_rescan: bool) -> Sett
             alias: item.alias,
         })
         .collect();
-    let browser_sources = fav_snap
-        .browser_sources
-        .into_iter()
-        .map(|src| BrowserSourceInfo {
-            browser_name: src.browser_name,
-            profile: match src.state {
-                SourceScanState::Missing => format!("{} · 未找到书签文件", src.profile),
-                SourceScanState::Encrypted => {
-                    format!("{} · 已加密，请添加导出的 HTML", src.profile)
-                }
-                _ => src.profile,
-            },
-            count: src.count,
-            permission_denied: src.state == SourceScanState::PermissionDenied,
-            parse_error: src.state == SourceScanState::ParseError,
-        })
-        .collect();
+    let app_roots = if cfg!(target_os = "macos") {
+        sakana_macos::apps::default_app_roots()
+    } else {
+        Vec::new()
+    };
+    let browser_sources = browser_source_views(fav_snap.browser_sources, &app_roots);
 
     SettingsDiagnostics {
         is_macos: cfg!(target_os = "macos"),
@@ -1325,6 +1347,39 @@ mod tests {
     }
 
     #[test]
+    fn installed_browser_is_visible_before_first_profile_and_never_hides_real_sources() {
+        let dir = unique_temp_dir("installed-browser");
+        let roots = [dir.join("Applications"), dir.join("user/Applications")];
+        assert!(browser_source_views(vec![], &roots).is_empty());
+        for root in &roots {
+            std::fs::create_dir_all(root.join("Google Chrome.app")).unwrap();
+            let rows = browser_source_views(vec![], &roots);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].browser_name, "Chrome");
+            assert_eq!(rows[0].count, 0);
+            assert!(rows[0].profile.contains("已安装"));
+            std::fs::remove_dir(root.join("Google Chrome.app")).unwrap();
+        }
+        std::fs::create_dir_all(roots[0].join("Google Chrome.app")).unwrap();
+        std::fs::create_dir_all(roots[1].join("Google Chrome.app")).unwrap();
+        assert_eq!(browser_source_views(vec![], &roots).len(), 1);
+        let rows = browser_source_views(
+            vec![BrowserSourceStatus {
+                browser_name: "Chrome".into(),
+                path: dir.join("Default"),
+                profile: "私人".into(),
+                state: SourceScanState::PermissionDenied,
+                count: 0,
+            }],
+            &roots,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].profile, "私人");
+        assert!(rows[0].permission_denied);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn bookmark_filter_reaches_macos_account_bookmarks_beyond_the_result_limit() {
         struct Inline;
         impl TaskSpawner for Inline {
@@ -1336,6 +1391,13 @@ mod tests {
         let home = dir.join("home");
         let profile = home.join("Library/Application Support/Google/Chrome/Profile 3");
         std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(home.join("Applications/Google Chrome.app")).unwrap();
+        let app_roots = [home.join("Applications")];
+        std::fs::write(
+            profile.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","children":[]}}}"#,
+        )
+        .unwrap();
         std::fs::write(
             profile.join("AccountBookmarks"),
             r#"{"roots":{"bookmark_bar":{
@@ -1375,7 +1437,24 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(handle.scan_report().browser_bookmark_count, 1);
+        let report = handle.scan_report();
+        assert_eq!(report.browser_bookmark_count, 1);
+        let rows = browser_source_views(report.browser_sources, &app_roots);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].count, 1);
+        assert!(rows[0].profile.contains("账户"));
+        core.open_session();
+        core.input_changed("Rust 指南".into());
+        while let Ok(event) = rx.try_recv() {
+            core.handle_event(event);
+        }
+        assert!(
+            core.session()
+                .unwrap()
+                .results
+                .iter()
+                .any(|item| { item.owner().is_some_and(|id| id.as_str() == "favorites") })
+        );
         core.open_module("favorites".into());
         while let Ok(event) = rx.try_recv() {
             core.handle_event(event);

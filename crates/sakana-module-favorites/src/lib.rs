@@ -7,7 +7,7 @@
 
 mod browsers;
 
-pub use browsers::{BrowserSourceStatus, SourceScanState};
+pub use browsers::{BrowserSourceStatus, SourceScanState, installed_without_sources};
 
 use sakana_macos::{launch, pasteboard};
 use sakana_protocol::*;

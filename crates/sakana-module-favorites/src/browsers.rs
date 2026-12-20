@@ -155,6 +155,32 @@ const GECKO_BROWSERS: &[GeckoBrowser] = &[
     },
 ];
 
+/// 设置页单独探测已安装的浏览器。安装包不是书签文件，不能加入搜索索引或文件指纹。
+pub fn installed_without_sources(
+    app_roots: &[PathBuf],
+    sources: &[BrowserSourceStatus],
+) -> Vec<&'static str> {
+    let mut seen: HashSet<&str> = sources.iter().map(|s| s.browser_name.as_str()).collect();
+    let candidates = CHROMIUM_BROWSERS
+        .iter()
+        .filter(|b| b.rel_dir.starts_with("Library/"))
+        .map(|b| (b.name, b.app_name))
+        .chain(GECKO_BROWSERS.iter().map(|b| (b.name, b.app_name)))
+        .chain([("Safari", "Safari")]);
+    candidates
+        .filter_map(|(name, app)| {
+            if !seen.insert(name) {
+                return None;
+            }
+            let bundle = format!("{app}.app");
+            app_roots
+                .iter()
+                .any(|root| root.join(&bundle).is_dir())
+                .then_some(name)
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceKind {
     ChromiumJson,
@@ -227,6 +253,7 @@ fn collect_chromium_profile_sources(
     browser_name: &str,
     browser_app: &str,
     profile_name: Option<&str>,
+    is_source: fn(&Path) -> bool,
     out: &mut Vec<DiscoveredSource>,
 ) {
     let mut profile = profile_name.map(str::to_string);
@@ -243,7 +270,7 @@ fn collect_chromium_profile_sources(
     let mut found_primary = false;
     for (fname, label) in [("Bookmarks", ""), ("AccountBookmarks", " (账户)")] {
         let path = profile_dir.join(fname);
-        if file_or_denied(&path) {
+        if is_source(&path) {
             add(path, label, SourceKind::ChromiumJson);
             found_primary = true;
         }
@@ -308,25 +335,62 @@ fn chrome_profiles(root: &Path) -> BTreeMap<PathBuf, Option<String>> {
 }
 
 fn collect_chromium_root(root: &Path, browser: &ChromiumBrowser, out: &mut Vec<DiscoveredSource>) {
-    let entries = match std::fs::read_dir(root) {
-        Ok(dirs) => dirs,
-        Err(e) if denied(&e) => {
-            out.push(unavailable(
+    collect_chromium_entries(root, browser, std::fs::read_dir(root), out);
+}
+
+fn collect_chromium_entries(
+    root: &Path,
+    browser: &ChromiumBrowser,
+    entries: std::io::Result<std::fs::ReadDir>,
+    out: &mut Vec<DiscoveredSource>,
+) {
+    if matches!(&entries, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
+    let before = out.len();
+    let mut profiles = chrome_profiles(root);
+    match entries {
+        Ok(entries) => {
+            collect_chromium_profile_sources(
                 root,
                 browser.name,
-                SourceScanState::PermissionDenied,
-            ));
-            return;
+                browser.app_name,
+                None,
+                file_or_denied,
+                out,
+            );
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    profiles.entry(path).or_default();
+                }
+            }
         }
-        Err(_) => return,
-    };
-    let before = out.len();
-    collect_chromium_profile_sources(root, browser.name, browser.app_name, None, out);
-    let mut profiles = chrome_profiles(root);
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            profiles.entry(path).or_default();
+        Err(e) => {
+            // 目录无法列举时，仍可能有权读取已知路径。只报告实际可读的文件，
+            // 避免将受限父目录下每个猜测的 Profile 都列为权限错误。
+            for dir in ["Default", "Profile 1", "Profile 2", "Profile 3"] {
+                profiles.entry(root.join(dir)).or_default();
+            }
+            for (dir, name) in profiles {
+                collect_chromium_profile_sources(
+                    &dir,
+                    browser.name,
+                    browser.app_name,
+                    name.as_deref(),
+                    Path::is_file,
+                    out,
+                );
+            }
+            if out.len() == before {
+                let state = if denied(&e) {
+                    SourceScanState::PermissionDenied
+                } else {
+                    SourceScanState::ParseError
+                };
+                out.push(unavailable(root, browser.name, state));
+            }
+            return;
         }
     }
     for (dir, name) in profiles {
@@ -336,6 +400,7 @@ fn collect_chromium_root(root: &Path, browser: &ChromiumBrowser, out: &mut Vec<D
             browser.name,
             browser.app_name,
             name.as_deref(),
+            file_or_denied,
             out,
         );
         let folder = file_label(&dir);
@@ -389,7 +454,7 @@ fn collect_extra_file(path: &Path, out: &mut Vec<DiscoveredSource>) {
 }
 
 fn collect_extra_dir(dir: &Path, out: &mut Vec<DiscoveredSource>) {
-    collect_chromium_profile_sources(dir, "Chrome", "Google Chrome", None, out);
+    collect_chromium_profile_sources(dir, "Chrome", "Google Chrome", None, file_or_denied, out);
     for name in ["Bookmarks.plist", "places.sqlite", "StorableSidebar.json"] {
         let path = dir.join(name);
         if file_or_denied(&path) {
@@ -1163,6 +1228,54 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_profile_listing_still_probes_known_files_but_never_invents_profiles() {
+        let root =
+            std::env::temp_dir().join(format!("sakana-chrome-direct-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let scan = || {
+            let mut out = Vec::new();
+            collect_chromium_entries(
+                &root,
+                &CHROMIUM_BROWSERS[0],
+                Err(std::io::ErrorKind::PermissionDenied.into()),
+                &mut out,
+            );
+            out
+        };
+        let denied_sources = scan();
+        assert_eq!(denied_sources.len(), 1);
+        assert_eq!(
+            denied_sources[0].kind,
+            SourceKind::Unavailable(SourceScanState::PermissionDenied)
+        );
+        for dir in [
+            "Default",
+            "Profile 1",
+            "Profile 2",
+            "Profile 3",
+            "Profile 9",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("AccountBookmarks"), r#"{"roots":{}}"#).unwrap();
+        }
+        std::fs::write(
+            root.join("Local State"),
+            r#"{"profile":{"info_cache":{"Profile 9":{"name":"工作"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("Default/Bookmarks"), r#"{"roots":{}}"#).unwrap();
+        let sources = scan();
+        assert_eq!(sources.len(), 6);
+        assert!(
+            sources
+                .iter()
+                .all(|src| src.kind == SourceKind::ChromiumJson)
+        );
+        assert!(sources.iter().any(|src| src.profile.starts_with("工作")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
