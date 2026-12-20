@@ -2151,15 +2151,14 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
                 .gap(2.0)
                 .child(
                     text(format!(
-                        "浏览器书签 · {} 条，来自 {} 个来源",
-                        s.diagnostics.browser_bookmark_count,
-                        s.diagnostics.browser_sources.len()
+                        "浏览器书签 · 已收录 {} 条",
+                        s.diagnostics.browser_bookmark_count
                     ))
                     .font(FONT_SECTION)
                     .color(p.text),
                 )
                 .child(
-                    text("从菜单栏打开「浏览器书签」，可以按文件夹名搜索。")
+                    text("在启动器搜索书签名，或从菜单栏打开「浏览器书签」。")
                         .font(FONT_SUB)
                         .color(p.text_secondary)
                         .wrap(),
@@ -2244,7 +2243,7 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
     {
         list = list.child(
             col().key("sw-chrome-help").w_full().mt(8.0).padding(10.0).gap(4.0).radius(7.0).fill(p.accent_soft)
-            .child(text("没有看到 Chrome 书签？").font(FONT_LABEL).color(p.text))
+            .child(text("找不到 Chrome 书签时，可以手动选择个人资料").font(FONT_LABEL).color(p.text))
             .child(text("在 Chrome 地址栏打开 chrome://version，复制「个人资料路径」。点「添加来源」，按 ⇧⌘G 粘贴路径，选择该文件夹。")
                 .font(FONT_SUB).color(p.text_secondary).wrap())
             .child(text("如果书签已加密，在 chrome://bookmarks 右上角菜单中导出书签，再添加导出的 HTML 文件。")

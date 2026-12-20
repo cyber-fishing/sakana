@@ -2310,6 +2310,16 @@ fn visual_audit_render_all_pages() {
                     s.diagnostics
                         .browser_sources
                         .retain(|src| src.browser_name == "Safari");
+                    s.diagnostics.browser_sources.insert(
+                        0,
+                        crate::BrowserSourceInfo {
+                            browser_name: "Chrome".into(),
+                            profile: "已安装，未找到书签文件".into(),
+                            count: 0,
+                            permission_denied: false,
+                            parse_error: false,
+                        },
+                    );
                     s.diagnostics.browser_bookmark_count = 0;
                 });
                 render_rt_to_png(
