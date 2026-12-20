@@ -30,9 +30,10 @@ use sakana_protocol::{Hotkey, logln};
 use sakana_ui::{
     BrowserSourceInfo, CustomFavKind, CustomFavoriteItemView, LauncherState, OnboardingStep,
     SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsAction, SettingsActionOutcome,
-    SettingsDiagnostics, SettingsRefreshPayload, SettingsWindowMode, SettingsWindowState,
-    WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view, launcher_window_options, prepare_desktop_startup,
-    settings_window_options, settings_window_titlebar, settings_window_view,
+    SettingsDiagnostics, SettingsRefreshPayload, SettingsTab, SettingsWindowMode,
+    SettingsWindowState, WINDOW_HEIGHT, WINDOW_WIDTH, launcher_view, launcher_window_options,
+    prepare_desktop_startup, settings_window_options, settings_window_titlebar,
+    settings_window_view,
 };
 use sakana_util_common::favorites_store::{self, CustomFavorite, FavoriteKind};
 use std::cell::RefCell;
@@ -311,7 +312,13 @@ fn browser_source_views(
     let mut rows: Vec<_> = sources
         .into_iter()
         .map(|src| BrowserSourceInfo {
-            browser_name: src.browser_name,
+            browser_name: if src.browser_name == "Safari"
+                && !src.path.ends_with("Library/Safari/Bookmarks.plist")
+            {
+                "自选 Safari 文件".into()
+            } else {
+                src.browser_name
+            },
             profile: match src.state {
                 SourceScanState::Missing => format!("{} · 未找到书签文件", src.profile),
                 SourceScanState::Encrypted => {
@@ -361,12 +368,18 @@ fn collect_diagnostics(handles: &RuntimeHandles, force_fav_rescan: bool) -> Sett
     } else {
         Vec::new()
     };
+    // 只依据 Safari 实际书签读取结果显示状态，不推断系统级磁盘授权。
+    let safari_readable = fav_snap.browser_sources.iter().any(|src| {
+        src.browser_name == "Safari"
+            && src.path.ends_with("Library/Safari/Bookmarks.plist")
+            && matches!(src.state, SourceScanState::Ok | SourceScanState::Empty)
+    });
     let browser_sources = browser_source_views(fav_snap.browser_sources, &app_roots);
 
     SettingsDiagnostics {
         is_macos: cfg!(target_os = "macos"),
         ax_trusted: paste::is_accessibility_trusted(),
-        fda_granted: paste::has_full_disk_access(),
+        fda_granted: safari_readable,
         app_count: handles.app_trim.app_count(),
         clipboard_total: clip_stats.total_count,
         clipboard_favorites: clip_stats.favorite_count,
@@ -382,7 +395,7 @@ fn collect_diagnostics(handles: &RuntimeHandles, force_fav_rescan: bool) -> Sett
 
 fn install_tray(
     handle: AppHandle<LauncherState>,
-    open_settings: Arc<dyn Fn(SettingsWindowMode) + Send + Sync>,
+    open_settings: Arc<dyn Fn(Option<SettingsTab>) + Send + Sync>,
 ) -> Option<Tray> {
     if rune::is_headless() {
         return None;
@@ -417,7 +430,7 @@ fn install_tray(
                 }),
                 MENU_EXTENSIONS => h.update(|s, tx| s.open_module("ext".into(), tx)),
                 MENU_SETTINGS => {
-                    open_settings(SettingsWindowMode::Settings);
+                    open_settings(None);
                 }
                 MENU_QUIT => h.update(|s, tx| {
                     s.dispatch_core_event(CoreEvent::Host(HostEvent::QuitRequested), tx);
@@ -544,7 +557,7 @@ fn try_handle_cli_args(args: &[String]) -> Option<ExitCode> {
                 "  --verify-state-graph    检查状态图\n",
                 "  --verify-macos-bridge   检查原生桥接\n\n",
                 "默认按 ⌥ Space 唤起，输入应用名、拼音、网址或算式。\n",
-                "输入 c、f 或 x 再按空格进入剪贴板、收藏夹或扩展。按 Tab 查看动作。"
+                "点击「浏览器书签」查看书签。输入 c、f 或 x 再按空格进入剪贴板、收藏夹或扩展。按 Tab 查看动作。"
             ),
             env!("CARGO_PKG_VERSION")
         );
@@ -639,6 +652,7 @@ fn execute_settings_action(
 ) -> Result<(SettingsRefreshPayload, bool), String> {
     let mut force_fav = false;
     let mut should_open_launcher = false;
+    let report_permissions = matches!(&action, SettingsAction::RefreshDiagnostics);
     let report_bookmarks = matches!(&action, SettingsAction::RescanFavorites)
         || matches!(&action, SettingsAction::ApplySettingText {key, ..} if key == KEY_EXTRA_DIRS);
     let mut notice = match action {
@@ -665,11 +679,14 @@ fn execute_settings_action(
         }
         SettingsAction::OpenAccessibilitySettings => {
             launch::open_accessibility_settings()?;
-            Some("已打开「系统设置 → 辅助功能」，授权后请点击「重新检测」".to_string())
+            Some(
+                "系统设置 → 隐私与安全性 → 辅助功能。打开 sakana 旁的开关，返回后自动检测。"
+                    .to_string(),
+            )
         }
         SettingsAction::OpenFullDiskAccessSettings => {
             launch::open_full_disk_access_settings()?;
-            Some("已打开「系统设置 → 完全磁盘访问权限」，授权后请点击「重新检测」".to_string())
+            Some("系统设置 → 隐私与安全性 → 完全磁盘访问权限。启用 sakana 后，按系统提示退出并重新打开。".to_string())
         }
         SettingsAction::CheckForUpdates => {
             updater::check_now()?;
@@ -677,7 +694,7 @@ fn execute_settings_action(
         }
         SettingsAction::RefreshDiagnostics => {
             force_fav = true;
-            Some("已刷新权限与数据源状态".to_string())
+            Some("已刷新数据源状态".into())
         }
         SettingsAction::RescanApps => {
             let count = handles.app_trim.rescan_now();
@@ -765,6 +782,19 @@ fn execute_settings_action(
     let diagnostics = collect_diagnostics(handles, force_fav);
     if force_fav {
         core.refresh_module_results(&"favorites".into());
+    }
+    if report_permissions && diagnostics.is_macos {
+        let paste = if diagnostics.ax_trusted {
+            "自动粘贴已启用"
+        } else {
+            "辅助功能未开启，复制后按 ⌘V 粘贴"
+        };
+        let safari = if diagnostics.fda_granted {
+            "Safari 书签可读取"
+        } else {
+            "尚未读取 Safari 书签"
+        };
+        notice = Some(format!("{paste}。{safari}。"));
     }
     if report_bookmarks {
         let n = diagnostics.browser_bookmark_count;
@@ -879,18 +909,21 @@ fn main() -> ExitCode {
             handle: handle.clone(),
         });
 
-        let open_settings_window: Arc<dyn Fn(SettingsWindowMode) + Send + Sync> = {
+        let open_settings_window: Arc<dyn Fn(Option<SettingsTab>) + Send + Sync> = {
             let lh = handle.clone();
             let sh = settings_handle.clone();
             let h = handles.clone();
-            Arc::new(move |mode: SettingsWindowMode| {
+            Arc::new(move |tab: Option<SettingsTab>| {
                 let sh2 = sh.clone();
                 let h2 = h.clone();
                 lh.update(move |launcher, _tx| {
                     let model = launcher.core.settings_snapshot();
-                    let diag = collect_diagnostics(&h2, false);
+                    let diag = collect_diagnostics(&h2, tab == Some(SettingsTab::Favorites));
                     sh2.update(move |sw, _tx| {
-                        sw.sync_snapshot(model, diag, Some(mode));
+                        sw.sync_snapshot(model, diag, Some(SettingsWindowMode::Settings));
+                        if let Some(tab) = tab {
+                            sw.select_tab(tab);
+                        }
                     });
                     sh2.open();
                     sh2.focus();
@@ -962,8 +995,8 @@ fn main() -> ExitCode {
                     app_for_trim.trim_memory();
                     clip_for_trim.trim_memory();
                 }));
-                ui.set_open_settings_window_hook(Box::new(move || {
-                    open_settings_for_launcher(SettingsWindowMode::Settings);
+                ui.set_open_settings_tab_hook(Box::new(move |tab| {
+                    open_settings_for_launcher(tab);
                 }));
                 ui.set_hotkey_capture_hook(Box::new(move |capturing| {
                     for (slot, err) in launcher_hk_ctrl.set_capture_suspended(capturing) {
@@ -1106,7 +1139,9 @@ fn main() -> ExitCode {
                 sw.on_window_closed(tx);
             })
             .on_focus(|sw, focused, tx| {
-                if !focused {
+                if focused {
+                    sw.on_window_focus_gained();
+                } else {
                     sw.on_window_focus_lost(tx);
                 }
             });
@@ -1376,6 +1411,23 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].profile, "私人");
         assert!(rows[0].permission_denied);
+        let rows = browser_source_views(
+            [
+                "Library/Safari/Bookmarks.plist",
+                "Downloads/bookmarks.plist",
+            ]
+            .map(|path| BrowserSourceStatus {
+                browser_name: "Safari".into(),
+                path: dir.join(path),
+                profile: "Default".into(),
+                state: SourceScanState::PermissionDenied,
+                count: 0,
+            })
+            .into(),
+            &[],
+        );
+        assert_eq!(rows[0].browser_name, "Safari");
+        assert_eq!(rows[1].browser_name, "自选 Safari 文件");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1483,6 +1535,24 @@ mod tests {
         assert!(row.subtitle.as_deref().unwrap().contains("技术文档"));
         assert_eq!(row.badges[0].text.as_ref(), "Chrome");
         assert!(rt.find("result-row-0").is_some());
+        // 首页直接进入同一个筛选，无需先切换到收藏夹或记住触发词。
+        rt.update(|s, tx| {
+            s.open_module("app".into(), tx);
+            while let Ok(event) = rx.try_recv() {
+                s.dispatch_core_event(event, tx);
+            }
+        });
+        rt.frame(0.12);
+        assert!(rt.find("scope-filter-@bm").is_some());
+        rt.click("scope-filter-@bm");
+        rt.update(|s, tx| {
+            while let Ok(event) = rx.try_recv() {
+                s.dispatch_core_event(event, tx);
+            }
+        });
+        rt.frame(0.14);
+        assert_eq!(rt.state.rows.len(), 1);
+        assert_eq!(rt.state.rows[0].title.as_ref(), "Rust 指南");
         // 设置中重扫时，旧查询的回执不能把已经移除的书签带回来。
         rt.update(|s, tx| {
             s.core.refresh_module_results(&"favorites".into());
@@ -1495,11 +1565,18 @@ mod tests {
         rt.frame(0.1);
         assert!(rt.state.rows.is_empty());
         assert!(rt.find("results-empty").is_some());
+        assert!(rt.find("open-bookmark-sources").is_some());
         let issues = sakana_ui::layout_audit::layout_violations(
             &rt.elements(),
             (WINDOW_WIDTH, WINDOW_HEIGHT),
         );
         assert!(issues.is_empty(), "{issues:?}");
+        let selected = Rc::new(RefCell::new(None));
+        let target = Rc::clone(&selected);
+        rt.state
+            .set_open_settings_tab_hook(Box::new(move |tab| *target.borrow_mut() = tab));
+        rt.click("open-bookmark-sources");
+        assert_eq!(*selected.borrow(), Some(SettingsTab::Favorites));
         drop(rt);
         std::fs::remove_dir_all(dir).unwrap();
     }

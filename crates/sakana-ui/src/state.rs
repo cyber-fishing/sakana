@@ -62,7 +62,7 @@ pub struct LauncherState {
     effect_handler: Option<EffectHandler>,
     clipboard_hook: Option<Box<dyn Fn()>>,
     trim_hook: Option<Box<dyn Fn()>>,
-    open_settings_window_hook: Option<Box<dyn Fn()>>,
+    open_settings_window_hook: Option<Box<dyn Fn(Option<crate::SettingsTab>)>>,
     hotkey_capture_hook: Option<Box<dyn Fn(bool)>>,
     hotkey_capture_suspended: bool,
     dynamic_resize: bool,
@@ -205,6 +205,10 @@ impl LauncherState {
 
     /// 宿主双窗模式注入：按下 `⌘,` 或点击底栏「设置」时隐藏启动器并唤起独立设置窗口。
     pub fn set_open_settings_window_hook(&mut self, hook: Box<dyn Fn()>) {
+        self.set_open_settings_tab_hook(Box::new(move |_| hook()));
+    }
+
+    pub fn set_open_settings_tab_hook(&mut self, hook: Box<dyn Fn(Option<crate::SettingsTab>)>) {
         self.open_settings_window_hook = Some(hook);
     }
 
@@ -224,11 +228,15 @@ impl LauncherState {
     }
 
     pub fn request_open_settings(&mut self, tx: &mut Tx) {
+        self.request_settings_tab(None, tx);
+    }
+
+    pub(crate) fn request_settings_tab(&mut self, tab: Option<crate::SettingsTab>, tx: &mut Tx) {
         if self.open_settings_window_hook.is_some() {
             self.core.close_session();
             self.after_core_change(true, tx);
             if let Some(cb) = self.open_settings_window_hook.as_ref() {
-                cb();
+                cb(tab);
             }
         } else {
             tx.motion(rune::tok::motion::SNAPPY);

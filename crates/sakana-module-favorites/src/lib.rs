@@ -594,6 +594,13 @@ impl LauncherModule for FavoritesModule {
         LauncherDescriptor::triggered("f", &["b"]).with_global_search()
     }
 
+    fn home_filter(&self) -> Option<QueryFilter> {
+        FILTERS
+            .iter()
+            .find(|filter| filter.token == BOOKMARKS)
+            .copied()
+    }
+
     fn query_filters(&self) -> &'static [QueryFilter] {
         FILTERS
     }
@@ -727,7 +734,7 @@ impl LauncherModule for FavoritesModule {
                 },
             ],
             FavoriteKind::Snippet | FavoriteKind::Image | FavoriteKind::Files => vec![
-                ActionDescriptor::primary("粘贴到上个应用"),
+                ActionDescriptor::primary(sakana_macos::paste::paste_action_label()),
                 ActionDescriptor {
                     id: ACTION_SECONDARY,
                     label: "仅复制到剪贴板".into(),

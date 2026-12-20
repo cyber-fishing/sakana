@@ -19,28 +19,12 @@ pub fn is_accessibility_trusted() -> bool {
     }
 }
 
-/// 轻探测进程是否具备 macOS 完全磁盘访问权限（用于 Safari 书签与受 TCC 保护路径）。
-/// 绝不弹窗，仅通过只读探测 `~/Library/Safari` 判断是否返回 `PermissionDenied`。
-pub fn has_full_disk_access() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-            return false;
-        };
-        let safari_dir = home.join("Library/Safari");
-        match std::fs::read_dir(&safari_dir) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => false,
-            Err(_) => {
-                // 若用户从未开启过 Safari，回退探测受同级 TCC 保护的 Mail 目录
-                let mail_dir = home.join("Library/Mail");
-                std::fs::read_dir(&mail_dir).is_ok()
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
+/// 无辅助功能权限时，操作仍会复制到剪贴板，需手动粘贴。
+pub fn paste_action_label() -> &'static str {
+    if cfg!(target_os = "macos") && !is_accessibility_trusted() {
+        "复制后按 ⌘V 粘贴"
+    } else {
+        "粘贴到上个应用"
     }
 }
 
@@ -67,7 +51,6 @@ mod tests {
     #[test]
     fn non_macos_paste_stubs_are_safe_noops() {
         assert!(!is_accessibility_trusted());
-        assert!(!has_full_disk_access());
         trigger_paste_after_hide();
     }
 }

@@ -220,6 +220,7 @@ pub struct BrowserSourceInfo {
 pub struct SettingsDiagnostics {
     pub is_macos: bool,
     pub ax_trusted: bool,
+    /// 兼容原有字段名。只表示 Safari 书签可读取，不代表已获得系统级磁盘权限。
     pub fda_granted: bool,
     pub app_count: usize,
     pub clipboard_total: usize,
@@ -327,6 +328,7 @@ pub struct SettingsWindowState {
     pub notice: Option<String>,
     pub error: Option<String>,
     action_seq: u64,
+    refresh_permissions_on_return: bool,
     pending_submission: Option<PendingFormSubmission>,
     hotkey_capture_suspended: bool,
     hotkey_swallow_key: Option<PhysicalKeyCode>,
@@ -356,6 +358,7 @@ impl SettingsWindowState {
             notice: None,
             error: None,
             action_seq: 0,
+            refresh_permissions_on_return: false,
             pending_submission: None,
             hotkey_capture_suspended: false,
             hotkey_swallow_key: None,
@@ -523,6 +526,7 @@ impl SettingsWindowState {
     }
 
     pub fn on_window_closed(&mut self, tx: &mut Tx) {
+        self.refresh_permissions_on_return = false;
         self.pending_delete = None;
         self.exit_hotkey_capture(true);
         self.clear_fav_input_focus();
@@ -530,6 +534,16 @@ impl SettingsWindowState {
         self.editing_setting = None;
         self.pending_submission = None;
         tx.blur();
+    }
+
+    pub fn on_window_focus_gained(&mut self) {
+        // 只在刚从授权面板返回时重读，避免普通切窗、文件选择器和编辑提交互相覆盖。
+        if std::mem::take(&mut self.refresh_permissions_on_return)
+            && self.pending_submission.is_none()
+            && self.capturing_hotkey_key.is_none()
+        {
+            let _ = self.dispatch(SettingsAction::RefreshDiagnostics);
+        }
     }
 
     pub fn on_window_focus_lost(&mut self, tx: &mut Tx) {
@@ -756,6 +770,7 @@ impl SettingsWindowState {
                 self.complete_pending_submission(ticket);
             }
             Err(err) => {
+                self.refresh_permissions_on_return = false;
                 self.error = Some(err);
                 if let Some(PendingFormSubmission::InlineEdit { ticket: t }) =
                     self.pending_submission
@@ -785,7 +800,12 @@ impl SettingsWindowState {
             self.complete_pending_submission(ticket);
             return Ok(());
         };
+        let opens_privacy = matches!(
+            action,
+            SettingsAction::OpenAccessibilitySettings | SettingsAction::OpenFullDiskAccessSettings
+        );
         let res = handler(ticket, action);
+        self.refresh_permissions_on_return = opens_privacy && res.is_ok();
         self.handler = Some(handler);
         match res {
             Ok(SettingsActionOutcome::Applied(payload)) => {
@@ -1547,11 +1567,14 @@ fn tab_clipboard_view(s: &SettingsWindowState, p: &Palette) -> El {
         .map(|r| setting_control_row(s, r, p))
         .collect();
 
-    col()
+    let mut pane = col()
         .key("sw-pane-clipboard")
         .gap(16.0)
-        .child(card_shell(summary, p))
-        .child(grouped_section_card("快捷键与历史记录", rows, p))
+        .child(card_shell(summary, p));
+    if s.diagnostics.is_macos && !s.diagnostics.ax_trusted {
+        pane = pane.child(card_shell(accessibility_row(s, p), p));
+    }
+    pane.child(grouped_section_card("快捷键与历史记录", rows, p))
 }
 
 fn format_storage_bytes(bytes: u64) -> String {
@@ -1811,7 +1834,7 @@ fn onboarding_step_permissions(s: &SettingsWindowState, p: &Palette) -> El {
         .gap(16.0)
         .child(section_title(
             "欢迎使用 sakana",
-            "这两项权限都可以跳过。需要自动粘贴或 Safari 书签时，再到设置里开启。",
+            "可以跳过授权。搜索应用和普通 Chrome 书签无需先开启这两项权限。",
             p,
         ))
         .child(pillars)
@@ -2019,7 +2042,7 @@ fn shortcut_tile(keycap: &str, title: &str, desc: &str, p: &Palette) -> El {
 // 3. 共享高复用卡片与控件
 // =========================================================================
 
-fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
+fn accessibility_row(s: &SettingsWindowState, p: &Palette) -> El {
     let ax_badge = if !s.diagnostics.is_macos {
         badge_pill("非 macOS 环境", p.badge_bg, p.text_secondary)
     } else if s.diagnostics.ax_trusted {
@@ -2028,15 +2051,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
         badge_pill("未授权", p.warn_bg, p.warn_text)
     };
 
-    let fda_badge = if !s.diagnostics.is_macos {
-        badge_pill("非 macOS 环境", p.badge_bg, p.text_secondary)
-    } else if s.diagnostics.fda_granted {
-        badge_pill("已授权", p.ok_bg, p.ok_text)
-    } else {
-        badge_pill("可选 · 未授权", p.badge_bg, p.text_secondary)
-    };
-
-    let ax_row = row()
+    row()
         .w_full()
         .py(8.5)
         .center_y()
@@ -2051,7 +2066,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text("辅助功能")
+                            text("自动粘贴")
                                 .font(FONT_LABEL)
                                 .color(p.text)
                                 .single_line(),
@@ -2059,21 +2074,42 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .child(ax_badge),
                 )
                 .child(
-                    text("允许自动粘贴到上一个应用。未授权时只复制，请按 ⌘V 粘贴。")
-                        .font(FONT_SUB)
-                        .color(p.text_secondary)
-                        .wrap(),
+                    text(if s.diagnostics.ax_trusted {
+                        "可将内容直接粘贴到上一个应用。"
+                    } else {
+                        "在「隐私与安全性 → 辅助功能」启用 sakana。跳过时只复制，按 ⌘V 粘贴。"
+                    })
+                    .font(FONT_SUB)
+                    .color(p.text_secondary)
+                    .wrap(),
                 ),
         )
         .child(subtle_button(
             "sw-ax-open",
-            "前往系统设置",
+            "打开辅助功能",
             p,
             |st, _tx| {
                 let _ = st.dispatch(SettingsAction::OpenAccessibilitySettings);
             },
-        ));
+        ))
+}
 
+fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
+    let ax_row = accessibility_row(s, p);
+    let safari_denied = s
+        .diagnostics
+        .browser_sources
+        .iter()
+        .any(|src| src.browser_name == "Safari" && src.permission_denied);
+    let fda_badge = if !s.diagnostics.is_macos {
+        badge_pill("非 macOS 环境", p.badge_bg, p.text_secondary)
+    } else if s.diagnostics.fda_granted {
+        badge_pill("可读取", p.ok_bg, p.ok_text)
+    } else if safari_denied {
+        badge_pill("读取受限", p.warn_bg, p.warn_text)
+    } else {
+        badge_pill("未读取", p.badge_bg, p.text_secondary)
+    };
     let fda_row = row()
         .w_full()
         .py(8.5)
@@ -2089,7 +2125,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text("完全磁盘访问")
+                            text("Safari 书签")
                                 .font(FONT_LABEL)
                                 .color(p.text)
                                 .single_line(),
@@ -2097,7 +2133,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
                         .child(fda_badge),
                 )
                 .child(
-                    text("用于读取受保护的 Safari 书签。也可以只添加浏览器导出的书签文件。")
+                    text("直接读取受保护的书签可能需要完全磁盘访问权限。此权限范围较大，也可只添加导出的 HTML。")
                         .font(FONT_SUB)
                         .color(p.text_secondary)
                         .wrap(),
@@ -2105,7 +2141,7 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
         )
         .child(subtle_button(
             "sw-fda-open",
-            "前往系统设置",
+            "打开完全磁盘访问权限",
             p,
             |st, _tx| {
                 let _ = st.dispatch(SettingsAction::OpenFullDiskAccessSettings);
@@ -2116,7 +2152,11 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
         .w_full()
         .pb(8.0)
         .center_y()
-        .child(text("可选权限").font(FONT_SECTION).color(p.text))
+        .child(
+            text("可选权限 · 隐私与安全性")
+                .font(FONT_SECTION)
+                .color(p.text),
+        )
         .child(spacer())
         .child(subtle_button(
             "sw-perm-refresh",
@@ -2130,6 +2170,8 @@ fn permissions_card(s: &SettingsWindowState, p: &Palette) -> El {
     card_shell(
         col()
             .child(header)
+            .child(text("在「系统设置 → 隐私与安全性」中打开 sakana 旁的开关。找不到时，点「＋」从「应用程序」添加 sakana。")
+                .font(FONT_SUB).color(p.text_secondary).wrap().pb(8.0))
             .child(el().h(1.0).w_full().fill(p.divider))
             .child(ax_row)
             .child(el().h(1.0).w_full().fill(p.divider))
@@ -2158,7 +2200,7 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
                     .color(p.text),
                 )
                 .child(
-                    text("在启动器搜索书签名，或从菜单栏打开「浏览器书签」。")
+                    text("在启动器点「浏览器书签」，或直接搜索书签名。")
                         .font(FONT_SUB)
                         .color(p.text_secondary)
                         .wrap(),
@@ -2221,16 +2263,31 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
                 .child(status_badge);
 
             if src.permission_denied {
-                src_row = src_row.child(subtle_button(
-                    format!("sw-bsrc-perm-{idx}"),
-                    "去授权",
-                    p,
-                    |st, _tx| {
-                        let _ = st.dispatch(SettingsAction::OpenFullDiskAccessSettings);
-                    },
-                ));
+                if src.browser_name == "Safari" {
+                    src_row = src_row.child(subtle_button(
+                        format!("sw-bsrc-perm-{idx}"),
+                        "打开完全磁盘访问权限",
+                        p,
+                        |st, _tx| {
+                            let _ = st.dispatch(SettingsAction::OpenFullDiskAccessSettings);
+                        },
+                    ));
+                } else {
+                    src_row = src_row.child(subtle_button(
+                        format!("sw-bsrc-select-{idx}"),
+                        "选择书签文件…",
+                        p,
+                        |st, tx| {
+                            st.choose_bookmark_source(tx);
+                        },
+                    ));
+                }
             }
             list = list.child(src_row);
+            if src.permission_denied && src.browser_name == "Safari" {
+                list = list.child(text("如需直接读取 Safari，请在「隐私与安全性 → 完全磁盘访问权限」中启用 sakana。也可以只添加导出的 HTML。")
+                    .font(FONT_SUB).color(p.text_secondary).wrap().pb(8.0));
+            }
         }
     }
 
@@ -2239,14 +2296,14 @@ fn browser_scan_card(s: &SettingsWindowState, p: &Palette) -> El {
             .diagnostics
             .browser_sources
             .iter()
-            .any(|src| src.browser_name.starts_with("Chrome") && src.count > 0)
+            .any(|src| src.browser_name == "Chrome" && src.count > 0)
     {
         list = list.child(
             col().key("sw-chrome-help").w_full().mt(8.0).padding(10.0).gap(4.0).radius(7.0).fill(p.accent_soft)
-            .child(text("找不到 Chrome 书签时，可以手动选择个人资料").font(FONT_LABEL).color(p.text))
-            .child(text("在 Chrome 地址栏打开 chrome://version，复制「个人资料路径」。点「添加来源」，按 ⇧⌘G 粘贴路径，选择该文件夹。")
+            .child(text("Chrome 书签 · 可直接选择个人资料文件夹").font(FONT_LABEL).color(p.text))
+            .child(text("在 Chrome 打开 chrome://version，复制「个人资料路径」。点「添加来源…」，按 ⇧⌘G，粘贴路径并选择该文件夹。")
                 .font(FONT_SUB).color(p.text_secondary).wrap())
-            .child(text("如果书签已加密，在 chrome://bookmarks 右上角菜单中导出书签，再添加导出的 HTML 文件。")
+            .child(text("加密书签无法通过授权解密。可从 chrome://bookmarks 右上角菜单导出书签，添加导出的 HTML 文件。")
                 .font(FONT_SUB).color(p.text_secondary).wrap()),
         );
     }
