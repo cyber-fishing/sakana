@@ -9,6 +9,16 @@ const EPSILON: f32 = 0.75;
 const MAX_ISSUES: usize = 32;
 
 /// Return deterministic, human-readable geometry violations for one rendered frame.
+///
+/// Enforces:
+/// 1. Finite, non-negative `rect` and `visible` geometry inside the viewport;
+/// 2. Text-box containment for BOTH single-line AND wrapped text (catches unbreakable
+///    tokens / CJK / URLs overflowing their horizontal content box);
+/// 3. Parent-box containment for visible text/controls inside non-scrolling ancestors
+///    (catches elements bleeding outside cards, rows, or popovers);
+/// 4. Disjoint visible siblings (interactive AND non-interactive text/labels/badges);
+/// 5. Cross-tree disjointness across all visible rendered text nodes in the same
+///    stacking plane (catches text colliding across separate flex containers).
 #[must_use]
 pub fn layout_violations(elements: &[ElementInfo], viewport: (f32, f32)) -> Vec<String> {
     let mut issues = Vec::new();
@@ -44,53 +54,151 @@ pub fn layout_violations(elements: &[ElementInfo], viewport: (f32, f32)) -> Vec<
                 (text_box[2] - el.inset[0] - el.inset[2]).max(0.0),
                 (text_box[3] - el.inset[1] - el.inset[3]).max(0.0),
             ];
-            let exceeds = [
-                size[0] > content[0] + EPSILON,
-                size[1] > content[1] + EPSILON,
-            ];
-            if el.role == "text" && !el.wrap && !el.text_cut && (exceeds[0] || exceeds[1]) {
+            let exceeds_x = size[0] > content[0] + EPSILON;
+            let exceeds_y = size[1] > content[1] + EPSILON;
+            if el.role == "text" && !el.text_cut {
+                if !el.wrap && (exceeds_x || exceeds_y) {
+                    issues.push(format!(
+                        "{}: untruncated text {size:?} exceeds content {content:?} (truncate={} text_cut={} rect={:?} scale={} moving={})",
+                        el.path, el.truncate, el.text_cut, el.rect, el.scale, el.moving
+                    ));
+                } else if el.wrap && exceeds_x {
+                    issues.push(format!(
+                        "{}: wrapped text width {:.1} exceeds content width {:.1} (rect={:?})",
+                        el.path, size[0], content[0], el.rect
+                    ));
+                }
+            }
+        }
+        if !el.exiting
+            && !el.inert
+            && !el.moving
+            && !el.flying
+            && !el.virtual_extent
+            && el.opacity > 0.0
+            && el.rect[2] > 0.0
+            && el.rect[3] > 0.0
+            && let Some(parent_idx) = el.parent
+            && let Some(parent) = elements.get(parent_idx)
+            && !parent.exiting
+            && !parent.virtual_extent
+            && parent.raised == el.raised
+            && parent.rect[2] > 0.0
+            && parent.rect[3] > 0.0
+        {
+            let horiz_ok = parent.scroll_axes[0]
+                || (el.rect[0] >= parent.rect[0] - EPSILON
+                    && el.rect[0] + el.rect[2] <= parent.rect[0] + parent.rect[2] + EPSILON);
+            let vert_ok = parent.scroll_axes[1]
+                || (el.rect[1] >= parent.rect[1] - EPSILON
+                    && el.rect[1] + el.rect[3] <= parent.rect[1] + parent.rect[3] + EPSILON);
+            if !(horiz_ok && vert_ok) {
                 issues.push(format!(
-                    "{}: untruncated text {size:?} exceeds content {content:?} (truncate={} text_cut={} rect={:?} scale={} moving={})",
-                    el.path, el.truncate, el.text_cut, el.rect, el.scale, el.moving
+                    "child escapes parent box: {} rect={:?} outside {} rect={:?}",
+                    el.path, el.rect, parent.path, parent.rect
                 ));
             }
         }
     }
 
-    // Parent/child containment is intentional. Only compare visible interactive
-    // siblings at rest; raised overlays and inert background controls are excluded.
+    // 1. Direct sibling overlap: catches both interactive controls AND non-interactive
+    //    text/badges colliding inside the same row/column.
     for (index, a) in elements.iter().enumerate() {
-        if !auditable_control(a) {
+        if !auditable_leaf(a) {
             continue;
         }
         for b in elements.iter().skip(index + 1) {
-            if auditable_control(b)
+            if auditable_leaf(b)
+                && a.raised == b.raised
                 && a.parent.is_some()
                 && a.parent == b.parent
                 && overlap_area(a.visible, b.visible) > 1.0
             {
+                let kind = if a.focusable && b.focusable {
+                    "interactive siblings overlap"
+                } else {
+                    "siblings overlap"
+                };
                 issues.push(format!(
-                    "interactive siblings overlap: {} {:?} vs {} {:?}",
+                    "{kind}: {} {:?} vs {} {:?}",
                     a.path, a.visible, b.path, b.visible
                 ));
             }
         }
     }
+
+    // 2. Cross-tree rendered text overlap within the same stacking plane (`raised`),
+    //    skipping ancestor/descendant pairs and transient animations.
+    let visible_texts: Vec<usize> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, el)| auditable_text(el))
+        .map(|(idx, _)| idx)
+        .collect();
+    for (pos, &ia) in visible_texts.iter().enumerate() {
+        let a = &elements[ia];
+        for &ib in visible_texts.iter().skip(pos + 1) {
+            let b = &elements[ib];
+            if a.raised != b.raised
+                || a.parent == b.parent
+                || is_ancestor_of(elements, ia, ib)
+                || is_ancestor_of(elements, ib, ia)
+            {
+                continue;
+            }
+            if overlap_area(a.visible, b.visible) > 2.0 {
+                issues.push(format!(
+                    "cross-tree text overlap: {} ({:?}) {:?} vs {} ({:?}) {:?}",
+                    a.path, a.text, a.visible, b.path, b.text, b.visible
+                ));
+            }
+        }
+    }
+
     issues.truncate(MAX_ISSUES);
     issues
 }
 
-fn auditable_control(el: &ElementInfo) -> bool {
-    el.focusable
+fn auditable_leaf(el: &ElementInfo) -> bool {
+    (el.focusable
+        || matches!(
+            el.role,
+            "text" | "button" | "menuitem" | "option" | "tab" | "textbox" | "icon"
+        ))
         && !el.exiting
         && !el.inert
-        && !el.raised
         && !el.moving
         && !el.flying
         && !el.virtual_extent
         && el.opacity > 0.0
         && el.visible[2] > 0.0
         && el.visible[3] > 0.0
+}
+
+fn auditable_text(el: &ElementInfo) -> bool {
+    el.role == "text"
+        && el.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        && !el.exiting
+        && !el.inert
+        && !el.moving
+        && !el.flying
+        && !el.virtual_extent
+        && el.opacity > 0.0
+        && el.visible[2] > 1.0
+        && el.visible[3] > 1.0
+}
+
+fn is_ancestor_of(elements: &[ElementInfo], anc: usize, mut node: usize) -> bool {
+    while let Some(parent) = elements.get(node).and_then(|e| e.parent) {
+        if parent == anc {
+            return true;
+        }
+        if parent == node {
+            break;
+        }
+        node = parent;
+    }
+    false
 }
 
 fn rect_inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
@@ -198,6 +306,49 @@ mod tests {
             !layout_violations(&separated, (200.0, 100.0))
                 .iter()
                 .any(|issue| issue.contains("interactive siblings overlap"))
+        );
+    }
+
+    #[test]
+    fn detects_wrapped_overflow_parent_escape_and_cross_tree_text_overlap() {
+        let mut parent = ElementInfo::stub("card");
+        parent.rect = [0.0, 0.0, 100.0, 40.0];
+        parent.visible = parent.rect;
+
+        let mut wrapped = ElementInfo::stub("wrapped-url");
+        wrapped.parent = Some(0);
+        wrapped.role = "text";
+        wrapped.wrap = true;
+        wrapped.text = Some("https://example.invalid/super-long-token".into());
+        wrapped.text_size = Some([140.0, 16.0]);
+        wrapped.rect = [0.0, 0.0, 120.0, 16.0];
+        wrapped.visible = [0.0, 0.0, 100.0, 16.0];
+
+        let mut col_b = ElementInfo::stub("col-b");
+        col_b.rect = [0.0, 0.0, 200.0, 80.0];
+        col_b.visible = col_b.rect;
+
+        let mut other_text = ElementInfo::stub("other");
+        other_text.parent = Some(2);
+        other_text.role = "text";
+        other_text.text = Some("碰撞标签".into());
+        other_text.rect = [10.0, 0.0, 60.0, 16.0];
+        other_text.visible = [10.0, 0.0, 60.0, 16.0];
+
+        let issues = layout_violations(&[parent, wrapped, col_b, other_text], (200.0, 80.0));
+        assert!(
+            issues.iter().any(|i| i.contains("wrapped text width")),
+            "expected wrapped overflow issue: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("child escapes parent box")),
+            "expected parent escape issue: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.contains("cross-tree text overlap")),
+            "expected cross-tree text overlap issue: {issues:?}"
         );
     }
 }

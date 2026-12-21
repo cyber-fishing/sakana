@@ -2602,3 +2602,235 @@ fn visual_audit_render_all_pages() {
         );
     }
 }
+
+#[test]
+fn all_surfaces_pass_universal_layout_audit_across_viewports_and_themes() {
+    let assert_clean = |label: &str, elements: &[rune::ElementInfo], vp: (f32, f32)| {
+        let issues = crate::layout_audit::layout_violations(elements, vp);
+        assert!(
+            issues.is_empty(),
+            "layout audit failed for {label} at {vp:?}:\n{}",
+            issues.join("\n")
+        );
+    };
+
+    // 1. Launcher surfaces across narrow, default, and wide viewports in dark + light themes.
+    let launcher_viewports = [
+        (360.0_f32, 320.0_f32),
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        (960.0_f32, 620.0_f32),
+    ];
+    for dark in [true, false] {
+        for vp in launcher_viewports {
+            // 1a. Home + wake widgets + extreme CJK/URL titles & error banner.
+            let (mut state, _) = build_state(true);
+            state.rows[0].title =
+                "超长中文应用名称与无空格链接https://example.invalid/very/long/path/to/resource/item"
+                    .into();
+            state.rows[0].subtitle =
+                Some("/Users/demo/Documents/超长目录名/子目录/project-alpha/README.md".into());
+            state.rows[0].badges = vec![
+                ResultBadge {
+                    text: "运行中".into(),
+                },
+                ResultBadge {
+                    text: "★ 收藏".into(),
+                },
+            ];
+            state.rows[0].accessory = Some(ResultAccessory::Text("超长辅助说明文字".into()));
+            state.error = Some("第一行错误\n第二行详细 TOML 解析失败：unexpected token".into());
+            let mut rt = Runtime::new(state, launcher_view, vp, Env::new(dark, 2.0));
+            rt.frame(0.0);
+            rt.frame(0.5);
+            assert_clean(&format!("launcher-home(dark={dark})"), &rt.elements(), vp);
+
+            // 1b. Split clipboard preview (long unbreakable URL + FileList + Image placeholder)
+            //     + Action menu + Inline prompt + Compact settings.
+            rt.update(|s, _| {
+                s.error = None;
+                s.rows[0].preview = Some(ResultPreview::Text {
+                    content: format!(
+                        "https://example.invalid/{}\n中文段落测试：确保长行与不可拆 URL 不突破预览容器边界。",
+                        "unbreakable_segment_".repeat(12)
+                    )
+                    .into(),
+                    metadata: vec![
+                        ("来源应用".into(), "Google Chrome Enterprise Extended Edition".into()),
+                        ("时间".into(), "2026-12-21 21:00:00".into()),
+                    ],
+                });
+            });
+            rt.frame(0.5);
+            assert_clean(
+                &format!("launcher-preview-text(dark={dark})"),
+                &rt.elements(),
+                vp,
+            );
+
+            rt.update(|s, _| {
+                s.rows[0].preview = Some(ResultPreview::FileList {
+                    paths: vec![
+                        "/Users/demo/Workspace/super-long-folder-name/sub/file_one.rs".into(),
+                        "/Users/demo/Workspace/中文目录/截图 2026-12-21 21.00.00.png".into(),
+                    ],
+                    metadata: vec![("数量".into(), "2 项".into())],
+                });
+            });
+            rt.frame(0.5);
+            assert_clean(
+                &format!("launcher-preview-files(dark={dark})"),
+                &rt.elements(),
+                vp,
+            );
+
+            rt.update(|s, tx| {
+                s.core.open_action_menu();
+                s.after_core_change(true, tx);
+            });
+            rt.frame(0.5);
+            assert_clean(
+                &format!("launcher-action-menu(dark={dark})"),
+                &rt.elements(),
+                vp,
+            );
+
+            // Trigger inline prompt overlay and audit it on narrow/default/wide viewports.
+            let prompt_spawner = Arc::new(ManualSpawner::default());
+            let mut prompt_reg = ModuleRegistry::new();
+            prompt_reg
+                .register(Box::new(MockModule {
+                    desc: ModuleDescriptor {
+                        id: ModuleId::from_static("app"),
+                        name: "应用",
+                        version: "0.8.0",
+                    },
+                    launcher: LauncherDescriptor::default_module(),
+                    with_preview: false,
+                }))
+                .unwrap();
+            let mut prompt_core =
+                Core::new(CoreConfig::default(), prompt_reg, prompt_spawner.clone()).unwrap();
+            let mut prx = prompt_core.take_event_receiver();
+            prompt_core.open_session();
+            prompt_spawner.pump();
+            while let Ok(ev) = prx.try_recv() {
+                prompt_core.handle_event(ev);
+            }
+            let mut prompt_state = LauncherState::new(prompt_core);
+            prompt_state.refresh_snapshot();
+            let mut prt = Runtime::new(prompt_state, launcher_view, vp, Env::new(dark, 2.0));
+            prt.frame(0.0);
+            prt.update(|s, tx| {
+                s.core.open_action_menu();
+                s.core.action_menu_select_next();
+                s.core.activate_action_menu_selection();
+                s.after_core_change(true, tx);
+            });
+            prompt_spawner.pump();
+            prt.update(|s, tx| {
+                while let Ok(ev) = prx.try_recv() {
+                    s.dispatch_core_event(ev, tx);
+                }
+            });
+            prt.frame(0.5);
+            assert!(prt.find("inline-prompt").is_some());
+            assert_clean(
+                &format!("launcher-inline-prompt(dark={dark})"),
+                &prt.elements(),
+                vp,
+            );
+
+            rt.update(|s, tx| {
+                s.core.close_action_menu();
+                s.core.open_settings();
+                s.after_core_change(true, tx);
+            });
+            rt.frame(0.5);
+            assert_clean(
+                &format!("launcher-compact-settings(dark={dark})"),
+                &rt.elements(),
+                vp,
+            );
+        }
+    }
+
+    // 2. Settings Window (all 5 tabs) + Onboarding Wizard (all 4 steps) at min & default sizes.
+    let chrome = crate::settings_window_titlebar().mac_chrome(rune::Chrome::DEFAULT);
+    let insets = rune::ChromeInsets::new(
+        chrome.titlebar_inset(),
+        0.0,
+        crate::SETTINGS_TITLEBAR_HEIGHT,
+    );
+    let settings_viewports = [
+        (740.0_f32, 500.0_f32),
+        (crate::SETTINGS_WINDOW_WIDTH, crate::SETTINGS_WINDOW_HEIGHT),
+    ];
+    for dark in [true, false] {
+        for vp in settings_viewports {
+            for step in crate::OnboardingStep::ALL {
+                let state = crate::SettingsWindowState::new(
+                    crate::SettingsWindowMode::Onboarding(step),
+                    sample_settings_model(),
+                    sample_diagnostics(true),
+                );
+                let mut rt =
+                    Runtime::new(state, crate::settings_window_view, vp, Env::new(dark, 2.0));
+                rt.set_chrome_insets(insets);
+                rt.frame(0.0);
+                rt.frame(0.5);
+                assert_clean(
+                    &format!("onboarding-{step:?}(dark={dark})"),
+                    &rt.elements(),
+                    vp,
+                );
+            }
+
+            for tab in crate::SettingsTab::ALL {
+                let mut diag = sample_diagnostics(true);
+                diag.custom_favorites.push(crate::CustomFavoriteItemView {
+                    title: "超长自定义收藏标题用于检测单行截断与容器防溢出".into(),
+                    kind: crate::CustomFavKind::Url,
+                    target: "https://github.com/anomalyco/rune/issues/11131?very_long_query_parameter=1234567890".into(),
+                    alias: Some("very-long-alias-token".into()),
+                });
+                let mut state = crate::SettingsWindowState::new(
+                    crate::SettingsWindowMode::Settings,
+                    sample_settings_model(),
+                    diag,
+                );
+                state.select_tab(tab);
+                let mut rt =
+                    Runtime::new(state, crate::settings_window_view, vp, Env::new(dark, 2.0));
+                rt.set_chrome_insets(insets);
+                rt.frame(0.0);
+                rt.frame(0.5);
+                assert_clean(
+                    &format!("settings-{tab:?}(dark={dark})"),
+                    &rt.elements(),
+                    vp,
+                );
+                if tab == crate::SettingsTab::Clipboard {
+                    click_key_sw(&mut rt, "sw-clip-clear");
+                    rt.frame(0.5);
+                    assert_clean(
+                        &format!("settings-clipboard-confirm(dark={dark})"),
+                        &rt.elements(),
+                        vp,
+                    );
+                }
+                if tab == crate::SettingsTab::Favorites {
+                    rt.update(|s, _| {
+                        s.diagnostics.browser_sources[0].permission_denied = true;
+                        s.diagnostics.browser_bookmark_count = 0;
+                    });
+                    rt.frame(0.5);
+                    assert_clean(
+                        &format!("settings-favorites-blocked-chrome(dark={dark})"),
+                        &rt.elements(),
+                        vp,
+                    );
+                }
+            }
+        }
+    }
+}

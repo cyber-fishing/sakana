@@ -31,10 +31,12 @@ pub fn launcher_view(s: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
     cx.press_cursor(rune::Cursor::Pointer);
     let p = Palette::for_mode(cx.system_dark());
 
+    let window_size = cx.window_size();
+    let window_width = window_size.0;
     let content = if let Some(settings) = s.settings_model() {
         settings_view(s, &settings, &p)
     } else {
-        search_view(s, &p)
+        search_view(s, &p, window_size)
     };
 
     let mut shell = col()
@@ -54,9 +56,9 @@ pub fn launcher_view(s: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
         });
 
     if let Some(prompt) = s.inline_prompt_model() {
-        shell = shell.child(inline_prompt_overlay(s, &prompt, &p));
+        shell = shell.child(inline_prompt_overlay(s, &prompt, &p, window_width));
     } else if let Some(menu) = s.action_menu_model() {
-        shell = shell.child(action_menu_overlay(&menu, &p));
+        shell = shell.child(action_menu_overlay(&menu, &p, window_width));
     }
 
     shell
@@ -174,7 +176,8 @@ fn filter_bar(filters: &[QueryFilter], input: &str, p: &Palette) -> El {
     bar
 }
 
-fn search_view(s: &LauncherState, p: &Palette) -> El {
+fn search_view(s: &LauncherState, p: &Palette, window_size: (f32, f32)) -> El {
+    let (window_width, window_height) = window_size;
     let search_disabled = s.g2_node() != sakana_core::G2Node::SearchInput;
     let placeholder = match s.g1_node() {
         G1Node::SearchClipboard => "搜索剪贴板历史",
@@ -256,9 +259,16 @@ fn search_view(s: &LauncherState, p: &Palette) -> El {
         );
     }
     let filters = s.core.query_filters();
-    if !filters.is_empty() {
+    let inline_filters = !filters.is_empty() && window_width >= 460.0;
+    let stacked_filters = !filters.is_empty() && !inline_filters;
+    if inline_filters {
         header = header.child(filter_bar(filters, &s.query.text, p));
-    } else if s.query.text.is_empty() && s.modal_badge.is_none() && s.active_preedit().is_empty() {
+    } else if filters.is_empty()
+        && window_width >= 580.0
+        && s.query.text.is_empty()
+        && s.modal_badge.is_none()
+        && s.active_preedit().is_empty()
+    {
         header = header.child(scope_shortcuts(s, p));
     }
 
@@ -267,16 +277,38 @@ fn search_view(s: &LauncherState, p: &Palette) -> El {
         .and_then(|idx| s.rows.get(idx))
         .and_then(|r| r.preview.as_ref());
 
-    let mut body = col().key("search-body").w_full().grow(1.0);
+    let mut body = col().key("search-body").w_full().grow(1.0).min_h(0.0);
+    let mut extra_body_h = 0.0_f32;
+
+    if stacked_filters {
+        extra_body_h += 40.0;
+        body = body
+            .child(
+                row()
+                    .key("filter-subbar")
+                    .w_full()
+                    .px(12.0)
+                    .py(5.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .child(filter_bar(filters, &s.query.text, p)),
+            )
+            .child(hairline(p));
+    }
 
     // 空输入态唤醒信息槽位（默认零注册、不占高度；未来挂接 To Do / 日程）
     if s.show_widgets() {
+        extra_body_h += 77.0;
         body = body.child(wake_widgets_strip(&s.wake_widgets, p));
         body = body.child(hairline(p));
     }
 
-    if let Some(preview) = active_preview {
-        let list_col = result_list_view(s, p, true)
+    let available_list_h = (window_height - HEADER_H - FOOTER_H - 2.0 - extra_body_h).max(0.0);
+
+    if let Some(preview) = active_preview
+        && window_width >= 540.0
+    {
+        let list_col = result_list_view(s, p, true, available_list_h)
             .w(318.0)
             .shrink_by(0.0)
             .h_full();
@@ -289,12 +321,18 @@ fn search_view(s: &LauncherState, p: &Palette) -> El {
                 .key("split-results")
                 .w_full()
                 .grow(1.0)
+                .min_h(0.0)
                 .child(list_col)
                 .child(el().w(1.0).h_full().fill(p.divider))
                 .child(preview_col),
         );
     } else {
-        body = body.child(result_list_view(s, p, false).w_full().grow(1.0));
+        body = body.child(
+            result_list_view(s, p, false, available_list_h)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        );
     }
 
     col()
@@ -313,24 +351,38 @@ fn wake_widgets_strip(widgets: &[WakeWidget], p: &Palette) -> El {
         let mut card = col()
             .key(format!("wake-widget-{}", w.id))
             .grow(1.0)
+            .min_w(0.0)
             .px(10.0)
             .py(7.0)
             .gap(4.0)
             .radius(8.0)
             .fill(p.preview_bg)
             .border(1.0, p.divider)
-            .child(text(w.title.as_ref()).font(FONT_META).color(p.text_muted));
+            .child(
+                text(w.title.as_ref())
+                    .font(FONT_META)
+                    .color(p.text_muted)
+                    .single_line()
+                    .truncate()
+                    .min_w(0.0),
+            );
         for item in w.items.iter().take(2) {
             let mut line = row().gap(6.0).center_y().child(
                 text(item.primary.as_ref())
                     .font(FONT_WIDGET_BODY)
                     .color(if item.done { p.text_muted } else { p.text })
-                    .single_line(),
+                    .single_line()
+                    .truncate()
+                    .min_w(0.0),
             );
             if let Some(sec) = &item.secondary {
-                line = line
-                    .child(spacer())
-                    .child(text(sec.as_ref()).font(FONT_META).color(p.text_muted));
+                line = line.child(spacer()).child(
+                    text(sec.as_ref())
+                        .font(FONT_META)
+                        .color(p.text_muted)
+                        .single_line()
+                        .shrink_by(0.0),
+                );
             }
             card = card.child(line);
         }
@@ -339,7 +391,7 @@ fn wake_widgets_strip(widgets: &[WakeWidget], p: &Palette) -> El {
     strip
 }
 
-fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
+fn result_list_view(s: &LauncherState, p: &Palette, compact: bool, available_h: f32) -> El {
     if s.rows.is_empty() {
         let pending = s
             .core
@@ -381,11 +433,12 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
                 ),
             }
         };
-        let mut empty = col()
-            .key("results-empty")
-            .center()
-            .gap(6.0)
-            .child(text(title).font(FONT_ROW_TITLE).color(p.text_secondary));
+        let mut empty = col().key("results-empty").px(16.0).center().gap(6.0).child(
+            text(title)
+                .font(FONT_ROW_TITLE)
+                .color(p.text_secondary)
+                .wrap(),
+        );
         if offer_bookmark_settings {
             empty = empty.child(
                 row()
@@ -406,12 +459,22 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
             );
         }
         if !detail.is_empty() {
-            empty = empty.child(text(detail).font(FONT_SUB).color(p.text_muted));
+            empty = empty.child(text(detail).font(FONT_SUB).color(p.text_muted).wrap());
         }
         return empty;
     }
-    let visible = s.visible_rows();
-    let start = s.scroll_offset.min(s.rows.len());
+    let fit_rows = (((available_h - 2.0 * LIST_PAD + ROW_GAP) / (ROW_H + ROW_GAP))
+        .floor()
+        .max(1.0)) as usize;
+    let visible = s.visible_rows().min(fit_rows);
+    let mut start = s.scroll_offset.min(s.rows.len().saturating_sub(visible));
+    if let Some(sel) = s.selected {
+        if sel < start {
+            start = sel;
+        } else if sel >= start + visible {
+            start = sel + 1 - visible;
+        }
+    }
     let end = (start + visible).min(s.rows.len());
     let filters = s.core.query_filters();
     let terms;
@@ -449,14 +512,15 @@ fn result_list_view(s: &LauncherState, p: &Palette, compact: bool) -> El {
         ));
     }
     if scrollable {
-        let track_h = s.list_height() - 2.0 * LIST_PAD;
-        let thumb_h = (track_h * visible as f32 / s.rows.len() as f32).max(24.0);
-        let thumb_top = (track_h - thumb_h) * start as f32 / (s.rows.len() - visible) as f32;
+        let track_h = (available_h.min(s.list_height()) - 2.0 * LIST_PAD).max(24.0);
+        let thumb_h = (track_h * visible as f32 / s.rows.len() as f32).clamp(24.0, track_h);
+        let max_scroll = (s.rows.len() - visible).max(1) as f32;
+        let thumb_top = (track_h - thumb_h) * (start as f32 / max_scroll).clamp(0.0, 1.0);
         let thumb = el()
             .size(4.0, thumb_h)
             .radius(2.0)
             .fill(p.text_muted.alpha(0.5))
-            .pin(None, Some(8.0 + thumb_top), Some(4.0), None);
+            .pin(None, Some(LIST_PAD + thumb_top), Some(4.0), None);
         el().min_h(0.0).child(list.w_full().h_full()).child(thumb)
     } else {
         list
@@ -734,7 +798,7 @@ fn preview_pane_view(s: &LauncherState, preview: &ResultPreview, p: &Palette) ->
                 text(content.as_ref())
                     .font(FONT_PREVIEW)
                     .color(p.text)
-                    .wrap()
+                    .wrap_anywhere()
                     .shrink_by(0.0),
             );
             (body, metadata.as_slice())
@@ -832,6 +896,7 @@ fn preview_pane_view(s: &LauncherState, preview: &ResultPreview, p: &Palette) ->
                             .font(FONT_SUB)
                             .color(p.text_secondary)
                             .max_w(228.0)
+                            .min_w(0.0)
                             .single_line()
                             .truncate_middle(),
                     ),
@@ -842,7 +907,7 @@ fn preview_pane_view(s: &LauncherState, preview: &ResultPreview, p: &Palette) ->
     pane
 }
 
-fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
+fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette, window_width: f32) -> El {
     let mut rows_col = col().gap(3.0);
     for (idx, r) in menu.rows.iter().enumerate() {
         let on = idx == menu.selected;
@@ -891,7 +956,7 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
         .role("dialog")
         .a11y_modal()
         .label("动作菜单")
-        .w(312.0)
+        .w(312.0f32.min((window_width - 24.0).max(200.0)))
         .padding(12.0)
         .gap(8.0)
         .radius(12.0)
@@ -939,7 +1004,12 @@ fn action_menu_overlay(menu: &ActionMenuModel, p: &Palette) -> El {
         .child(card)
 }
 
-fn inline_prompt_overlay(s: &LauncherState, prompt: &InlinePromptModel, p: &Palette) -> El {
+fn inline_prompt_overlay(
+    s: &LauncherState,
+    prompt: &InlinePromptModel,
+    p: &Palette,
+    window_width: f32,
+) -> El {
     let input = text_input(&s.prompt_edit, FONT_BODY)
         .key("inline-prompt-input")
         .label(prompt.title.as_ref())
@@ -968,7 +1038,7 @@ fn inline_prompt_overlay(s: &LauncherState, prompt: &InlinePromptModel, p: &Pale
         .role("dialog")
         .a11y_modal()
         .label("行内输入")
-        .w(372.0)
+        .w(372.0f32.min((window_width - 24.0).max(220.0)))
         .padding(14.0)
         .gap(10.0)
         .radius(12.0)
@@ -1067,13 +1137,14 @@ fn settings_view(s: &LauncherState, model: &SettingsModel, p: &Palette) -> El {
 
     let mut bottom = col().px(14.0).py(9.0).gap(4.0);
     if let Some(err) = &model.error {
+        let flat_err = err.split_whitespace().collect::<Vec<_>>().join(" ");
         bottom = bottom.child(
-            row()
-                .px(8.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(p.error_bg)
-                .child(text(err.as_ref()).font(FONT_SUB).color(p.error_text)),
+            row().px(8.0).py(4.0).radius(6.0).fill(p.error_bg).child(
+                text(flat_err)
+                    .font(FONT_SUB)
+                    .color(p.error_text)
+                    .wrap_anywhere(),
+            ),
         );
     } else if model.restart_required {
         bottom = bottom.child(
@@ -1118,6 +1189,7 @@ fn settings_row_view(
             .label(r.label.as_ref())
             .single_line()
             .w(200.0)
+            .min_w(0.0)
             .color(p.text)
             .on_edit(|st: &mut LauncherState| st.inline_edit_mut())
             .on_input_key(|st: &mut LauncherState, ev: &KeyEvent, tx: &mut Tx| {
@@ -1144,13 +1216,15 @@ fn settings_row_view(
                     .single_line()
                     .truncate_middle()
                     .max_w(260.0)
-                    .shrink_by(0.0)
+                    .min_w(0.0)
             }
             (_, SettingValue::String(v)) => text(if v.is_empty() { "(空)" } else { v.as_str() })
                 .font(FONT_LABEL)
                 .color(p.accent_ink)
                 .single_line()
-                .shrink_by(0.0),
+                .truncate_middle()
+                .max_w(260.0)
+                .min_w(0.0),
             (_, SettingValue::Integer(n)) => keycap(&n.to_string(), p),
             _ => text("").font(FONT_LABEL),
         }
@@ -1172,7 +1246,14 @@ fn settings_row_view(
         .on_press(move |st: &mut LauncherState, tx: &mut Tx| {
             st.click_settings_row(index, tx);
         })
-        .child(text(r.label.as_ref()).font(FONT_BODY).color(p.text))
+        .child(
+            text(r.label.as_ref())
+                .font(FONT_BODY)
+                .color(p.text)
+                .single_line()
+                .truncate()
+                .min_w(0.0),
+        )
         .child(spacer())
         .child(value_slot);
     if !selected {
@@ -1244,7 +1325,10 @@ fn footer_bar(s: &LauncherState, p: &Palette) -> El {
             },
         ));
     let (message, color) = if let Some(err) = &s.error {
-        (err.clone(), p.error_text)
+        (
+            err.split_whitespace().collect::<Vec<_>>().join(" "),
+            p.error_text,
+        )
     } else if busy {
         ("正在执行…".into(), p.accent_ink)
     } else if pending && !s.rows.is_empty() {
