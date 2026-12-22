@@ -51,6 +51,7 @@ jobs:
       - name: arch guard and plist lint
         run: |
           python3 scripts/check-arch.py
+          python3 -I -m unittest discover -s scripts -p 'test_render_homebrew_cask.py'
           plutil -lint macos/Info.plist
 
       - name: workspace test
@@ -129,3 +130,26 @@ jobs:
           gh release upload "$TAG" release-assets/appcast.xml \
             --repo "${{ github.repository }}" \
             --clobber
+
+      - name: update Homebrew Tap Cask
+        if: startsWith(env.RELEASE_TAG, 'v') && github.repository == 'cyber-fishing/sakana'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not configured; skipped instant Homebrew tap push. cyber-fishing/homebrew-tap/.github/workflows/sync-casks.yml will auto-sync within 15 minutes (or set HOMEBREW_TAP_TOKEN for instant sync)."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/cyber-fishing/homebrew-tap.git" tap
+          mkdir -p tap/Casks
+          python3 -I scripts/render_homebrew_cask.py "${RELEASE_TAG}" release-assets > tap/Casks/sakana.rb
+          cd tap
+          if git diff --quiet Casks/sakana.rb; then
+            echo "Casks/sakana.rb already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/sakana.rb
+          git commit -m "chore(sakana): update cask to ${RELEASE_TAG}"
+          git push origin HEAD:main
