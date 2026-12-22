@@ -29,7 +29,7 @@ sakana-module-favorites = { path = "crates/sakana-module-favorites" }
 sakana-module-ext = { path = "crates/sakana-module-ext" }
 
 # Rune UI host (lean feature set: zero media/audio/hunspell/studio/webview bloat).
-rune = { git = "https://github.com/anomalyco/rune", rev = "fb80ea9f505a50d3e0dfc6b080880c70d1fd19b5", default-features = false, features = [
+rune = { git = "https://github.com/anomalyco/rune", rev = "2dbc911bc05c131f40a56a0d7cef424e5b948df0", default-features = false, features = [
     "accessibility",
     "bmp",
     "cpu-boot",
