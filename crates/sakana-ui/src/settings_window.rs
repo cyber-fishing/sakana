@@ -1943,6 +1943,20 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
             _ => None,
         })
         .unwrap_or_else(|| format_hotkey_display(&Hotkey::default()));
+    let clip_hint = s
+        .find_row("module.clipboard.hotkey")
+        .and_then(|r| match &r.value {
+            SettingValue::Hotkey(hk) => Some(format_hotkey_display(hk)),
+            _ => None,
+        })
+        .unwrap_or_else(|| trigger_hint(s, "clipboard", "c"));
+    let fav_hint = s
+        .find_row("module.favorites.hotkey")
+        .and_then(|r| match &r.value {
+            SettingValue::Hotkey(hk) => Some(format_hotkey_display(hk)),
+            _ => None,
+        })
+        .unwrap_or_else(|| trigger_hint(s, "favorites", "f"));
 
     let cheat_row_1 = row()
         .w_full()
@@ -1950,13 +1964,13 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
         .child(shortcut_tile(
             &hk_label,
             "唤起 / 隐藏 sakana",
-            "试试输入 bwl 搜索备忘录，或输入 18*6 计算结果。",
+            "英文下直接输拼音缩写：如 wx 搜微信、zd 搜终端，或输入 18*6 计算。",
             p,
         ))
         .child(shortcut_tile(
-            &trigger_hint(s, "clipboard", "c"),
+            &clip_hint,
             "剪贴板历史",
-            "按类型筛选记录，按 ⌘P 收藏常用内容。",
+            "按热键开关，或在主搜索输 jtb 进入；按 ⌘P 收藏常用内容。",
             p,
         ));
 
@@ -1964,15 +1978,15 @@ fn onboarding_step_ready(s: &SettingsWindowState, p: &Palette) -> El {
         .w_full()
         .gap(12.0)
         .child(shortcut_tile(
-            &trigger_hint(s, "favorites", "f"),
+            &fav_hint,
             "统一收藏夹",
-            "点「浏览器书签」，按标题、域名或文件夹查找。",
+            "主搜索输 scj / sq 进入收藏或书签，按标题、域名或文件夹查找。",
             p,
         ))
         .child(shortcut_tile(
             &trigger_hint(s, "ext", "x"),
             "运行扩展命令",
-            "输入命令名，再按空格输入参数。",
+            "主搜索输 kz 或前缀进入，命令名后按空格输入参数。",
             p,
         ));
 

@@ -262,3 +262,152 @@ fn alias_conflict_rejected_at_registration() {
     }));
     assert!(err.is_err());
 }
+
+struct SwitchStubModule {
+    desc: ModuleDescriptor,
+    launcher: LauncherDescriptor,
+    target: ModuleId,
+    initial_query: String,
+}
+
+impl Module for SwitchStubModule {
+    fn descriptor(&self) -> &ModuleDescriptor {
+        &self.desc
+    }
+    fn load(&mut self, _ctx: ModuleContext) -> Result<(), ModuleError> {
+        Ok(())
+    }
+    fn unload(&mut self) {}
+    fn settings_schema(&self) -> SettingsSchema {
+        Vec::new()
+    }
+    fn try_apply_settings(&mut self, _changes: SettingsChangeSet) -> Result<(), ModuleError> {
+        Ok(())
+    }
+}
+
+impl LauncherModule for SwitchStubModule {
+    fn launcher_descriptor(&self) -> LauncherDescriptor {
+        self.launcher.clone()
+    }
+    fn query(&mut self, ctx: QueryContext) -> QueryFuture {
+        let q = ctx.query;
+        Box::pin(async move {
+            Ok(QueryResponse {
+                items: vec![ModuleItem::new(ItemId(42), format!("switch:{q}"))],
+            })
+        })
+    }
+    fn present(&self, item: &ModuleItem) -> ResultPresentation {
+        ResultPresentation::new(item.downcast_ref::<String>().cloned().unwrap_or_default())
+    }
+    fn actions(&self, _item: &ModuleItem) -> Vec<ActionDescriptor> {
+        vec![ActionDescriptor::primary("打开")]
+    }
+    fn activate(&mut self, _item: &ModuleItem, _action: ActionId) -> ActivationFuture {
+        let target = self.target.clone();
+        let initial_query = self.initial_query.clone();
+        Box::pin(async move { ModuleOutcome::switch_to_module(target, initial_query) })
+    }
+}
+
+#[test]
+fn module_hotkey_toggle_dnd_and_switch_module_outcome() {
+    let spawner = Arc::new(ManualSpawner::default());
+    let clip_queries = Arc::new(Mutex::new(0usize));
+    let fullscreen = Arc::new(Mutex::new(true));
+    let fs_probe = Arc::clone(&fullscreen);
+
+    let mut reg = ModuleRegistry::new();
+    reg.register(Box::new(SwitchStubModule {
+        desc: ModuleDescriptor {
+            id: ModuleId::from_static("app"),
+            name: "应用",
+            version: "0.8.0",
+        },
+        launcher: LauncherDescriptor::default_module(),
+        target: ModuleId::from_static("clipboard"),
+        initial_query: "@img ".into(),
+    }))
+    .unwrap();
+    reg.register(Box::new(StubModule {
+        desc: ModuleDescriptor {
+            id: ModuleId::from_static("clipboard"),
+            name: "剪贴板",
+            version: "0.8.0",
+        },
+        launcher: LauncherDescriptor::triggered("c", &["cb", "jtb", "剪贴板"]),
+        paste_on_activate: false,
+        refresh_on_secondary: false,
+        query_count: Arc::clone(&clip_queries),
+    }))
+    .unwrap();
+
+    let cfg = CoreConfig {
+        fullscreen_probe: Some(Box::new(move || *fs_probe.lock().unwrap())),
+        ..CoreConfig::default()
+    };
+    let mut core = Core::new(cfg, reg, spawner.clone()).unwrap();
+    let mut rx = core.take_event_receiver();
+
+    // 1. 全屏免打扰开启时，隐藏态按模块热键必须被静默拦住
+    core.apply_setting(sakana_core::KEY_DND_MODE, SettingValue::Bool(true))
+        .unwrap();
+    core.module_hotkey_pressed(ModuleId::from_static("clipboard"));
+    assert!(!core.is_visible());
+    assert!(core.take_effects().is_empty());
+
+    // 2. 退出全屏后按热键直接进入剪贴板，再按一次 Toggle 隐藏
+    *fullscreen.lock().unwrap() = false;
+    core.module_hotkey_pressed(ModuleId::from_static("clipboard"));
+    assert!(core.is_visible());
+    assert_eq!(core.active_modal_badge().as_deref(), Some("剪贴板"));
+    assert_eq!(
+        core.take_effects(),
+        vec![CoreEffect::ShowLauncher, CoreEffect::FocusInput]
+    );
+    spawner.pump();
+    drain_events(&mut core, &mut rx);
+    assert_eq!(*clip_queries.lock().unwrap(), 1);
+
+    // 未聚焦时按同一热键应重新聚焦而非关闭
+    core.apply_setting(
+        sakana_core::KEY_HIDE_ON_FOCUS_LOSS,
+        SettingValue::Bool(false),
+    )
+    .unwrap();
+    core.focus_lost();
+    core.module_hotkey_pressed(ModuleId::from_static("clipboard"));
+    assert!(core.is_visible());
+    assert_eq!(core.take_effects(), vec![CoreEffect::FocusInput]);
+
+    // 聚焦态再按一次同一热键应关闭启动器
+    core.module_hotkey_pressed(ModuleId::from_static("clipboard"));
+    assert!(!core.is_visible());
+    assert_eq!(core.take_effects(), vec![CoreEffect::HideLauncher]);
+
+    // 3. 在设置页或默认应用搜索态按剪贴板热键，应切换至剪贴板
+    core.open_settings();
+    core.take_effects();
+    core.module_hotkey_pressed(ModuleId::from_static("clipboard"));
+    assert!(core.is_visible());
+    assert!(!core.in_settings());
+    assert_eq!(core.active_modal_badge().as_deref(), Some("剪贴板"));
+    core.close_session();
+    core.take_effects();
+
+    // 4. 默认模态中激活返回 ModuleOutcome::switch_to_module 的条目，平滑切入目标模态并预填查询
+    core.open_session();
+    spawner.pump();
+    drain_events(&mut core, &mut rx);
+    core.take_effects();
+
+    core.activate_selected();
+    spawner.pump();
+    drain_events(&mut core, &mut rx);
+    assert!(core.is_visible());
+    assert_eq!(core.active_modal_badge().as_deref(), Some("剪贴板"));
+    assert_eq!(core.session().unwrap().raw_input, "@img ");
+    spawner.pump();
+    drain_events(&mut core, &mut rx);
+}

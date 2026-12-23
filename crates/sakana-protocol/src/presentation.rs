@@ -7,6 +7,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct ResultPresentation {
     pub title: Arc<str>,
+    /// 可选标题命中高亮字节区间（由模块按字面或拼音音节对齐计算，UTF-8 合法边界）。
+    pub title_highlights: Vec<(usize, usize)>,
     pub subtitle: Option<Arc<str>>,
     pub icon: Option<ResultIcon>,
     /// 当无光栅图标时展示的克制单色符号/字形（如 `⌘`、`★`、`⎘`）。
@@ -22,6 +24,7 @@ impl ResultPresentation {
     pub fn new(title: impl Into<Arc<str>>) -> Self {
         Self {
             title: title.into(),
+            title_highlights: Vec::new(),
             subtitle: None,
             icon: None,
             glyph: None,

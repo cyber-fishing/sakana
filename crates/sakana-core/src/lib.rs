@@ -351,6 +351,38 @@ impl Core {
         }
     }
 
+    /// 模块直达全局热键（如 `⌥⇧V` 剪贴板 / `⌥⇧F` 收藏夹）的 Toggle 入口：
+    /// 隐藏态遵循全屏免打扰打开该模块；已在目标模块且聚焦时再按一次隐藏；其他状态切至目标模块。
+    pub fn module_hotkey_pressed(&mut self, id: ModuleId) {
+        if self.registry.module(&id).is_none() {
+            return;
+        }
+        if !self.visible {
+            if self.settings.dnd_mode()
+                && self
+                    .config
+                    .fullscreen_probe
+                    .as_mut()
+                    .map(|probe| probe())
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            self.open_module(id);
+        } else if self.settings_view.is_some() {
+            self.open_module(id);
+        } else if self.session.as_ref().is_some_and(|s| s.active_module == id) {
+            if self.focused {
+                self.close_session();
+            } else {
+                self.focused = true;
+                self.effects.push(CoreEffect::FocusInput);
+            }
+        } else {
+            self.open_module(id);
+        }
+    }
+
     /// 注册空态唤醒信息 Provider（默认无注册、零开销）。
     pub fn register_wake_widget(&mut self, provider: Box<dyn WakeWidgetProvider>) {
         self.wake_widgets.push(provider);
@@ -1917,6 +1949,39 @@ impl Core {
                                 );
                             }
                         }
+                    }
+                } else if let Some((target_module, initial_query)) = outcome.switch_module {
+                    match origin {
+                        ActivationOrigin::ActionMenuOverlay => {
+                            self.record_g2(
+                                &actor,
+                                G2Node::ActionMenuOverlay,
+                                "menu_activate",
+                                G2Node::SearchInput,
+                                vec![StoreOp::new(
+                                    StoreAccess::AsyncCommit,
+                                    StoreId::S6HostSystem,
+                                )],
+                            );
+                        }
+                        ActivationOrigin::InlinePromptOverlay => {
+                            self.record_g2(
+                                &actor,
+                                G2Node::InlinePromptOverlay,
+                                "prompt_submit",
+                                G2Node::SearchInput,
+                                Vec::new(),
+                            );
+                        }
+                        ActivationOrigin::SearchInput => {}
+                    }
+                    if self.registry.module(&target_module).is_some() {
+                        self.apply_input(
+                            initial_query.clone(),
+                            target_module,
+                            initial_query,
+                            false,
+                        );
                     }
                 } else if outcome.session == SessionDisposition::Close {
                     if self.session.take().is_some() {

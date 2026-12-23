@@ -6,7 +6,7 @@
 
 use sakana_macos::{launch, pasteboard};
 use sakana_protocol::*;
-use sakana_util_common::{matcher, pinyin_index, usage_bonus};
+use sakana_util_common::{matcher, usage_bonus};
 use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -60,9 +60,8 @@ struct ExtPackFile {
 struct ExtEntry {
     id: u64,
     spec: ExtCommandSpec,
-    pinyin_full: String,
-    pinyin_initials: String,
     arg_query: String,
+    matched_query: Arc<str>,
 }
 
 #[derive(Default)]
@@ -71,11 +70,11 @@ struct ExtCache {
     loaded: bool,
     dir_mtime: Option<SystemTime>,
     file_mtimes: Vec<(PathBuf, Option<SystemTime>, u64)>,
-    specs: Vec<(ExtCommandSpec, String, String)>,
+    specs: Vec<ExtCommandSpec>,
 }
 
 impl ExtCache {
-    fn refresh_if_needed(&mut self) -> Vec<(ExtCommandSpec, String, String)> {
+    fn refresh_if_needed(&mut self) -> Vec<ExtCommandSpec> {
         let dir_m = file_mtime(&self.dir);
         let current_files = scan_toml_files(&self.dir);
         if self.loaded && dir_m == self.dir_mtime && current_files == self.file_mtimes {
@@ -90,8 +89,7 @@ impl ExtCache {
                     if cmd.id.trim().is_empty() || cmd.title.trim().is_empty() {
                         continue;
                     }
-                    let (py_full, py_init) = pinyin_index::keys(&cmd.title);
-                    loaded.push((cmd, py_full, py_init));
+                    loaded.push(cmd);
                 }
             }
         }
@@ -353,7 +351,7 @@ impl Module for ExtModule {
 
 impl LauncherModule for ExtModule {
     fn launcher_descriptor(&self) -> LauncherDescriptor {
-        LauncherDescriptor::triggered("x", &[])
+        LauncherDescriptor::triggered("x", &["kz", "扩展"])
     }
 
     fn query(&mut self, ctx: QueryContext) -> QueryFuture {
@@ -371,22 +369,16 @@ impl LauncherModule for ExtModule {
                 .map(|(h, t)| (h, t.trim()))
                 .unwrap_or((raw, ""));
             let head_lower = head.to_lowercase();
+            let matched_query: Arc<str> = Arc::from(head);
 
             let mut scored: Vec<(i32, ExtEntry)> = specs
                 .into_iter()
                 .enumerate()
-                .filter_map(|(idx, (spec, py_full, py_init))| {
+                .filter_map(|(idx, spec)| {
                     let score = if head_lower.is_empty() {
                         usage_bonus(usage.as_ref(), &spec.id)
                     } else {
-                        let mut keys: Vec<&str> = vec![&spec.title, &spec.id];
-                        if !py_full.is_empty() {
-                            keys.push(&py_full);
-                        }
-                        if !py_init.is_empty() {
-                            keys.push(&py_init);
-                        }
-                        matcher::best_score(&head_lower, &keys)?
+                        matcher::smart_best_score(&head_lower, &[&spec.title, &spec.id])?
                             + usage_bonus(usage.as_ref(), &spec.id)
                     };
                     Some((
@@ -394,9 +386,8 @@ impl LauncherModule for ExtModule {
                         ExtEntry {
                             id: (idx as u64) + 1,
                             spec,
-                            pinyin_full: py_full,
-                            pinyin_initials: py_init,
                             arg_query: arg_tail.to_string(),
+                            matched_query: Arc::clone(&matched_query),
                         },
                     ))
                 })
@@ -417,6 +408,10 @@ impl LauncherModule for ExtModule {
             return ResultPresentation::new("(无效扩展命令)");
         };
         let mut pres = ResultPresentation::new(entry.spec.title.as_str());
+        if !entry.matched_query.is_empty() {
+            pres.title_highlights =
+                matcher::highlight_ranges(&entry.matched_query, &entry.spec.title);
+        }
         pres.subtitle = entry.spec.subtitle.as_deref().map(Arc::from);
         pres.glyph = Some(Arc::from(match entry.spec.kind {
             ExtKind::Url => "↗",
@@ -433,7 +428,6 @@ impl LauncherModule for ExtModule {
         if !entry.arg_query.is_empty() {
             pres.accessory = Some(ResultAccessory::Text(Arc::from(entry.arg_query.as_str())));
         }
-        let _ = (&entry.pinyin_full, &entry.pinyin_initials);
         pres
     }
 

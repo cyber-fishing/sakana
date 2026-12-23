@@ -15,7 +15,7 @@ use sakana_util_common::favorites_store::{
     self, FavoriteKind, PinnedFavorite, custom_path, ensure_custom_seeded,
     favorites_dir_from_module_data, pinned_path,
 };
-use sakana_util_common::{matcher, pinyin_index, url, usage_bonus};
+use sakana_util_common::{matcher, url, usage_bonus};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -130,19 +130,28 @@ struct FavoriteEntry {
     alias: Option<String>,
     domain: String,
     folder_path: String,
-    folder_py_full: String,
-    folder_py_init: String,
-    pinyin_full: String,
-    pinyin_initials: String,
+}
+
+#[derive(Clone, Debug)]
+struct FavoriteResultItem {
+    entry: Arc<FavoriteEntry>,
+    matched_query: Arc<str>,
 }
 
 impl FavoriteEntry {
     // 排序、筛选或重扫都会改变下标。使用同一个持久化键识别原条目。
-    fn item(self: &Arc<Self>, score: i32) -> ModuleItem {
+    fn item(self: &Arc<Self>, score: i32, matched_query: Arc<str>) -> ModuleItem {
         let id = self.item_key.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
         });
-        ModuleItem::new(ItemId(id), Arc::clone(self)).with_score(score)
+        ModuleItem::new(
+            ItemId(id),
+            FavoriteResultItem {
+                entry: Arc::clone(self),
+                matched_query,
+            },
+        )
+        .with_score(score)
     }
 }
 
@@ -219,7 +228,6 @@ impl CacheSnapshot {
             } else {
                 String::new()
             };
-            let (py_full, py_init) = pinyin_index::keys(&custom.title);
             let item_key = format!("custom:{}:{expanded}", custom.title);
             list.push(Arc::new(FavoriteEntry {
                 item_key,
@@ -240,10 +248,6 @@ impl CacheSnapshot {
                 alias: custom.alias,
                 domain,
                 folder_path: String::new(),
-                folder_py_full: String::new(),
-                folder_py_init: String::new(),
-                pinyin_full: py_full,
-                pinyin_initials: py_init,
             }));
         }
 
@@ -255,12 +259,6 @@ impl CacheSnapshot {
             self.browser_sources = statuses;
             for bm in bookmarks {
                 let domain = url::extract_domain(&bm.url);
-                let (py_full, py_init) = pinyin_index::keys(&bm.title);
-                let (folder_py_full, folder_py_init) = if bm.folder_path.is_empty() {
-                    (String::new(), String::new())
-                } else {
-                    pinyin_index::keys(&bm.folder_path)
-                };
                 let subtitle = if bm.folder_path.is_empty() {
                     domain.clone()
                 } else if domain.is_empty() {
@@ -285,10 +283,6 @@ impl CacheSnapshot {
                     alias: None,
                     domain,
                     folder_path: bm.folder_path,
-                    folder_py_full,
-                    folder_py_init,
-                    pinyin_full: py_full,
-                    pinyin_initials: py_init,
                 }));
             }
         } else {
@@ -317,7 +311,6 @@ fn parse_extra_dirs(raw: &str, home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn entry_from_pinned(pin: PinnedFavorite) -> FavoriteEntry {
-    let (py_full, py_init) = pinyin_index::keys(&pin.title);
     let domain = if pin.kind == FavoriteKind::Url {
         url::extract_domain(&pin.content)
     } else {
@@ -357,10 +350,6 @@ fn entry_from_pinned(pin: PinnedFavorite) -> FavoriteEntry {
         alias: pin.alias,
         domain,
         folder_path: String::new(),
-        folder_py_full: String::new(),
-        folder_py_init: String::new(),
-        pinyin_full: py_full,
-        pinyin_initials: py_init,
     }
 }
 
@@ -445,33 +434,25 @@ fn search_favorites(
             .collect();
         ranked.sort_by_key(|item| std::cmp::Reverse(item.0));
         ranked.truncate(limit);
-        return ranked.into_iter().map(|(score, e)| e.item(score)).collect();
+        let empty_q: Arc<str> = Arc::from("");
+        return ranked
+            .into_iter()
+            .map(|(score, e)| e.item(score, Arc::clone(&empty_q)))
+            .collect();
     }
 
-    let q_lower = terms.to_lowercase();
+    let matched_query: Arc<str> = Arc::from(terms.as_str());
     let mut scored: Vec<(i32, &Arc<FavoriteEntry>)> = entries
         .filter_map(|e| {
             let mut keys: Vec<&str> = vec![&e.title];
             if let FavSource::Browser(name) = &e.source {
                 keys.push(name);
             }
-            if !e.pinyin_full.is_empty() {
-                keys.push(&e.pinyin_full);
-            }
-            if !e.pinyin_initials.is_empty() {
-                keys.push(&e.pinyin_initials);
-            }
             if !e.domain.is_empty() {
                 keys.push(&e.domain);
             }
             if !e.folder_path.is_empty() {
                 keys.push(&e.folder_path);
-            }
-            if !e.folder_py_full.is_empty() {
-                keys.push(&e.folder_py_full);
-            }
-            if !e.folder_py_init.is_empty() {
-                keys.push(&e.folder_py_init);
             }
             if let Some(alias) = &e.alias {
                 keys.push(alias);
@@ -483,7 +464,7 @@ fn search_favorites(
             {
                 keys.push(&e.target);
             }
-            let base = matcher::multi_token_score(&q_lower, &keys)?;
+            let base = matcher::multi_token_smart_score(&terms, &keys)?;
             let pin_boost = match e.source {
                 FavSource::Pinned | FavSource::Custom => 10,
                 FavSource::Browser(_) => 0,
@@ -493,7 +474,10 @@ fn search_favorites(
         .collect();
     scored.sort_by_key(|item| std::cmp::Reverse(item.0));
     scored.truncate(limit);
-    scored.into_iter().map(|(score, e)| e.item(score)).collect()
+    scored
+        .into_iter()
+        .map(|(score, e)| e.item(score, Arc::clone(&matched_query)))
+        .collect()
 }
 
 impl Module for FavoritesModule {
@@ -591,7 +575,8 @@ impl Module for FavoritesModule {
 
 impl LauncherModule for FavoritesModule {
     fn launcher_descriptor(&self) -> LauncherDescriptor {
-        LauncherDescriptor::triggered("f", &["b"]).with_global_search()
+        LauncherDescriptor::triggered("f", &["b", "sc", "scj", "收藏", "收藏夹"])
+            .with_global_search()
     }
 
     fn home_filter(&self) -> Option<QueryFilter> {
@@ -619,10 +604,15 @@ impl LauncherModule for FavoritesModule {
     }
 
     fn present(&self, item: &ModuleItem) -> ResultPresentation {
-        let Some(entry) = item.downcast_ref::<Arc<FavoriteEntry>>() else {
+        let Some(fav_item) = item.downcast_ref::<FavoriteResultItem>() else {
             return ResultPresentation::new("(无效收藏项)");
         };
+        let entry = &fav_item.entry;
         let mut pres = ResultPresentation::new(Arc::clone(&entry.title));
+        if !fav_item.matched_query.is_empty() {
+            pres.title_highlights =
+                matcher::highlight_ranges(&fav_item.matched_query, &entry.title);
+        }
         pres.subtitle = Some(Arc::clone(&entry.subtitle));
         pres.glyph = Some(Arc::from(match (&entry.source, &entry.kind) {
             (FavSource::Browser(name), _) if name.starts_with("Chrome") => "◉",
@@ -713,9 +703,10 @@ impl LauncherModule for FavoritesModule {
     }
 
     fn actions(&self, item: &ModuleItem) -> Vec<ActionDescriptor> {
-        let Some(entry) = item.downcast_ref::<Arc<FavoriteEntry>>() else {
+        let Some(fav_item) = item.downcast_ref::<FavoriteResultItem>() else {
             return Vec::new();
         };
+        let entry = &fav_item.entry;
         let mut actions = match entry.kind {
             FavoriteKind::Url => vec![
                 ActionDescriptor::primary("打开链接"),
@@ -762,7 +753,9 @@ impl LauncherModule for FavoritesModule {
     }
 
     fn activate(&mut self, item: &ModuleItem, action: ActionId) -> ActivationFuture {
-        let entry = item.downcast_ref::<Arc<FavoriteEntry>>().cloned();
+        let entry = item
+            .downcast_ref::<FavoriteResultItem>()
+            .map(|it| Arc::clone(&it.entry));
         let fav_dir = self
             .cache
             .lock()
@@ -859,7 +852,9 @@ impl LauncherModule for FavoritesModule {
         action: ActionId,
         text: String,
     ) -> ActivationFuture {
-        let entry = item.downcast_ref::<Arc<FavoriteEntry>>().cloned();
+        let entry = item
+            .downcast_ref::<FavoriteResultItem>()
+            .map(|it| Arc::clone(&it.entry));
         let fav_dir = self
             .cache
             .lock()

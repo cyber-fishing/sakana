@@ -93,17 +93,26 @@ fn scope_shortcuts(s: &LauncherState, p: &Palette) -> El {
                     }),
             );
         }
+        let hotkey_hint = s
+            .core
+            .module_hotkey(&format!("module.{id}.hotkey"))
+            .map(|hk| format_hotkey_display(&hk));
         let word = trigger.chars().last().is_some_and(char::is_alphanumeric);
-        let hint = if word {
+        let trigger_hint = if word {
             format!("{trigger} 空格")
         } else {
             trigger
+        };
+        let hint = hotkey_hint.as_deref().unwrap_or(&trigger_hint);
+        let a11y_label = match &hotkey_hint {
+            Some(hk) => format!("打开{name}，按 {hk} 或输入 {trigger_hint}"),
+            None => format!("打开{name}，输入 {trigger_hint}"),
         };
         bar = bar.child(
             row()
                 .key(format!("scope-{id}"))
                 .role("button")
-                .label(format!("打开{name}，输入 {hint}"))
+                .label(a11y_label)
                 .h(30.0)
                 .px(6.0)
                 .gap(6.0)
@@ -118,7 +127,7 @@ fn scope_shortcuts(s: &LauncherState, p: &Palette) -> El {
                         .single_line()
                         .truncate(),
                 )
-                .child(keycap(&hint, p).max_w(62.0))
+                .child(keycap(hint, p).max_w(62.0))
                 .on_press(move |st: &mut LauncherState, tx: &mut Tx| {
                     st.open_module(id.clone(), tx)
                 }),
@@ -640,7 +649,22 @@ fn result_row_view(
         .color(p.text)
         .single_line()
         .truncate_fade();
-    let hl_spans = compute_match_spans(highlight_query, pres.title.as_ref(), p.accent_ink);
+    let hl_spans: Vec<Span> = if !pres.title_highlights.is_empty() {
+        let title_str = pres.title.as_ref();
+        pres.title_highlights
+            .iter()
+            .copied()
+            .filter(|&(start, end)| {
+                start < end
+                    && end <= title_str.len()
+                    && title_str.is_char_boundary(start)
+                    && title_str.is_char_boundary(end)
+            })
+            .map(|(start, end)| Span::new(start, end).color(p.accent_ink).weight(600.0))
+            .collect()
+    } else {
+        compute_match_spans(highlight_query, pres.title.as_ref(), p.accent_ink)
+    };
     if !hl_spans.is_empty() {
         title_el = title_el.spans(hl_spans);
     }

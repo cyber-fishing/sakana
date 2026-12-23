@@ -13,7 +13,7 @@ use icon_cache::AppIconStore;
 use sakana_macos::apps::{self, DiscoveredApp};
 use sakana_macos::{launch, pasteboard, process};
 use sakana_protocol::*;
-use sakana_util_common::{matcher, pinyin_index, url, usage_bonus};
+use sakana_util_common::{matcher, url, usage_bonus};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -34,8 +34,6 @@ struct AppEntry {
     display_name: Arc<str>,
     subtitle: Arc<str>,
     aliases: Vec<String>,
-    pinyin_full: String,
-    pinyin_initials: String,
     bundle_path: PathBuf,
     icon_path: Option<PathBuf>,
     icon_cache_key: String,
@@ -46,6 +44,15 @@ enum AppItemPayload {
     App {
         entry: Arc<AppEntry>,
         is_running: bool,
+        matched_query: Arc<str>,
+    },
+    SwitchModule {
+        module_id: ModuleId,
+        initial_query: &'static str,
+        title: &'static str,
+        subtitle: &'static str,
+        glyph: &'static str,
+        matched_query: Arc<str>,
     },
     OpenUrl {
         url: String,
@@ -60,6 +67,55 @@ enum AppItemPayload {
         url: String,
     },
 }
+
+struct BuiltinModalEntry {
+    id: u64,
+    module_id: &'static str,
+    initial_query: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    glyph: &'static str,
+    keywords: &'static [&'static str],
+}
+
+const BUILTIN_MODAL_ENTRIES: &[BuiltinModalEntry] = &[
+    BuiltinModalEntry {
+        id: 4,
+        module_id: "clipboard",
+        initial_query: "",
+        title: "剪贴板历史",
+        subtitle: "查看、搜索并粘贴近期复制的文字、图片与文件",
+        glyph: "⎘",
+        keywords: &["剪贴板历史", "剪贴板", "clipboard", "cb"],
+    },
+    BuiltinModalEntry {
+        id: 5,
+        module_id: "favorites",
+        initial_query: "",
+        title: "收藏夹",
+        subtitle: "搜索置顶剪贴板、自定义收藏与浏览器书签",
+        glyph: "★",
+        keywords: &["收藏夹", "统一收藏夹", "收藏", "favorites"],
+    },
+    BuiltinModalEntry {
+        id: 6,
+        module_id: "favorites",
+        initial_query: "@bm ",
+        title: "浏览器书签",
+        subtitle: "按标题、域名或文件夹搜索浏览器书签",
+        glyph: "★",
+        keywords: &["浏览器书签", "书签", "bookmarks"],
+    },
+    BuiltinModalEntry {
+        id: 7,
+        module_id: "ext",
+        initial_query: "",
+        title: "扩展命令",
+        subtitle: "运行链接模板、文本片段与本地脚本",
+        glyph: "▸",
+        keywords: &["扩展命令", "扩展", "extensions"],
+    },
+];
 
 struct CatalogState {
     entries: Option<Arc<Vec<Arc<AppEntry>>>>,
@@ -303,7 +359,6 @@ fn build_entries(discovered: Vec<DiscoveredApp>) -> Vec<Arc<AppEntry>> {
     let mut entries: Vec<Arc<AppEntry>> = discovered
         .into_iter()
         .map(|app| {
-            let (py_full, py_init) = pinyin_index::keys(&app.display_name);
             let item_key = app
                 .bundle_id
                 .clone()
@@ -322,8 +377,6 @@ fn build_entries(discovered: Vec<DiscoveredApp>) -> Vec<Arc<AppEntry>> {
                 display_name: Arc::from(app.display_name),
                 subtitle: Arc::from(subtitle),
                 aliases: app.aliases,
-                pinyin_full: py_full,
-                pinyin_initials: py_init,
                 bundle_path: app.bundle_path,
                 icon_path: app.icon_path,
                 icon_cache_key,
@@ -566,6 +619,7 @@ fn search_catalog(
                     AppItemPayload::App {
                         entry: Arc::clone(e),
                         is_running: is_running_of(e),
+                        matched_query: Arc::from(""),
                     },
                 )
                 .with_score(score)
@@ -600,45 +654,65 @@ fn search_catalog(
         );
     }
 
-    let q_lower = trimmed.to_lowercase();
-    let mut scored: Vec<(i32, &Arc<AppEntry>)> = entries
-        .iter()
-        .filter_map(|e| {
-            let mut keys: Vec<&str> = Vec::with_capacity(3 + e.aliases.len());
-            keys.push(&e.display_name);
-            if !e.pinyin_full.is_empty() {
-                keys.push(&e.pinyin_full);
+    let matched_query: Arc<str> = Arc::from(trimmed);
+    let mut candidates_out: Vec<(i32, String, ModuleItem)> = Vec::new();
+
+    // 2 字及以上时支持主搜索按中文或拼音缩写直达内置模块（如 jtb → 剪贴板历史、scj → 收藏夹、sq → 浏览器书签）。
+    if trimmed.chars().count() >= 2 {
+        for modal in BUILTIN_MODAL_ENTRIES {
+            if let Some(base) = matcher::multi_token_smart_score(trimmed, modal.keywords)
+                && base >= 24
+            {
+                let item = ModuleItem::new(
+                    ItemId(modal.id),
+                    AppItemPayload::SwitchModule {
+                        module_id: ModuleId::from_static(modal.module_id),
+                        initial_query: modal.initial_query,
+                        title: modal.title,
+                        subtitle: modal.subtitle,
+                        glyph: modal.glyph,
+                        matched_query: Arc::clone(&matched_query),
+                    },
+                )
+                .with_score(base + 20);
+                candidates_out.push((base + 20, modal.title.to_lowercase(), item));
             }
-            if !e.pinyin_initials.is_empty() {
-                keys.push(&e.pinyin_initials);
-            }
-            for alias in &e.aliases {
-                keys.push(alias);
-            }
-            let base = matcher::multi_token_score(&q_lower, &keys)?;
-            Some((base + usage_bonus(usage, &e.item_key), e))
-        })
-        .collect();
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| {
-            a.1.display_name
-                .to_lowercase()
-                .cmp(&b.1.display_name.to_lowercase())
-        })
-    });
-    let remaining = limit.saturating_sub(out.len());
-    scored.truncate(remaining);
-    out.extend(scored.into_iter().map(|(score, e)| {
-        ModuleItem::new(
+        }
+    }
+
+    for e in entries {
+        let mut keys: Vec<&str> = Vec::with_capacity(1 + e.aliases.len());
+        keys.push(&e.display_name);
+        for alias in &e.aliases {
+            keys.push(alias);
+        }
+        let Some(base) = matcher::multi_token_smart_score(trimmed, &keys) else {
+            continue;
+        };
+        let primary_bonus =
+            if matcher::multi_token_smart_score(trimmed, &[&e.display_name]).is_some() {
+                6
+            } else {
+                0
+            };
+        // 全局混搜时给予应用轻微加权，确保应用匹配不被大量书签淹没
+        let score = base + primary_bonus + usage_bonus(usage, &e.item_key) + 15;
+        let item = ModuleItem::new(
             ItemId(e.id),
             AppItemPayload::App {
                 entry: Arc::clone(e),
                 is_running: is_running_of(e),
+                matched_query: Arc::clone(&matched_query),
             },
         )
-        // 全局混搜时给予应用轻微加权，确保应用匹配不被大量书签淹没
-        .with_score(score + 15)
-    }));
+        .with_score(score);
+        candidates_out.push((score, e.display_name.to_lowercase(), item));
+    }
+
+    candidates_out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let remaining = limit.saturating_sub(out.len());
+    candidates_out.truncate(remaining);
+    out.extend(candidates_out.into_iter().map(|(_, _, item)| item));
 
     // 零命中兜底：负分条目仅在全模块混搜均无正向命中时保留展示。
     if out.is_empty() {
@@ -758,8 +832,16 @@ impl LauncherModule for AppModule {
 
     fn present(&self, item: &ModuleItem) -> ResultPresentation {
         match item.downcast_ref::<AppItemPayload>() {
-            Some(AppItemPayload::App { entry, is_running }) => {
+            Some(AppItemPayload::App {
+                entry,
+                is_running,
+                matched_query,
+            }) => {
                 let mut pres = ResultPresentation::new(Arc::clone(&entry.display_name));
+                if !matched_query.is_empty() {
+                    pres.title_highlights =
+                        matcher::highlight_ranges(matched_query, &entry.display_name);
+                }
                 pres.subtitle = Some(Arc::clone(&entry.subtitle));
                 pres.glyph = Some(Arc::from("⌘"));
                 if let Some(icon) = self.icons.get_or_request(
@@ -776,6 +858,22 @@ impl LauncherModule for AppModule {
                     });
                 }
                 pres.accessory = Some(ResultAccessory::Text(Arc::from("应用")));
+                pres
+            }
+            Some(AppItemPayload::SwitchModule {
+                title,
+                subtitle,
+                glyph,
+                matched_query,
+                ..
+            }) => {
+                let mut pres = ResultPresentation::new(*title);
+                if !matched_query.is_empty() {
+                    pres.title_highlights = matcher::highlight_ranges(matched_query, title);
+                }
+                pres.subtitle = Some(Arc::from(*subtitle));
+                pres.glyph = Some(Arc::from(*glyph));
+                pres.accessory = Some(ResultAccessory::Text(Arc::from("进入")));
                 pres
             }
             Some(AppItemPayload::OpenUrl { url, domain }) => {
@@ -812,7 +910,9 @@ impl LauncherModule for AppModule {
 
     fn actions(&self, item: &ModuleItem) -> Vec<ActionDescriptor> {
         match item.downcast_ref::<AppItemPayload>() {
-            Some(AppItemPayload::App { entry, is_running }) => {
+            Some(AppItemPayload::App {
+                entry, is_running, ..
+            }) => {
                 let mut list = vec![
                     ActionDescriptor::primary("打开"),
                     ActionDescriptor {
@@ -840,6 +940,7 @@ impl LauncherModule for AppModule {
                 });
                 list
             }
+            Some(AppItemPayload::SwitchModule { .. }) => vec![ActionDescriptor::primary("进入")],
             Some(AppItemPayload::OpenUrl { .. } | AppItemPayload::WebSearch { .. }) => vec![
                 ActionDescriptor::primary("在默认浏览器打开"),
                 ActionDescriptor {
@@ -903,6 +1004,11 @@ impl LauncherModule for AppModule {
                         Err(msg) => ModuleOutcome::failed(ModuleError::Io(msg)),
                     }
                 }
+                AppItemPayload::SwitchModule {
+                    module_id,
+                    initial_query,
+                    ..
+                } => ModuleOutcome::switch_to_module(module_id, initial_query),
                 AppItemPayload::OpenUrl { url, .. } | AppItemPayload::WebSearch { url, .. } => {
                     let res = match action {
                         ActionId::PRIMARY => launch::open_url(&url, None),
@@ -994,6 +1100,82 @@ mod tests {
             fallback[0].downcast_ref::<AppItemPayload>(),
             Some(AppItemPayload::WebSearch { .. })
         ));
+    }
+
+    #[test]
+    fn pinyin_abbreviations_and_builtin_modal_entries_work() {
+        let apps = build_entries(vec![
+            DiscoveredApp {
+                display_name: "微信".into(),
+                aliases: vec!["WeChat".into()],
+                bundle_id: Some("com.tencent.xinWeChat".into()),
+                bundle_path: PathBuf::from("/Applications/WeChat.app"),
+                icon_path: None,
+            },
+            DiscoveredApp {
+                display_name: "终端".into(),
+                aliases: vec!["Terminal".into()],
+                bundle_id: Some("com.apple.Terminal".into()),
+                bundle_path: PathBuf::from("/System/Applications/Utilities/Terminal.app"),
+                icon_path: None,
+            },
+            DiscoveredApp {
+                display_name: "Ghostty".into(),
+                aliases: vec!["终端".into()],
+                bundle_id: Some("com.mitchellh.ghostty".into()),
+                bundle_path: PathBuf::from("/Applications/Ghostty.app"),
+                icon_path: None,
+            },
+        ]);
+        let running = HashSet::new();
+
+        // WX → 微信（大写/小写均可）
+        let wx = search_catalog(&apps, None, &running, "WX", 10);
+        assert_eq!(wx.len(), 1);
+        assert!(matches!(
+            wx[0].downcast_ref::<AppItemPayload>(),
+            Some(AppItemPayload::App { entry, .. }) if entry.display_name.as_ref() == "微信"
+        ));
+
+        // ZD → 终端排第一，第三方终端 Ghostty 紧随其后；gd 不误命中终端
+        let zd = search_catalog(&apps, None, &running, "ZD", 10);
+        assert_eq!(zd.len(), 2);
+        assert!(matches!(
+            zd[0].downcast_ref::<AppItemPayload>(),
+            Some(AppItemPayload::App { entry, .. }) if entry.display_name.as_ref() == "终端"
+        ));
+        assert!(matches!(
+            zd[1].downcast_ref::<AppItemPayload>(),
+            Some(AppItemPayload::App { entry, .. }) if entry.display_name.as_ref() == "Ghostty"
+        ));
+        let gd = search_catalog(&apps, None, &running, "gd", 10);
+        assert!(matches!(
+            gd[0].downcast_ref::<AppItemPayload>(),
+            Some(AppItemPayload::WebSearch { .. })
+        ));
+
+        // JTB / cb / 剪贴板 → 置顶内置入口「剪贴板历史」，激活切换到 clipboard
+        let mut module = AppModule::new();
+        for q in ["JTB", "jtb", "cb", "剪贴板"] {
+            let res = search_catalog(&apps, None, &running, q, 10);
+            assert!(!res.is_empty(), "query={q}");
+            assert!(matches!(
+                res[0].downcast_ref::<AppItemPayload>(),
+                Some(AppItemPayload::SwitchModule { module_id, .. }) if module_id.as_str() == "clipboard"
+            ));
+            let pres = module.present(&res[0]);
+            if q == "JTB" || q == "jtb" || q == "剪贴板" {
+                assert!(
+                    !pres.title_highlights.is_empty(),
+                    "query={q} should highlight title"
+                );
+            }
+            let out = block_ready(module.activate(&res[0], ActionId::PRIMARY));
+            assert_eq!(
+                out.switch_module,
+                Some((ModuleId::from_static("clipboard"), String::new()))
+            );
+        }
     }
 
     fn write_stub_app(dir: &std::path::Path, name: &str, bundle_id: &str) {

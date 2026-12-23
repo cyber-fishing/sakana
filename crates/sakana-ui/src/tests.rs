@@ -2834,3 +2834,103 @@ fn all_surfaces_pass_universal_layout_audit_across_viewports_and_themes() {
         }
     }
 }
+
+#[test]
+fn module_hotkey_toggle_clipboard_hook_and_title_highlights_render() {
+    let (mut state, spawner) = build_state(false);
+    let hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hook_hits);
+    state.set_clipboard_hook(Box::new(move || {
+        hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+
+    let mut rt = Runtime::new(
+        state,
+        launcher_view,
+        (WINDOW_WIDTH, WINDOW_HEIGHT),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    // 1. 在默认应用搜索态按 ⌥⇧V → 切入剪贴板并触发剪贴板即时补采 hook
+    rt.update(|s, tx| {
+        s.trigger_module_hotkey(ModuleId::from_static("clipboard"), tx);
+    });
+    spawner.pump();
+    rt.frame(0.2);
+    assert!(rt.state.core.is_visible());
+    assert_eq!(
+        rt.state.modal_badge.as_deref(),
+        Some("剪贴板"),
+        "hotkey should switch to clipboard modal"
+    );
+    assert!(
+        hook_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "entering clipboard via hotkey must trigger clipboard hook"
+    );
+
+    // 2. 已在剪贴板且聚焦时再按 ⌥⇧V → Toggle 隐藏
+    rt.update(|s, tx| {
+        s.trigger_module_hotkey(ModuleId::from_static("clipboard"), tx);
+    });
+    rt.frame(0.2);
+    assert!(
+        !rt.state.core.is_visible(),
+        "second press in focused clipboard should toggle hide"
+    );
+
+    // 3. 隐藏态再按 ⌥⇧V → 重新打开剪贴板并再次触发补采
+    let hits_before_reopen = hook_hits.load(std::sync::atomic::Ordering::SeqCst);
+    rt.update(|s, tx| {
+        s.trigger_module_hotkey(ModuleId::from_static("clipboard"), tx);
+    });
+    rt.frame(0.2);
+    assert!(rt.state.core.is_visible());
+    assert_eq!(rt.state.modal_badge.as_deref(), Some("剪贴板"));
+    assert!(
+        hook_hits.load(std::sync::atomic::Ordering::SeqCst) > hits_before_reopen,
+        "reopening clipboard must ping clipboard capture hook"
+    );
+
+    // 4. 带拼音 title_highlights 的中文结果行（含边界字节范围与异常范围防御）在深浅色模式渲染无重叠
+    for dark in [true, false] {
+        let (mut s, _) = build_state(false);
+        s.rows = vec![
+            {
+                let mut p = ResultPresentation::new("微信");
+                p.subtitle = Some(Arc::from("WeChat"));
+                p.title_highlights = vec![(0, "微信".len())];
+                p
+            },
+            {
+                let mut p = ResultPresentation::new("系统设置");
+                p.subtitle = Some(Arc::from("System Settings"));
+                p.title_highlights = vec![(6, 12)];
+                p
+            },
+            {
+                // 故意放一个非法 UTF-8 边界，验证渲染侧不会 panic
+                let mut p = ResultPresentation::new("终端");
+                p.title_highlights = vec![(1, 5)];
+                p
+            },
+        ];
+        s.selected = Some(0);
+        let mut hrt = Runtime::new(
+            s,
+            launcher_view,
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            Env::new(dark, 2.0),
+        );
+        hrt.frame(0.2);
+        assert!(hrt.find("result-row-0").is_some());
+        assert!(hrt.find("result-row-1").is_some());
+        assert!(hrt.find("result-row-2").is_some());
+        let violations =
+            crate::layout_audit::layout_violations(&hrt.elements(), (WINDOW_WIDTH, WINDOW_HEIGHT));
+        assert!(
+            violations.is_empty(),
+            "title_highlights layout violations (dark={dark}): {violations:?}"
+        );
+    }
+}

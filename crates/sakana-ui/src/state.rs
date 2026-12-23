@@ -167,7 +167,20 @@ impl LauncherState {
 
     pub fn open_module_with_query(&mut self, id: ModuleId, query: String, tx: &mut Tx) {
         self.cancel_ime_for_transition();
+        if id.as_str() == "clipboard" {
+            self.notify_clipboard_changed();
+        }
         self.core.open_module_with_query(id, query);
+        self.after_core_change(true, tx);
+    }
+
+    /// 全局直达热键（`⌥⇧V` / `⌥⇧F`）触发：支持 Toggle 开关、全屏免打扰与剪贴板即时补采。
+    pub fn trigger_module_hotkey(&mut self, id: ModuleId, tx: &mut Tx) {
+        self.cancel_ime_for_transition();
+        if id.as_str() == "clipboard" {
+            self.notify_clipboard_changed();
+        }
+        self.core.module_hotkey_pressed(id);
         self.after_core_change(true, tx);
     }
 
@@ -675,8 +688,14 @@ impl LauncherState {
         }
         let prev_scroll = self.scroll_offset;
         let prev_selection = self.selected;
+        let entering_clipboard = changed
+            && self.g1_node() == G1Node::SearchClipboard
+            && self.rows_module.as_ref().map(ModuleId::as_str) != Some("clipboard");
         if changed {
             self.refresh_snapshot();
+        }
+        if entering_clipboard {
+            self.notify_clipboard_changed();
         }
         if self.selected != prev_selection {
             tx.scroll_to("preview-scroll", 0.0, 0.0);

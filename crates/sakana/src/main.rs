@@ -111,7 +111,7 @@ impl HotkeyBackend for RuneHotkeyBackend {
                 HotkeyDispatch::ToggleLauncher => {
                     s.dispatch_core_event(CoreEvent::Host(HostEvent::HotkeyPressed), tx);
                 }
-                HotkeyDispatch::OpenModule(id) => s.open_module(id.into(), tx),
+                HotkeyDispatch::OpenModule(id) => s.trigger_module_hotkey(id.into(), tx),
             })
             .map_err(|err| match err {
                 ShortcutError::Conflict => HotkeyBindError::Conflict,
@@ -845,15 +845,28 @@ fn main() -> ExitCode {
         env!("CARGO_PKG_VERSION")
     );
 
-    // 剪贴板捕获单工后台线程（合批队列容量 1，零阻塞 UI 线程）。
+    // 剪贴板捕获单工后台线程（合批队列容量 1，零阻塞 UI 线程，落库后即时刷新已打开的剪贴板列表）。
+    let clip_refresh_slot: Arc<Mutex<Option<AppHandle<LauncherState>>>> =
+        Arc::new(Mutex::new(None));
     let (clip_tx, clip_rx) = mpsc::sync_channel::<()>(1);
     {
         let handle = handles.clipboard.clone();
+        let refresh_slot = Arc::clone(&clip_refresh_slot);
         let _ = std::thread::Builder::new()
             .name("sakana-clip-capture".into())
             .spawn(move || {
                 while clip_rx.recv().is_ok() {
-                    handle.capture_if_changed();
+                    if handle.capture_if_changed_reported()
+                        && let Some(lh) = refresh_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                    {
+                        lh.update(|s, tx| {
+                            s.core.refresh_module_results(&"clipboard".into());
+                            s.after_core_change(true, tx);
+                        });
+                    }
                 }
             });
     }
@@ -903,6 +916,7 @@ fn main() -> ExitCode {
 
         let handle = app.handle();
         let settings_handle = settings_app.handle();
+        *clip_refresh_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
         let me = handle.clone();
         let me_tray = handle.clone();
         hotkey_for_run.attach_backend(RuneHotkeyBackend {
@@ -1011,9 +1025,6 @@ fn main() -> ExitCode {
                     let _ = &tray_keep;
                     match effect {
                         CoreEffect::ShowLauncher => {
-                            if eff_ctx.force_english && ime_eff.borrow().is_none() {
-                                *ime_eff.borrow_mut() = SavedInputSource::switch_to_english();
-                            }
                             me_eff.place(
                                 DisplayTarget::UnderPointer,
                                 OverlayPlacement::Edge {
@@ -1027,6 +1038,9 @@ fn main() -> ExitCode {
                                 me_eff.activate(token);
                             } else {
                                 me_eff.open();
+                            }
+                            if eff_ctx.force_english && ime_eff.borrow().is_none() {
+                                *ime_eff.borrow_mut() = SavedInputSource::switch_to_english();
                             }
                         }
                         CoreEffect::HideLauncher => {

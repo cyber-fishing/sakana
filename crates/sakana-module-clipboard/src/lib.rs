@@ -21,7 +21,7 @@ use sakana_util_common::favorites_store::{
     self, FavoriteKind, PinnedFavorite, favorites_dir_from_module_data, now_unix_secs, pinned_path,
     retain_favorite_image, stable_content_id,
 };
-use sakana_util_common::{matcher, pinyin_index, url};
+use sakana_util_common::{matcher, url};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -189,6 +189,11 @@ impl ClipboardHandle {
 
     /// 当 OS 剪贴板变更计数前进且不在自身写回静默窗内时，捕获并落盘一条记录。
     pub fn capture_if_changed(&self) {
+        let _ = self.capture_if_changed_reported();
+    }
+
+    /// 同 [`Self::capture_if_changed`]，成功写入剪贴板历史时返回 `true`（便于刷新已打开的剪贴板视图）。
+    pub fn capture_if_changed_reported(&self) -> bool {
         let (stage_dir, ignore_apps) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.transition_g4("clipboard_changed", ClipboardG4State::ChangeDetected);
@@ -197,7 +202,7 @@ impl ClipboardHandle {
         if pasteboard::within_self_write_window() {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
-            return;
+            return false;
         }
         let cc = pasteboard::change_count();
         if cc != 0 {
@@ -205,7 +210,7 @@ impl ClipboardHandle {
             if prev == cc {
                 let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
-                return;
+                return false;
             }
         }
         let frontmost = process::frontmost_app();
@@ -214,17 +219,18 @@ impl ClipboardHandle {
         {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
-            return;
+            return false;
         }
         let Some(capture) = pasteboard::capture_snapshot(&stage_dir) else {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.transition_g4("skip_private_or_same", ClipboardG4State::Idle);
-            return;
+            return false;
         };
         let source_app = frontmost
             .map(|f| f.name)
             .filter(|name| !name.trim().is_empty());
-        let _ = self.record_capture_from_detected(capture, source_app);
+        self.record_capture_from_detected(capture, source_app)
+            .is_ok()
     }
 
     /// 将一条已捕获的快照写入 SQLite 并按策略清理过期条目（单测可直接驱动）。
@@ -587,14 +593,7 @@ fn record_matches_query(rec: &ClipRecord, q_lower: &str) -> bool {
     if q_lower.is_empty() {
         return true;
     }
-    let (py_full, py_init) = pinyin_index::keys(&rec.content);
     let mut keys: Vec<&str> = vec![&rec.content];
-    if !py_full.is_empty() {
-        keys.push(&py_full);
-    }
-    if !py_init.is_empty() {
-        keys.push(&py_init);
-    }
     if let Some(alias) = &rec.alias {
         keys.push(alias);
     }
@@ -604,7 +603,7 @@ fn record_matches_query(rec: &ClipRecord, q_lower: &str) -> bool {
     for p in &rec.file_paths {
         keys.push(p);
     }
-    matcher::multi_token_score(q_lower, &keys).is_some()
+    matcher::multi_token_smart_score(q_lower, &keys).is_some()
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -850,13 +849,19 @@ impl Module for ClipboardModule {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ClipResultItem {
+    record: Arc<ClipRecord>,
+    matched_query: Arc<str>,
+}
+
 impl LauncherModule for ClipboardModule {
     fn query_filters(&self) -> &'static [QueryFilter] {
         FILTERS
     }
 
     fn launcher_descriptor(&self) -> LauncherDescriptor {
-        LauncherDescriptor::triggered("c", &["cb"])
+        LauncherDescriptor::triggered("c", &["cb", "jtb", "剪贴板"])
     }
 
     fn query(&mut self, ctx: QueryContext) -> QueryFuture {
@@ -927,18 +932,29 @@ impl LauncherModule for ClipboardModule {
                     matched.push(r);
                 }
             }
+            let matched_query: Arc<str> = Arc::from(term.as_str());
             let items: Vec<ModuleItem> = matched
                 .into_iter()
-                .map(|r| ModuleItem::new(ItemId(hash_str_id(&r.id)), Arc::new(r)))
+                .map(|r| {
+                    ModuleItem::new(
+                        ItemId(hash_str_id(&r.id)),
+                        ClipResultItem {
+                            record: Arc::new(r),
+                            matched_query: Arc::clone(&matched_query),
+                        },
+                    )
+                })
                 .collect();
             Ok(QueryResponse { items })
         })
     }
 
     fn present(&self, item: &ModuleItem) -> ResultPresentation {
-        let Some(rec) = item.downcast_ref::<Arc<ClipRecord>>() else {
+        let Some(clip_item) = item.downcast_ref::<ClipResultItem>() else {
             return ResultPresentation::new("(无效剪贴板条目)");
         };
+        let rec = &clip_item.record;
+        let matched_query = clip_item.matched_query.as_ref();
         let rel_time = format_relative_time(rec.updated_at);
         let mut badges = Vec::new();
         if let Some(alias) = rec.alias.as_deref().filter(|s| !s.is_empty()) {
@@ -968,7 +984,11 @@ impl LauncherModule for ClipboardModule {
         match rec.kind {
             ClipKind::Text => {
                 let is_link = url::is_http_url(&rec.content);
-                let mut pres = ResultPresentation::new(single_line_excerpt(&rec.content, 68));
+                let title = single_line_excerpt(&rec.content, 68);
+                let mut pres = ResultPresentation::new(title.as_str());
+                if !matched_query.is_empty() {
+                    pres.title_highlights = matcher::highlight_ranges(matched_query, &title);
+                }
                 pres.glyph = Some(Arc::from(if is_link { "↗" } else { "⎘" }));
                 pres.subtitle = Some(with_alias_prefix(if is_link {
                     url::extract_domain(&rec.content)
@@ -1009,6 +1029,9 @@ impl LauncherModule for ClipboardModule {
             }
             ClipKind::Image => {
                 let mut pres = ResultPresentation::new(rec.content.as_str());
+                if !matched_query.is_empty() {
+                    pres.title_highlights = matcher::highlight_ranges(matched_query, &rec.content);
+                }
                 pres.glyph = Some(Arc::from("▣"));
                 let dims = format!("{}×{}", rec.width.unwrap_or(0), rec.height.unwrap_or(0));
                 let size_str = format_bytes(rec.file_size.unwrap_or(0));
@@ -1057,6 +1080,9 @@ impl LauncherModule for ClipboardModule {
             }
             ClipKind::File => {
                 let mut pres = ResultPresentation::new(rec.content.as_str());
+                if !matched_query.is_empty() {
+                    pres.title_highlights = matcher::highlight_ranges(matched_query, &rec.content);
+                }
                 pres.glyph = Some(Arc::from("▤"));
                 pres.subtitle = rec.file_paths.first().map(|p| with_alias_prefix(p.clone()));
                 pres.badges = badges;
@@ -1089,9 +1115,10 @@ impl LauncherModule for ClipboardModule {
     }
 
     fn actions(&self, item: &ModuleItem) -> Vec<ActionDescriptor> {
-        let Some(rec) = item.downcast_ref::<Arc<ClipRecord>>() else {
+        let Some(clip_item) = item.downcast_ref::<ClipResultItem>() else {
             return Vec::new();
         };
+        let rec = &clip_item.record;
         let primary_paste = self
             .handle
             .state
@@ -1157,7 +1184,9 @@ impl LauncherModule for ClipboardModule {
     }
 
     fn activate(&mut self, item: &ModuleItem, action: ActionId) -> ActivationFuture {
-        let rec = item.downcast_ref::<Arc<ClipRecord>>().cloned();
+        let rec = item
+            .downcast_ref::<ClipResultItem>()
+            .map(|it| Arc::clone(&it.record));
         let state = Arc::clone(&self.handle.state);
         Box::pin(async move {
             let Some(rec) = rec else {
@@ -1313,7 +1342,9 @@ impl LauncherModule for ClipboardModule {
         action: ActionId,
         text: String,
     ) -> ActivationFuture {
-        let rec = item.downcast_ref::<Arc<ClipRecord>>().cloned();
+        let rec = item
+            .downcast_ref::<ClipResultItem>()
+            .map(|it| Arc::clone(&it.record));
         let state = Arc::clone(&self.handle.state);
         Box::pin(async move {
             let Some(rec) = rec else {
