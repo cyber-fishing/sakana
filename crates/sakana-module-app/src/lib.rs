@@ -1075,7 +1075,7 @@ mod tests {
             &apps,
             None,
             &running,
-            "https://github.com/cyber-fishing/sakana",
+            "https://github.com/isitlive/sakana",
             10,
         );
         assert_eq!(by_url.len(), 1);

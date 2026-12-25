@@ -64,7 +64,7 @@ class RuneSyncTests(unittest.TestCase):
         title, body = rune_sync.render_issue_markdown(
             pinned=OLD_SHA,
             target=NEW_SHA,
-            run_url="https://github.com/cyber-fishing/sakana/actions/runs/1",
+            run_url="https://github.com/isitlive/sakana/actions/runs/1",
             prepare_result="success",
             linux_result="failure",
             macos_result="success",

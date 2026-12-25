@@ -1449,7 +1449,7 @@ mod tests {
 
         handle
             .record_capture(ClipboardCapture::Text(
-                "https://github.com/cyber-fishing/sakana".into(),
+                "https://github.com/isitlive/sakana".into(),
             ))
             .unwrap();
         handle

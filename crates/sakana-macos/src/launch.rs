@@ -229,7 +229,7 @@ mod tests {
         assert!(validate_safe_url("-a /Applications/Calculator.app").is_err());
         assert!(validate_safe_url("javascript:alert(1)").is_err());
         assert!(validate_safe_url("https://example.com\n--evil").is_err());
-        assert!(validate_safe_url("https://github.com/cyber-fishing/sakana").is_ok());
+        assert!(validate_safe_url("https://github.com/isitlive/sakana").is_ok());
         assert_eq!(
             sanitize_path_arg(Path::new("-rf")).unwrap(),
             PathBuf::from("./-rf")

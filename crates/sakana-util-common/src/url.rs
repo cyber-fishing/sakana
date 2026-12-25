@@ -41,8 +41,8 @@ mod tests {
 
     #[test]
     fn detects_urls_and_extracts_domains() {
-        assert!(is_http_url("https://github.com/cyber-fishing/sakana"));
-        assert!(is_http_url("HTTPS://WWW.GITHUB.COM/cyber-fishing/sakana"));
+        assert!(is_http_url("https://github.com/isitlive/sakana"));
+        assert!(is_http_url("HTTPS://WWW.GITHUB.COM/isitlive/sakana"));
         assert!(is_http_url("http://localhost:8080/health"));
         assert!(!is_http_url("hello world"));
         assert!(!is_http_url("https://has space.com"));

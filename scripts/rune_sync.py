@@ -6,7 +6,7 @@ Stdlib-only helper used by `.github/workflows/rune-canary.yml`:
 - `bump`: update all Rune dependency `rev` pins in `Cargo.toml`.
 - `bisect`: binary-search `pinned..target` in `anomalyco/rune` to pinpoint the exact
   upstream commit that broke a given verification command.
-- `report-issue`: format a deduplicated Markdown alert for `cyber-fishing/sakana`
+- `report-issue`: format a deduplicated Markdown alert for `isitlive/sakana`
   issues with failure logs, platform status, bisected culprit commit, and next steps.
 """
 

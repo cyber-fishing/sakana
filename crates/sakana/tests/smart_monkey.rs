@@ -282,7 +282,7 @@ fn seed_fixtures(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::write(
         chrome.join("Bookmarks"),
         r#"{"roots":{"bookmark_bar":{"type":"folder","children":[
-            {"type":"url","name":"Cyber Fishing","url":"https://github.com/cyber-fishing"},
+            {"type":"url","name":"isitlive","url":"https://github.com/isitlive"},
             {"type":"url","name":"Rust Docs","url":"https://doc.rust-lang.org"}
         ]}}}"#,
     )
@@ -315,7 +315,7 @@ alias = "doc"
 [[favorites]]
 title = "常用邮箱"
 kind = "snippet"
-target = "dev@cyber-fishing.example"
+target = "dev@isitlive.example"
 alias = "mail"
 "#,
     )
@@ -492,7 +492,7 @@ fn monkey_query(variant: u8) -> String {
         7 => "c @file",
         8 => "c '; DROP TABLE clipboard_items; --",
         9 => "f ",
-        10 => "b cyber-fishing",
+        10 => "b isitlive",
         11 => "f mail",
         12 => "x ",
         13 => "x gh",
@@ -542,8 +542,8 @@ fn expected_modal_entry(active: &str, input: &str) -> Option<(&'static str, Stri
 fn expected_result_fragment(active: &str, query: &str) -> Option<&'static str> {
     match (active, query) {
         ("app", "notes" | "备忘") => Some("备忘"),
-        ("clipboard", "@link") => Some("github.com/cyber-fishing/sakana"),
-        ("favorites", "cyber-fishing") => Some("Cyber Fishing"),
+        ("clipboard", "@link") => Some("github.com/isitlive/sakana"),
+        ("favorites", "isitlive") => Some("isitlive"),
         ("favorites", "mail") => Some("常用邮箱"),
         ("ext", "gh") => Some("GitHub 仓库"),
         _ => None,
@@ -605,7 +605,7 @@ impl LiveMonkeyEnv {
         // 预先种入 3 条多模态剪贴板数据（文本 / 链接 / PNG 图片）
         let _ = clip_handle.record_capture(ClipboardCapture::Text("hello sakana clipboard".into()));
         let _ = clip_handle.record_capture(ClipboardCapture::Text(
-            "https://github.com/cyber-fishing/sakana".into(),
+            "https://github.com/isitlive/sakana".into(),
         ));
         let png = sample_png_bytes(220, 80, 90);
         let byte_len = png.len();
@@ -910,7 +910,7 @@ impl LiveMonkeyEnv {
                     // 不绕过删除，也不放宽后续结果断言。
                     if expected_module == "clipboard" {
                         let _ = self.clip_handle.record_capture(ClipboardCapture::Text(
-                            "https://github.com/cyber-fishing/sakana".into(),
+                            "https://github.com/isitlive/sakana".into(),
                         ));
                     }
                     // 回到默认模态后，完整走真实键盘路径，而不是直接写入 Core 路由结果。
@@ -980,7 +980,7 @@ impl LiveMonkeyEnv {
                     0 => "hello",
                     1 => "中文粘贴👩\u{200d}💻",
                     2 => "line1\nline2\tline3",
-                    3 => "https://github.com/cyber-fishing",
+                    3 => "https://github.com/isitlive",
                     4 => "",
                     _ => "c @text",
                 };
@@ -4262,7 +4262,7 @@ fn l5_settings_center_full_workflow_monkey() {
         .dispatch(SettingsAction::AddCustomFavorite(CustomFavoriteDraft {
             title: "最终验证收藏".into(),
             kind: CustomFavKind::Url,
-            target: "https://github.com/cyber-fishing/sakana".into(),
+            target: "https://github.com/isitlive/sakana".into(),
             alias: "finalcheck".into(),
         }))
         .expect("add final custom favorite");

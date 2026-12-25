@@ -929,7 +929,7 @@ alias = "doc"
         std::fs::create_dir_all(&chrome_dir).unwrap();
         std::fs::write(
             chrome_dir.join("Bookmarks"),
-            r#"{"roots":{"bookmark_bar":{"type":"folder","children":[{"type":"url","name":"Cyber Fishing","url":"https://github.com/cyber-fishing"}]}}}"#,
+            r#"{"roots":{"bookmark_bar":{"type":"folder","children":[{"type":"url","name":"isitlive","url":"https://github.com/isitlive"}]}}}"#,
         )
         .unwrap();
 
@@ -1021,7 +1021,7 @@ alias = "doc"
 
         // 按域名搜索浏览器书签
         let gh = futures::executor::block_on(module.query(QueryContext {
-            query: "cyber-fishing".into(),
+            query: "isitlive".into(),
             result_limit: 10,
         }))
         .unwrap();

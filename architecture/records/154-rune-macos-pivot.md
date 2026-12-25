@@ -8,7 +8,7 @@
 ## 1. 转型动机与核心原则
 
 1. **聚焦真正高频的三项能力**：原 Windows 版陆续堆叠了 File 自建全盘索引/watcher、System 系统动作与 Web 搜索，增大了常驻内存与维护复杂度；从 v0.8.0 起主干严格聚焦 **打开应用（默认）**、**长时间多模态剪贴板（`c`/`cb`）**、**统一收藏夹（`f`/`b`）** 三大核心，其余能力绝不硬塞进核心。
-2. **GPUI 整体替换为 Rune**：借鉴 Cyber-fishing 旗下 [Retty](https://github.com/cyber-fishing/retty) 与 [Pica](https://github.com/cyber-fishing/pica) 实践，全面迁移至原生 GPU UI 框架 **Rune**（`anomalyco/rune` pin `959f2f0f`）：
+2. **GPUI 整体替换为 Rune**：借鉴 isitlive 旗下 [Retty](https://github.com/isitlive/retty) 与 [Pica](https://github.com/isitlive/pica) 实践，全面迁移至原生 GPU UI 框架 **Rune**（`anomalyco/rune` pin `959f2f0f`）：
    - 直接复用 Rune 原生 `WindowOptions::launcher_panel()`（macOS 非抢焦 `NSPanel`）、`SystemMaterial::Popover`、`App::global_shortcut_named`、`App::on_clipboard_change`、`rune::Tray`、`rune::login_item`、`rune::single_instance` 与 `rune::Runtime` 无头自动化测试；
    - 在低内存前提下充分运用 Rune 的克制美学（通透磨砂材质、1px 发丝边线、`motion::SNAPPY` 弹簧、浅/深色自动跟随）。
 3. **取长去重（借鉴但不照搬重复杂度）**：

@@ -42,8 +42,8 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
-const APP_ID: &str = "com.cyber-fishing.sakana";
-const TRAY_ID: &str = "com.cyber-fishing.sakana.tray";
+const APP_ID: &str = "com.isitlive.sakana";
+const TRAY_ID: &str = "com.isitlive.sakana.tray";
 const MENU_SHOW: &str = "sakana-show";
 const MENU_CLIPBOARD: &str = "sakana-clipboard";
 const MENU_FAVORITES: &str = "sakana-favorites";
@@ -1785,7 +1785,7 @@ mod tests {
                 draft: CustomFavoriteDraft {
                     title: "GitHub Home".into(),
                     kind: CustomFavKind::Url,
-                    target: "https://github.com/cyber-fishing".into(),
+                    target: "https://github.com/isitlive".into(),
                     alias: "cf".into(),
                 },
             },
@@ -1798,7 +1798,7 @@ mod tests {
             &handles,
             SettingsAction::RemoveCustomFavorite {
                 title: "GitHub Home".into(),
-                target: "https://github.com/cyber-fishing".into(),
+                target: "https://github.com/isitlive".into(),
             },
         )
         .expect("remove custom favorite");

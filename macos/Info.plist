@@ -11,7 +11,7 @@
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.cyber-fishing.sakana</string>
+  <string>com.isitlive.sakana</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -25,7 +25,7 @@
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>SUFeedURL</key>
-  <string>https://github.com/cyber-fishing/sakana/releases/latest/download/appcast.xml</string>
+  <string>https://github.com/isitlive/sakana/releases/latest/download/appcast.xml</string>
   <key>SUPublicEDKey</key>
   <string>HRYEbnTXRZWZPPHJL+J9zJAKmuK0lr6Cd9hUAJ8iTbY=</string>
   <key>SUEnableAutomaticChecks</key>

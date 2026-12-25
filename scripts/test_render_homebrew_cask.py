@@ -37,8 +37,8 @@ class RenderHomebrewCaskTests(unittest.TestCase):
             self.assertIn('run "/usr/bin/xattr"', rb)
             self.assertIn('"{{appdir}}/sakana.app"', rb)
             self.assertIn("must_succeed: false", rb)
-            self.assertIn('uninstall quit: "com.cyber-fishing.sakana"', rb)
-            self.assertIn("~/Library/Preferences/com.cyber-fishing.sakana.plist", rb)
+            self.assertIn('uninstall quit: "com.isitlive.sakana"', rb)
+            self.assertIn("~/Library/Preferences/com.isitlive.sakana.plist", rb)
             # Ensure none of the deprecated Homebrew 7.x stanzas or auto_updates skip creep in.
             self.assertNotIn("verified:", rb)
             self.assertNotIn('">= :ventura"', rb)

@@ -699,7 +699,7 @@ mod tests {
             "back\\slash",
             "quote's",
             "中文片段",
-            "https://github.com/cyber-fishing",
+            "https://github.com/isitlive",
             "http://localhost:8080/api",
         ];
         for i in 0..60usize {

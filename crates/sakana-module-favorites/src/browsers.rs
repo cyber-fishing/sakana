@@ -1105,7 +1105,7 @@ mod tests {
             chrome_def.join("AccountBookmarks"),
             r#"{"roots":{"account_bookmark_bar":{"type":"folder","children":[
                 {"type":"url","name":"Rust 官网","url":"https://www.rust-lang.org"},
-                {"type":"url","name":"Chrome Sync","url":"HTTPS://github.com/cyber-fishing"}
+                {"type":"url","name":"Chrome Sync","url":"HTTPS://github.com/isitlive"}
             ]}}}"#,
         )
         .unwrap();
@@ -1162,7 +1162,7 @@ mod tests {
 <plist version="1.0"><dict>
   <key>Children</key><array><dict>
     <key>WebBookmarkType</key><string>WebBookmarkTypeLeaf</string>
-    <key>URLString</key><string>https://github.com/cyber-fishing/sakana</string>
+    <key>URLString</key><string>https://github.com/isitlive/sakana</string>
     <key>URIDictionary</key><dict><key>title</key><string>Sakana Repo</string></dict>
   </dict></array>
 </dict></plist>"#,

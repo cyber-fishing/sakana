@@ -5,7 +5,7 @@
   <p>Rust + <a href="https://github.com/anomalyco/rune">Rune</a> + SQLite · 原生 <code>NSPanel</code> · 零 Electron / 零 WebView</p>
 </div>
 
-> 旧版 Windows + GPUI 实现（v0.7.3）已完整归档至 [`archive/main-gpui`](https://github.com/cyber-fishing/sakana/tree/archive/main-gpui) 分支。`main` 分支从 `v0.8.0` 起全面转向 **Rune GPU UI + macOS 优先架构**。
+> 旧版 Windows + GPUI 实现（v0.7.3）已完整归档至 [`archive/main-gpui`](https://github.com/isitlive/sakana/tree/archive/main-gpui) 分支。`main` 分支从 `v0.8.0` 起全面转向 **Rune GPU UI + macOS 优先架构**。
 
 ## 核心功能（只保留必要项）
 
@@ -58,7 +58,7 @@
 
 ## 架构与内存设计
 
-借鉴 [Retty](https://github.com/cyber-fishing/retty)（Sans-IO 纯状态机、单写者、影响半径契约）与 [Pica](https://github.com/cyber-fishing/pica)（Rune 内存治理、休眠零开销插件、机械架构守卫），同时拒绝过度拆分：
+借鉴 [Retty](https://github.com/isitlive/retty)（Sans-IO 纯状态机、单写者、影响半径契约）与 [Pica](https://github.com/isitlive/pica)（Rune 内存治理、休眠零开销插件、机械架构守卫），同时拒绝过度拆分：
 
 ```text
 crates/

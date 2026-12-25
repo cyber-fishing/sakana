@@ -4,7 +4,7 @@
 
 macOS 正式 app bundle 使用固定版本 **Sparkle 2.11.0** 提供检查更新、用户确认、下载、校验、安装与重启。更新 feed 固定为：
 
-`https://github.com/cyber-fishing/sakana/releases/latest/download/appcast.xml`
+`https://github.com/isitlive/sakana/releases/latest/download/appcast.xml`
 
 设置中心增加：
 

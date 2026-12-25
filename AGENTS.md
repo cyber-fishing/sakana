@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`sakana` 遵循 `cyber-fishing/graph-harness` 工程边界与测试原则。本文件只列地图与红线，不抄写业务实现。
+`sakana` 遵循 `isitlive/graph-harness` 工程边界与测试原则。本文件只列地图与红线，不抄写业务实现。
 
 ## 一、架构与持久化红线
 

@@ -2,7 +2,7 @@
 """Render a Homebrew Cask definition (`Casks/sakana.rb`) from release `SHA256SUMS.txt`.
 
 Stdlib-only helper used both locally and by `.github/workflows/release.yml`
-to keep `cyber-fishing/homebrew-tap` in sync with GitHub Releases at zero cost.
+to keep `isitlive/homebrew-tap` in sync with GitHub Releases at zero cost.
 
 Usage:
     python3 -I scripts/render_homebrew_cask.py v0.10.1 release-assets/
@@ -32,10 +32,10 @@ def render_cask(version: str, sha_arm64: str) -> str:
   version "{version}"
   sha256 "{sha_arm64}"
 
-  url "https://github.com/cyber-fishing/sakana/releases/download/v#{{version}}/sakana-v#{{version}}-macos-arm64.dmg"
+  url "https://github.com/isitlive/sakana/releases/download/v#{{version}}/sakana-v#{{version}}-macos-arm64.dmg"
   name "sakana"
   desc "Lightweight native GPU launcher, clipboard manager, and bookmarks hub for macOS"
-  homepage "https://github.com/cyber-fishing/sakana"
+  homepage "https://github.com/isitlive/sakana"
 
   livecheck do
     url :url
@@ -55,12 +55,12 @@ def render_cask(version: str, sha_arm64: str) -> str:
         must_succeed: false
   end
 
-  uninstall quit: "com.cyber-fishing.sakana"
+  uninstall quit: "com.isitlive.sakana"
 
   zap trash: [
     "~/Library/Application Support/sakana",
-    "~/Library/Caches/com.cyber-fishing.sakana",
-    "~/Library/Preferences/com.cyber-fishing.sakana.plist",
+    "~/Library/Caches/com.isitlive.sakana",
+    "~/Library/Preferences/com.isitlive.sakana.plist",
   ]
 end
 '''
